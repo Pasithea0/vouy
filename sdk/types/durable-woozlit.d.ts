@@ -1,0 +1,22 @@
+// `libvouy/durable-woozlit` (durable/woozlit.mjs): sessions in Woozlit's World,
+// the store and queue behind Woozlit Workflow, which libvouy bundles.
+import type { Durability } from "./libvouy.cjs";
+
+export type { Durability } from "./libvouy.cjs";
+
+/** Options for `woozlit()`. */
+export interface WoozlitOptions {
+  /** How long before the function's deadline each delivery stops. Default 30000. */
+  reserveMs?: number;
+  /**
+   * Renew a lease of this length in the session's log while a turn runs, every third of it, so a function that stopped
+   * frees its session this long after its last renewal. Without it, nothing is renewed: a function holds its session
+   * for as long as Woozlit Queues keeps the turn's message for it, and a function that died frees its session when the
+   * queue delivers that message again, about a second after its process exits, or once the queue's hold on it runs
+   * out. From 1000 to 2147483647.
+   */
+  leaseMs?: number;
+}
+
+/** Keeps sessions in Woozlit's World. A function holds its session while Woozlit Queues keeps its message for it, and the next delivery of that message continues a turn whose function died. */
+export declare function woozlit(options?: WoozlitOptions): Durability;

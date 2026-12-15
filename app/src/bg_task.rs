@@ -1,0 +1,201 @@
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+struct BgJob {
+    id: String,
+    command: String,
+    started: Instant,
+    child: Mutex<Child>,
+    output: Arc<Mutex<String>>,
+    done: Arc<AtomicBool>,
+    exit_code: Arc<Mutex<Option<i32>>>,
+}
+
+static JOBS: OnceLock<Mutex<HashMap<String, Arc<BgJob>>>> = OnceLock::new();
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn jobs() -> &'static Mutex<HashMap<String, Arc<BgJob>>> {
+    JOBS.get_or_init(Default::default)
+}
+
+fn push_output(buf: &Arc<Mutex<String>>, chunk: &str) {
+    if let Ok(mut s) = buf.lock() {
+        s.push_str(chunk);
+        if s.len() > 24_000 {
+            let cut = s.len() - 16_000;
+            let cut = (cut..s.len()).find(|i| s.is_char_boundary(*i)).unwrap_or(cut);
+            s.drain(..cut);
+        }
+    }
+}
+
+fn spawn_reader<R: Read + Send + 'static>(mut r: R, buf: Arc<Mutex<String>>) {
+    std::thread::spawn(move || {
+        let mut tmp = [0u8; 4096];
+        while let Ok(n) = r.read(&mut tmp) {
+            if n == 0 {
+                break;
+            }
+            push_output(&buf, &String::from_utf8_lossy(&tmp[..n]));
+        }
+    });
+}
+
+fn poll_job(job: &BgJob) -> (bool, Option<i32>) {
+    if job.done.load(Ordering::Acquire) {
+        return (true, *job.exit_code.lock().unwrap());
+    }
+    if let Ok(mut ch) = job.child.lock()
+        && let Ok(Some(st)) = ch.try_wait()
+    {
+        let code = st.code();
+        *job.exit_code.lock().unwrap() = code;
+        job.done.store(true, Ordering::Release);
+        return (true, code);
+    }
+    (false, None)
+}
+
+fn tail(job: &BgJob, max_chars: usize) -> String {
+    let s = job.output.lock().unwrap();
+    if s.len() <= max_chars {
+        s.clone()
+    } else {
+        let start = s.len() - max_chars;
+        let start = (start..s.len()).find(|i| s.is_char_boundary(*i)).unwrap_or(start);
+        s[start..].to_string()
+    }
+}
+
+pub fn run_tool(action: &str, input: &Value, default_cwd: &str) -> String {
+    match action {
+        "start" => {
+            let command = input["command"].as_str().unwrap_or("").trim();
+            if command.is_empty() {
+                return "Provide a shell command to start in the background.".into();
+            }
+            let cwd = input["cwd"].as_str().filter(|s| !s.is_empty()).unwrap_or(default_cwd);
+            let mut cmd = if cfg!(target_os = "windows") {
+                let mut c = Command::new("cmd");
+                c.args(["/C", command]);
+                c
+            } else {
+                let mut c = Command::new("sh");
+                c.args(["-c", command]);
+                c
+            };
+            cmd.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => return format!("Could not start background task: {e}"),
+            };
+            let out = Arc::new(Mutex::new(String::new()));
+            if let Some(so) = child.stdout.take() {
+                spawn_reader(so, out.clone());
+            }
+            if let Some(se) = child.stderr.take() {
+                spawn_reader(se, out.clone());
+            }
+            let id = format!("bg-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
+            let job = Arc::new(BgJob {
+                id: id.clone(),
+                command: command.to_string(),
+                started: Instant::now(),
+                child: Mutex::new(child),
+                output: out,
+                done: Arc::new(AtomicBool::new(false)),
+                exit_code: Arc::new(Mutex::new(None)),
+            });
+            jobs().lock().unwrap().insert(id.clone(), job);
+            json!({"task_id": id, "status": "running", "command": command}).to_string()
+        }
+        "status" => {
+            let id = input["task_id"].as_str().unwrap_or("");
+            let Some(job) = jobs().lock().unwrap().get(id).cloned() else {
+                return format!("Unknown background task: {id}");
+            };
+            let (done, code) = poll_job(&job);
+            json!({
+                "task_id": job.id,
+                "status": if done { "finished" } else { "running" },
+                "exit_code": code,
+                "elapsed_secs": job.started.elapsed().as_secs(),
+                "output": tail(&job, 4000),
+            })
+            .to_string()
+        }
+        "wait" => {
+            let id = input["task_id"].as_str().unwrap_or("");
+            let Some(job) = jobs().lock().unwrap().get(id).cloned() else {
+                return format!("Unknown background task: {id}");
+            };
+            let timeout = input["timeout_secs"].as_u64().unwrap_or(120).clamp(1, 600);
+            let deadline = Instant::now() + Duration::from_secs(timeout);
+            loop {
+                let (done, code) = poll_job(&job);
+                if done || Instant::now() >= deadline {
+                    return json!({
+                        "task_id": job.id,
+                        "status": if done { "finished" } else { "running" },
+                        "timed_out": !done,
+                        "exit_code": code,
+                        "elapsed_secs": job.started.elapsed().as_secs(),
+                        "output": tail(&job, 6000),
+                    })
+                    .to_string();
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        "stop" => {
+            let id = input["task_id"].as_str().unwrap_or("");
+            let Some(job) = jobs().lock().unwrap().get(id).cloned() else {
+                return format!("Unknown background task: {id}");
+            };
+            if let Ok(mut ch) = job.child.lock() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+            job.done.store(true, Ordering::Release);
+            json!({"task_id": job.id, "status": "stopped"}).to_string()
+        }
+        _ => {
+            let list: Vec<Value> = jobs()
+                .lock()
+                .unwrap()
+                .values()
+                .map(|job| {
+                    let (done, code) = poll_job(job);
+                    json!({
+                        "task_id": job.id,
+                        "command": job.command,
+                        "status": if done { "finished" } else { "running" },
+                        "exit_code": code,
+                        "elapsed_secs": job.started.elapsed().as_secs(),
+                    })
+                })
+                .collect();
+            json!({"tasks": list}).to_string()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_and_wait_background_task() {
+        let started: Value = serde_json::from_str(&run_tool("start", &json!({"command": "echo bg-ok"}), ".")).unwrap();
+        let tid = started["task_id"].as_str().unwrap().to_string();
+        let waited: Value = serde_json::from_str(&run_tool("wait", &json!({"task_id": tid, "timeout_secs": 10}), ".")).unwrap();
+        assert_eq!(waited["status"], "finished");
+        assert_eq!(waited["exit_code"], 0);
+        assert!(waited["output"].as_str().unwrap().contains("bg-ok"));
+    }
+}

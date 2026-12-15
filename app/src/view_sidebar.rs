@@ -1,0 +1,801 @@
+use gpui::{Context, Focusable, IntoElement, ParentElement, SharedString, Styled, Window, div, prelude::*, px};
+
+use crate::app::VouyApp;
+use crate::i18n::tr;
+use crate::theme::Theme;
+use crate::threads;
+use crate::ui::{icon, icon_button, spinner};
+use crate::view_settings::Section;
+
+impl VouyApp {
+    pub(crate) fn nav_row(&self, id: &'static str, ic: &'static str, label: String, key: Option<&'static str>, active: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let t = *Theme::get(cx);
+        let group = SharedString::from(format!("nav-{id}"));
+        div()
+            .id(id)
+            .group(group.clone())
+            .h(px(30.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .rounded(px(9.))
+            .cursor_pointer()
+            .when(active, |d| d.bg(t.selected))
+            .when(!active, |d| d.hover(|s| s.bg(t.hover)))
+            .child(icon(ic, if ic == "settings" { 21. } else { 18. }, if active { t.text } else { t.soft }).group_hover(group.clone(), |s| s.text_color(t.text)))
+            .child(div().flex_1().text_size(px(13.)).text_color(if active { t.text } else { t.soft }).child(label))
+            .children(key.map(|k| div().text_size(px(11.5)).text_color(t.faint).invisible().group_hover(group, |s| s.visible()).child(k)))
+    }
+
+    fn render_threads(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let t = *Theme::get(cx);
+        let query = if self.searching { self.search.read(cx).text().to_lowercase() } else { String::new() };
+        let mut list = div().flex().flex_col().px(px(8.)).pb(px(16.));
+        for p in &self.projects {
+            let content = if query.len() >= 3 && self.content_hits.0 == query.trim() { Some(&self.content_hits.1) } else { None };
+            let matches: Vec<&threads::Thread> = p
+                .threads
+                .iter()
+                .filter(|th| if query.is_empty() { self.show_archived == self.archived.contains(&th.id) } else { th.title.to_lowercase().contains(&query) || content.is_some_and(|c| c.contains(&th.id)) })
+                .collect();
+            if !query.is_empty() && matches.is_empty() {
+                continue;
+            }
+            let open = !query.is_empty() || !self.collapsed.contains(&p.path);
+            let group = SharedString::from(format!("proj-{}", p.path));
+            let (path, path2) = (p.path.clone(), p.path.clone());
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("p-{}", p.path)))
+                    .group(group.clone())
+                    .h(px(30.))
+                    .px(px(8.))
+                    .mt(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .rounded(px(9.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.hover))
+                    .child({
+                        let (ic, color) = crate::config::project_style(&p.path);
+                        let c = if color == 0 { t.muted } else { gpui::rgb(color).into() };
+                        let name = ic.unwrap_or_else(|| if open { "folder-open".into() } else { "folder".into() });
+                        icon(&name, 18., c)
+                    })
+                    .child(div().flex_1().truncate().text_size(px(13.)).text_color(t.soft).child(p.name.clone()))
+                    .child({
+                        let path3 = p.path.clone();
+                        let style_open = self.menu.as_deref() == Some(format!("style:{}", p.path).as_str());
+                        div()
+                            .relative()
+                            .child(
+                                icon_button(SharedString::from(format!("ps-{}", p.path)), "more", 15.5, cx, cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let key = format!("style:{path3}");
+                                    this.menu = if this.menu.as_deref() == Some(key.as_str()) { None } else { Some(key) };
+                                    cx.notify();
+                                }))
+                                .size(px(22.))
+                                .rounded(px(7.))
+                                .when(!style_open, |d| d.invisible().group_hover(group.clone(), |s| s.visible())),
+                            )
+                            .children(style_open.then(|| self.project_style_menu(&p.path, cx)))
+                    })
+                    .child(
+                        icon_button(SharedString::from(format!("pn-{}", p.path)), "plus", 15.5, cx, cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.new_thread_in(path2.clone(), cx);
+                        }))
+                        .size(px(22.))
+                        .rounded(px(7.))
+                        .invisible()
+                        .group_hover(group, |s| s.visible()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.collapsed.remove(&path) {
+                            this.collapsed.insert(path.clone());
+                        }
+                        cx.notify();
+                    })),
+            );
+            if !open {
+                continue;
+            }
+            let limit = if !query.is_empty() || self.expanded.contains(&p.path) { usize::MAX } else { 5 };
+            for th in matches.iter().take(limit) {
+                let sel = !self.settings_open && self.active.as_deref() == Some(th.id.as_str());
+                let running = self.sessions.get(&th.id).is_some_and(|s| s.running);
+                let thread = (*th).clone();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("t-{}", th.id)))
+                        .h(px(30.))
+                        .pl(px(33.))
+                        .pr(px(10.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(9.))
+                        .cursor_pointer()
+                        .when(sel, |d| d.bg(t.selected))
+                        .when(!sel, |d| d.hover(|s| s.bg(t.hover)))
+                        .group(SharedString::from(format!("tg-{}", th.id)))
+                        .child(div().flex_1().truncate().text_size(px(13.)).text_color(if sel { t.text } else { t.muted }).child(th.title.clone()))
+                        .child({
+                            let id = th.id.clone();
+                            let g = SharedString::from(format!("tg-{}", th.id));
+                            div()
+                                .id(SharedString::from(format!("tf-{}", th.id)))
+                                .h(px(20.))
+                                .px(px(4.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.hover))
+                                .invisible()
+                                .group_hover(g, |s| s.visible())
+                                .child(icon("fork", 14.5, t.faint))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.fork_thread(id.clone(), cx);
+                                }))
+                        })
+                        .child({
+                            let id = th.id.clone();
+                            let g = SharedString::from(format!("tg-{}", th.id));
+                            div()
+                                .id(SharedString::from(format!("ta-{}", th.id)))
+                                .h(px(20.))
+                                .px(px(4.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.hover))
+                                .invisible()
+                                .group_hover(g, |s| s.visible())
+                                .child(icon("archive", 14.5, t.faint))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_archive(id.clone(), cx);
+                                }))
+                        })
+                        .child({
+                            let confirm = self.menu.as_deref() == Some(format!("del:{}", th.id).as_str());
+                            let id = th.id.clone();
+                            let g = SharedString::from(format!("tg-{}", th.id));
+                            div()
+                                .id(SharedString::from(format!("td-{}", th.id)))
+                                .h(px(20.))
+                                .px(px(4.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.hover))
+                                .when(!confirm, |d| d.invisible().group_hover(g, |s| s.visible()).child(icon("trash", 14.5, t.faint)))
+                                .when(confirm, |d| d.child(div().text_size(px(11.5)).text_color(t.danger).child(tr("Delete?"))))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let key = format!("del:{id}");
+                                    if this.menu.as_deref() == Some(key.as_str()) {
+                                        this.delete_thread(id.clone(), cx);
+                                    } else {
+                                        this.menu = Some(key);
+                                        cx.notify();
+                                    }
+                                }))
+                        })
+                        .child(if running {
+                            spinner(SharedString::from(format!("sp-{}", th.id)), 13., t.muted).into_any_element()
+                        } else if self.unseen.contains(&th.id) {
+                            div().size(px(7.)).mr(px(4.)).rounded_full().bg(t.text).into_any_element()
+                        } else {
+                            div().text_size(px(11.5)).text_color(t.faint).child(threads::ago(th.updated)).into_any_element()
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| this.open(&thread, cx))),
+                );
+            }
+            if matches.len() > limit {
+                let path = p.path.clone();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("more-{}", p.path)))
+                        .h(px(28.))
+                        .pl(px(33.))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(12.5))
+                        .text_color(t.faint)
+                        .hover(|s| s.text_color(t.soft))
+                        .child(tr("Show more"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.expanded.insert(path.clone());
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        if query.is_empty() && (!self.archived.is_empty() || self.show_archived) {
+            let n = self.archived.len();
+            let showing = self.show_archived;
+            list = list.child(
+                div()
+                    .id("show-archived")
+                    .mt(px(10.))
+                    .h(px(28.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(9.))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .text_color(t.faint)
+                    .hover(|s| s.bg(t.hover).text_color(t.soft))
+                    .child(icon("archive", 14.5, t.faint))
+                    .child(if showing { tr("Back to tasks") } else { crate::tf!("Archived ({n})", n = n) })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_archived = !this.show_archived;
+                        cx.notify();
+                    })),
+            );
+        }
+        list
+    }
+
+    fn render_settings_nav(&self, cx: &mut Context<Self>) -> gpui::Div {
+        use crate::view_extensions::Tab;
+        let t = *Theme::get(cx);
+        let section = self.prefs.section;
+        let ext = self.ext.open;
+        let tab = self.ext.tab;
+        let q = self.prefs.search.read(cx).text().trim().to_ascii_lowercase();
+        let matches = |label: &str| q.is_empty() || label.to_ascii_lowercase().contains(&q) || tr(label).to_ascii_lowercase().contains(&q);
+        let title = |label: &str| div().pt(px(14.)).pb(px(4.)).px(px(10.)).text_size(px(11.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.faint).child(tr(label));
+        let on = |s: Section| !ext && section == s;
+        let mut nav = div().flex().flex_col().gap(px(2.)).px(px(8.)).pt(px(4.));
+        nav = nav.child(
+            div()
+                .id("s-back-app")
+                .h(px(32.))
+                .px(px(10.))
+                .mb(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(9.))
+                .cursor_pointer()
+                .text_size(px(13.))
+                .text_color(t.soft)
+                .hover(|s| s.bg(t.hover).text_color(t.text))
+                .child(icon("arrow-left", 14., t.muted))
+                .child(tr("Back to app"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings_open = false;
+                    this.ext.open = false;
+                    cx.notify();
+                })),
+        );
+        nav = nav.child(
+            div()
+                .h(px(34.))
+                .mx(px(2.))
+                .mb(px(10.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded_full()
+                .bg(t.field)
+                .child(icon("search", 13., t.faint))
+                .child(div().flex_1().min_w_0().child(self.prefs.search.clone())),
+        );
+        let prefs_items = [
+            (Section::General, "s-general", "s-general", "General"),
+            (Section::Appearance, "s-appearance", "s-appearance", "Appearance"),
+            (Section::Memory, "s-memory", "book", "Memory"),
+            (Section::Shortcuts, "s-shortcuts", "s-shortcuts", "Shortcuts"),
+        ];
+        if prefs_items.iter().any(|(_, _, _, l)| matches(l)) {
+            nav = nav.child(title("Preferences"));
+            for (sec, id, ic, label) in prefs_items {
+                if matches(label) {
+                    nav = nav.child(self.nav_row(id, ic, tr(label), None, on(sec), cx).on_click(cx.listener(move |this, _, _, cx| this.show_settings(sec, cx))));
+                }
+            }
+        }
+        let intel_items = [
+            (Section::Providers, "s-providers", "s-providers", "Providers", None),
+            (Section::Runtime, "s-runtime", "settings", "Agent & Runtime", Some("Beta")),
+            (Section::Usage, "s-usage", "s-usage", "Usage", None),
+        ];
+        if intel_items.iter().any(|(_, _, _, l, _)| matches(l)) {
+            nav = nav.child(title("Intelligence"));
+            for (sec, id, ic, label, badge) in intel_items {
+                if matches(label) {
+                    let row = self.nav_row(id, ic, tr(label), badge, on(sec), cx).on_click(cx.listener(move |this, _, _, cx| this.show_settings(sec, cx)));
+                    nav = nav.child(row);
+                }
+            }
+        }
+        let ext_items = [
+            (Tab::Connectors, "s-ext-c", "s-connectors", "Connectors"),
+            (Tab::Servers, "s-ext-m", "link", "MCP servers"),
+            (Tab::Skills, "s-ext-s", "book", "Skills"),
+            (Tab::Agents, "s-ext-a", "s-agents", "Subagents and rules"),
+            (Tab::Plugins, "s-ext-p", "s-plugins", "Plugins"),
+        ];
+        if ext_items.iter().any(|(_, _, _, l)| matches(l)) {
+            nav = nav.child(title("Extensions"));
+            for (tb, id, ic, label) in ext_items {
+                if matches(label) {
+                    nav = nav.child(self.nav_row(id, ic, tr(label), None, ext && tab == tb, cx).on_click(cx.listener(move |this, _, _, cx| this.show_extensions(tb, cx))));
+                }
+            }
+        }
+        if matches("About") {
+            nav = nav.child(div().h(px(8.))).child(self.nav_row("s-about", "s-about", tr("About"), None, on(Section::About), cx).on_click(cx.listener(|this, _, _, cx| this.show_settings(Section::About, cx))));
+        }
+        nav
+    }
+
+    pub fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = *Theme::get(cx);
+        let body = if self.settings_open {
+            div().flex_1().child(self.render_settings_nav(cx)).into_any_element()
+        } else if self.crew.open {
+            div().flex_1().min_h_0().flex().flex_col().child(self.render_crew_sidebar(cx)).into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .px(px(8.))
+                        .child(self.nav_row("new", "compose", tr("New task"), None, false, cx).on_click(cx.listener(|this, _, _, cx| this.new_thread(cx))))
+                        .child(if self.searching {
+                            div()
+                                .h(px(34.))
+                                .my(px(2.))
+                                .px(px(12.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .rounded_full()
+                                .bg(t.field)
+                                .child(icon("search", 14., t.faint))
+                                .child(div().flex_1().min_w_0().text_size(px(13.)).child(self.search.clone()))
+                                .child(icon_button("search-close", "close", 13., cx, cx.listener(|this, _, _, cx| {
+                                    this.searching = false;
+                                    this.search.update(cx, |s, cx| s.clear(cx));
+                                    cx.notify();
+                                })).size(px(20.)).rounded_full())
+                                .into_any_element()
+                        } else {
+                            self.nav_row("search", "search", tr("Search"), None, false, cx)
+                                .on_click(cx.listener(|this, _, window, cx| this.start_search(window, cx)))
+                                .into_any_element()
+                        })
+                        .child(self.nav_row("tides", "tides", tr("Tides"), None, self.tides.open, cx).on_click(cx.listener(|this, _, _, cx| this.show_tides(cx))))
+                        .when(crate::config::crew_beta_enabled(), |d| {
+                            d.child(self.nav_row("crew", "crew", tr("Crew"), None, self.crew.open, cx).on_click(cx.listener(|this, _, _, cx| this.open_crew(cx))))
+                        })
+                        .child(self.nav_row("ext", "puzzle", tr("Extensions"), None, false, cx).on_click(cx.listener(|this, _, _, cx| this.show_extensions(crate::view_extensions::Tab::Connectors, cx)))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .pl(px(16.))
+                        .pr(px(10.))
+                        .pt(px(18.))
+                        .child(
+                            div()
+                                .id("toggle-projects")
+                                .group("proj-hdr")
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .cursor_pointer()
+                                .text_size(px(12.))
+                                .text_color(t.faint)
+                                .hover(|s| s.text_color(t.soft))
+                                .child(tr("Projects"))
+                                .child(icon(if self.projects_hidden { "chevron-right" } else { "chevron-down" }, 10., t.faint).invisible().group_hover("proj-hdr", |s| s.visible()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.projects_hidden = !this.projects_hidden;
+                                    cx.notify();
+                                })),
+                        )
+                        .child({
+                            let open = self.menu.as_deref() == Some("addproj");
+                            div()
+                                .relative()
+                                .child(icon_button("addproj", "folder-add", 16.5, cx, cx.listener(|this, _, _, cx| {
+                                    this.menu = if this.menu.as_deref() == Some("addproj") { None } else { Some("addproj".into()) };
+                                    cx.notify();
+                                })).size(px(24.)).rounded(px(7.)))
+                                .children(open.then(|| {
+                                    let row = |id: &'static str, ic: &'static str, label: String| {
+                                        div().id(id).h(px(30.)).px(px(8.)).flex().items_center().gap(px(9.)).rounded(px(8.)).cursor_pointer().hover(|s| s.bg(t.hover)).text_size(px(13.)).text_color(t.soft).child(icon(ic, 16.5, t.soft)).child(label)
+                                    };
+                                    gpui::deferred(gpui::anchored().snap_to_window_with_margin(px(8.)).child(crate::ui::appear(
+                                        "addproj-menu",
+                                        div()
+                                            .id("addproj-pop")
+                                            .mt(px(26.))
+                                            .w(px(200.))
+                                            .p(px(5.))
+                                            .rounded(px(12.))
+                                            .bg(t.menu)
+                                            .shadow_lg()
+                                            .occlude()
+                                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                                this.menu = None;
+                                                cx.notify();
+                                            }))
+                                            .child(row("ap-open", "folder", tr("Open folder")).on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))))
+                                            .child(row("ap-new", "folder-add", tr("New project")).on_click(cx.listener(|this, _, _, cx| this.create_project(cx)))),
+                                        -4.,
+                                    )))
+                                    .priority(1)
+                                }))
+                        }),
+                )
+                .child(div().id("threads").flex_1().min_h_0().overflow_y_scroll().when(!self.projects_hidden, |d| d.child(self.render_threads(cx))))
+                .child(
+                    div()
+                        .p(px(8.))
+                        .when_some(match &self.update {
+                            crate::update::State::Available(r) => Some(r.version.clone()),
+                            _ => None,
+                        }, |d, version| {
+                            d.child(self.nav_row("update", "download", crate::tf!("Update to {version}", version = version), None, false, cx).on_click(cx.listener(|this, _, _, cx| this.show_settings(crate::view_settings::Section::About, cx))))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(div().flex_1().min_w_0().child(self.nav_row("settings", "settings", tr("Settings"), None, false, cx).on_click(cx.listener(|this, _, _, cx| this.show_settings(this.prefs.section, cx)))))
+                                .when(crate::config::glide_beta_enabled(), |d| {
+                                    d.child(
+                                        div()
+                                            .id("glide-btn")
+                                            .size(px(34.))
+                                            .rounded_full()
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .when(self.glide.open || self.glide.hud_open, |d| d.bg(t.selected))
+                                            .hover(|s| s.bg(t.hover))
+                                            .child(icon("glide", 18., if self.glide.open || self.glide.hud_open { t.text } else { t.soft }))
+                                            .on_click(cx.listener(|this, _, _, cx| this.open_glide(cx))),
+                                    )
+                                }),
+                        ),
+                )
+                .into_any_element()
+        };
+        let _ = window;
+        div()
+            .w(px(260.))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(52.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px(px(10.))
+                    .map(crate::ui::window_drag)
+                    .when(!cfg!(target_os = "macos"), |d| d.child(div().pl(px(6.)).child(crate::ui::wordmark(13., t.text))))
+                    .child(div().flex_1())
+                    .child(self.nav_arrows(cx))
+                    .when(self.crew.open, |d| {
+                        d.child(icon_button("crew-home", "home", 18.5, cx, cx.listener(|this, _, _, cx| {
+                            this.crew.open = false;
+                            this.crew.inspector_open = false;
+                            cx.notify();
+                        })))
+                    })
+                    .child(icon_button("collapse", "sidebar", 19., cx, cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))),
+            )
+            .child(body)
+    }
+
+    fn nav_arrows(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let (back, fwd) = (!self.nav_back.is_empty() || self.settings_open || self.ext.open, !self.nav_fwd.is_empty());
+        div()
+            .flex()
+            .items_center()
+            .mr(px(2.))
+            .child(icon_button("nav-back", "arrow-left", 19., cx, cx.listener(|this, _, _, cx| this.go_back(cx))).when(!back, |d| d.opacity(0.35)))
+            .child(icon_button("nav-fwd", "arrow-right", 19., cx, cx.listener(|this, _, _, cx| this.go_forward(cx))).when(!fwd, |d| d.opacity(0.35)))
+    }
+
+    fn project_style_menu(&self, path: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = *Theme::get(cx);
+        let (current, color) = crate::config::project_style(path);
+        let mut icons = div().flex().flex_wrap().gap(px(2.)).w(px(196.));
+        for (i, name) in crate::config::PROJECT_ICONS.iter().enumerate() {
+            let p = path.to_string();
+            let on = current.as_deref() == Some(*name) || (current.is_none() && i == 0);
+            icons = icons.child(
+                div()
+                    .id(("pi", i))
+                    .size(px(30.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(t.selected))
+                    .hover(|s| s.bg(t.hover))
+                    .child(icon(name, 18., if on { t.text } else { t.muted }))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = crate::config::set_project_style(&p, Some(name), None);
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut colors = div().flex().gap(px(6.)).pt(px(6.));
+        for (i, c) in crate::config::PROJECT_COLORS.iter().enumerate() {
+            let p = path.to_string();
+            let fill: gpui::Hsla = if *c == 0 { t.muted } else { gpui::rgb(*c).into() };
+            let on = color == *c;
+            colors = colors.child(
+                div()
+                    .id(("pc", i))
+                    .size(px(18.))
+                    .p(px(3.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(t.selected))
+                    .child(div().size_full().rounded_full().bg(fill))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = crate::config::set_project_style(&p, None, Some(*c));
+                        cx.notify();
+                    })),
+            );
+        }
+        gpui::deferred(
+            gpui::anchored().snap_to_window_with_margin(px(8.)).child(
+                div()
+                    .id("style-menu")
+                    .mt(px(26.))
+                    .p(px(8.))
+                    .rounded(px(14.))
+                    .bg(t.menu)
+                    .shadow_lg()
+                    .occlude()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.menu = None;
+                        this.renaming = None;
+                        cx.notify();
+                    }))
+                    .when(self.renaming.as_deref() == Some(path), |d| {
+                        d.child(
+                            div()
+                                .w(px(196.))
+                                .pb(px(8.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(crate::ui::field(&self.rename_input, cx))
+                                .child(crate::ui::button("pm-rename-save", tr("Save"), true, cx).on_click(cx.listener(|this, _, _, cx| this.finish_rename(cx)))),
+                        )
+                    })
+                    .child(icons)
+                    .child(colors)
+                    .child({
+                        let (p1, p2, p3) = (path.to_string(), path.to_string(), path.to_string());
+                        let pinned = crate::db::project_pinned(path);
+                        let row = |id: &'static str, ic: &'static str, label: String, color: gpui::Hsla| {
+                            div()
+                                .id(id)
+                                .mt(px(2.))
+                                .h(px(30.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap(px(9.))
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.hover))
+                                .text_size(px(13.))
+                                .text_color(color)
+                                .child(icon(ic, 16.5, color))
+                                .child(label)
+                        };
+                        div()
+                            .pt(px(8.))
+                            .flex()
+                            .flex_col()
+                            .child(row("pm-rename", "edit", tr("Rename"), t.soft).on_click(cx.listener(move |this, _, window, cx| {
+                                let name = crate::threads::display_name(&p3);
+                                this.renaming = Some(p3.clone());
+                                this.rename_input.update(cx, |i, cx| i.set_text(name, cx));
+                                window.focus(&gpui::Focusable::focus_handle(this.rename_input.read(cx), cx), cx);
+                                cx.notify();
+                            })))
+                            .child(row("pm-pin", if pinned { "pin-off" } else { "pin" }, tr(if pinned { "Unpin" } else { "Pin to top" }), t.soft).on_click(cx.listener(move |this, _, _, cx| this.toggle_pin(p1.clone(), cx))))
+                            .child(row("pm-hide", "trash", tr("Remove from sidebar"), t.danger).on_click(cx.listener(move |this, _, _, cx| this.hide_project(p2.clone(), cx))))
+                    }),
+            ),
+        )
+        .priority(1)
+        .into_any_element()
+    }
+
+    pub fn start_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sidebar {
+            self.toggle_sidebar(cx);
+        }
+        self.settings_open = false;
+        self.tides.open = false;
+        self.searching = true;
+        window.focus(&self.search.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    pub fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = *Theme::get(cx);
+        let (edit_count, adds, dels, _) = self.session().map(|s| s.edit_stats()).unwrap_or((0, 0, 0, None));
+        let total_files = edit_count.max(self.git_changes.len());
+        let has_preview = self.session().and_then(|s| s.detect_preview_url()).is_some();
+        let rounded = crate::theme::rounded_canvas();
+        let top_h = if rounded { 38. } else { 50. };
+        div()
+            .h(px(top_h))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(12.))
+            .map(crate::ui::window_drag)
+            .when(!self.sidebar, |d| {
+                let left_pad = if cfg!(target_os = "macos") { if rounded { 88. } else { 94. } } else { 12. };
+                d.pl(px(left_pad))
+                    .gap(px(4.))
+                    .child(icon_button("expand", "sidebar", 17., cx, cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))))
+                    .child(icon_button("new2", "compose", 17., cx, cx.listener(|this, _, _, cx| this.new_thread(cx))))
+                    .child(self.nav_arrows(cx))
+            })
+            .when(!self.settings_open && !self.is_empty_thread(), |d| {
+                let title = self.title();
+                d.child(
+                    div().flex_1().min_w_0().overflow_hidden().pr(px(8.)).child(crate::ui::appear(
+                        SharedString::from(format!("hdr-{title}")),
+                        div()
+                            .pl(px(8.))
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child({
+                                let cwd = self.cwd.clone();
+                                div()
+                                    .id("hdr-project")
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .py(px(3.))
+                                    .rounded(px(7.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.hover).text_color(t.text))
+                                    .text_size(px(14.))
+                                    .text_color(t.muted)
+                                    .child(self.project_name())
+                                    .on_click(cx.listener(move |this, _, _, cx| this.new_thread_in(cwd.clone(), cx)))
+                            })
+                            .child(div().flex_none().text_size(px(14.)).text_color(t.faint).child("/"))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(title)),
+                        4.,
+                    )),
+                )
+            })
+            .when(self.settings_open || self.is_empty_thread(), |d| d.child(div().flex_1()))
+            .when(!self.settings_open && !self.is_empty_thread(), |d| {
+                let id = self.active.clone().unwrap_or_default();
+                d.child(icon_button("tb-fork", "fork", 16.5, cx, cx.listener(move |this, _, _, cx| this.fork_thread(id.clone(), cx))))
+            })
+            .when(!self.settings_open && has_preview, |d| {
+                d.child(
+                    div()
+                        .id("tb-preview")
+                        .h(px(28.))
+                        .px(px(8.))
+                        .mr(px(2.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .rounded(px(9.))
+                        .cursor_pointer()
+                        .text_size(px(12.5))
+                        .text_color(if self.right_panel && self.right_tab == crate::app::RightTab::Browser { t.text } else { t.muted })
+                        .hover(|s| s.bg(t.hover).text_color(t.text))
+                        .child(icon("globe", 15.5, t.muted))
+                        .child(tr("Browser"))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_preview(None, cx))),
+                )
+            })
+            .when(!self.settings_open && total_files > 0, |d| {
+                d.child(
+                    div()
+                        .id("tb-changes")
+                        .h(px(28.))
+                        .px(px(8.))
+                        .mr(px(2.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .rounded(px(9.))
+                        .cursor_pointer()
+                        .text_size(px(12.5))
+                        .text_color(if self.right_panel && self.right_tab == crate::app::RightTab::Review { t.text } else { t.muted })
+                        .hover(|s| s.bg(t.hover).text_color(t.text))
+                        .child(icon("file-edit", 15.5, t.muted))
+                        .child(format!("{total_files}"))
+                        .when(adds + dels > 0, |x| {
+                            x.child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.))
+                                    .font_family("Geist Mono")
+                                    .text_size(px(11.5))
+                                    .child(div().text_color(t.good).child(format!("+{adds}")))
+                                    .child(div().text_color(t.danger).child(format!("-{dels}"))),
+                            )
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.right_tab = crate::app::RightTab::Review;
+                            if !this.right_panel {
+                                this.toggle_right_panel(cx);
+                            } else {
+                                this.refresh_git(cx);
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
+            .when(!self.settings_open, |d| {
+                d.child(icon_button("tb-panel", "panel", 18., cx, cx.listener(|this, _, _, cx| this.toggle_right_panel(cx))))
+            })
+            .when(!cfg!(target_os = "macos") && !self.right_panel, |d| d.pr(px(if cfg!(target_os = "windows") { 128. } else { 100. })))
+    }
+
+    pub fn window_controls(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let t = *Theme::get(cx);
+        let win = cfg!(target_os = "windows");
+        let button = |id: &'static str, ic: &'static str, area: gpui::WindowControlArea, danger: bool| {
+            let base = div().id(id).flex().items_center().justify_center().cursor_pointer().window_control_area(area);
+            let base = if win { base.w(px(38.)).h(px(26.)).rounded(px(6.)) } else { base.size(px(22.)).rounded_full().bg(t.hover) };
+            base.hover(move |s| if danger && win { s.bg(gpui::rgb(0xc42b1c)) } else { s.bg(t.selected) }).child(icon(ic, if win { 10. } else { 9. }, t.soft))
+        };
+        let _ = window.is_maximized();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(if win { 0. } else { 8. }))
+            .child(button("win-min", "win-min", gpui::WindowControlArea::Min, false).on_click(|_, window, _| window.minimize_window()))
+            .child(button("win-max", "win-max", gpui::WindowControlArea::Max, false).on_click(|_, window, _| window.zoom_window()))
+            .child(button("win-close", "win-close", gpui::WindowControlArea::Close, true).on_click(|_, window, _| window.remove_window()))
+    }
+}

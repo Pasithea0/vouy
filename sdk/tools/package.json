@@ -1,0 +1,9 @@
+{
+  "name": "libvouy-build-tools",
+  "private": true,
+  "description": "Tools that build libvouy's packaged files",
+  "type": "module",
+  "devDependencies": {
+    "binaryen": "132.0.0"
+  }
+}

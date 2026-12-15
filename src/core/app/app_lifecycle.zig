@@ -1,0 +1,3350 @@
+const std = @import("std");
+const build_options = @import("build_options");
+const builtin = @import("builtin");
+const io_mod = @import("../shared/io.zig");
+const config_runtime = @import("../config/config_runtime.zig");
+const credentials = @import("../auth/credentials.zig");
+const host = @import("../hosts/host.zig");
+const model_provider = @import("../config/model_provider.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const process_group = @import("../shared/process_group.zig");
+const closer = @import("../agent/runtime/closer.zig");
+const mcp_host = @import("../mcp_host/host.zig");
+const close_latch = @import("../shared/close_latch.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
+const shared_theme = @import("../shared/theme.zig");
+const signal_disposition = @import("../shared/signal_disposition.zig");
+const job_stop = @import("../shared/job_stop.zig");
+const themes = @import("../themes/themes.zig");
+const record_tape = @import("../workspace/record_tape.zig");
+const types = @import("../shared/types.zig");
+const startup_state = @import("../config/startup_state.zig");
+const ui_render = @import("../../ui/render.zig");
+const transcript_presentation = @import("../output/transcript_presentation.zig");
+const shell_runtime = @import("../../ui/shell_runtime.zig");
+const wait = @import("../wait/wait.zig");
+const terminal_env = @import("../shared/terminal_env.zig");
+const test_pty = @import("../shared/test_pty.zig");
+const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const program_status = @import("../../ui/terminal/program_status.zig");
+const terminal_progress = @import("../../ui/terminal/terminal_progress.zig");
+const terminal_diff = @import("../../ui/render_engine/terminal_diff.zig");
+const transcript_runtime = @import("../../ui/transcript/runtime.zig");
+
+const Allocator = std.mem.Allocator;
+const Metrics = types.Metrics;
+const PermissionMode = types.PermissionMode;
+const CursorPosition = shell_runtime.CursorPosition;
+const TerminalState = shell_runtime.TerminalState;
+const launch_cursor = shell_runtime.launch_cursor;
+const LaunchCursor = launch_cursor.LaunchCursor;
+const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
+pub const ResizeHandler = shell_runtime.ResizeHandler;
+pub const default_permission_mode = config_runtime.default_permission_mode;
+
+/// Compile-time terminal restoration for one async-signal-safe `write(2)` call.
+/// Resets terminal modes and the text color and background a theme may have set,
+/// clears vouy's terminal title and program status (plus OSC 9;4 progress when
+/// the terminal supports it), and ends with a newline before the next shell
+/// prompt.
+const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence ++ ui_render.terminal_title_clear_sequence ++ program_status.clear_sequence;
+const abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
+const progress_abnormal_exit_restore = abnormal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
+const tmux_abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[>4;0m\n";
+const normal_exit_restore_prefix = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence ++ program_status.clear_sequence;
+const normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
+const progress_normal_exit_restore = normal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
+const tmux_normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[>4;0m";
+const alternate_screen_enter = "\x1b[?1049h";
+const alternate_mouse_tracking_enter = "\x1b[?1000h\x1b[?1006h";
+
+/// Original handlers, written at bootstrap and restored at shutdown. Null
+/// for a signal the install left ignored. Signal context never mutates them.
+var old_sigterm_action: ?std.posix.Sigaction = null;
+var old_sighup_action: ?std.posix.Sigaction = null;
+/// From the install to the uninstall, which claims the end of vouy even when
+/// SIGINT alone has the close handler.
+var close_handlers_installed = false;
+
+/// The restore the close handlers chose, for the closer's cut of an exit that
+/// had not given the terminal back yet. Written with the handlers.
+var cut_restore: []const u8 = abnormal_exit_restore;
+
+/// Set once the exit gave the terminal back, so neither a cut nor a close
+/// signal during the exit restores it a second time.
+var terminal_given_back: std.atomic.Value(bool) = .init(false);
+
+/// The exit's last words, kept as the exit learns them so a cut can write
+/// them from the closer thread or a signal handler: the notices no frame
+/// showed (`OwedNotices`), the line that counts the prompts the exit dropped
+/// before they started, then the resume line.
+var cut_owed_notices: [owed_notices_max_bytes]u8 = undefined;
+var cut_owed_notices_len: std.atomic.Value(usize) = .init(0);
+var cut_unsent_line: [96]u8 = undefined;
+var cut_unsent_line_len: std.atomic.Value(usize) = .init(0);
+var cut_resume_line: [512]u8 = undefined;
+var cut_resume_line_len: std.atomic.Value(usize) = .init(0);
+
+/// Set by `beginExit`. Only an exit that began writes its last words once:
+/// a host that never began one, as the unit tests' apps, writes its own.
+var exit_began: std.atomic.Value(bool) = .init(false);
+
+/// The exit's own lines on the terminal once it gave the terminal back: the
+/// line that says vouy is stopping, its erase, and the last words. Each writer
+/// takes `exit_screen_lock` with the close signals blocked on its thread, so
+/// a close signal's handler never waits on a lock its own thread holds, and
+/// the line, its erase, and the words never interleave
+/// (`tests/tla/tui_close/TuiClose.tla` LineClean).
+var exit_screen_lock: std.atomic.Value(bool) = .init(false);
+/// Under the lock: taken by the first of the exit's own end, a cut, or a
+/// close signal's handler, which writes the last words, so they appear once
+/// and no stopping line comes after them.
+var exit_lines_taken = false;
+/// Under the lock: the stopping line is on the screen, so the end that takes
+/// the last words erases it first.
+var stopping_line_shown = false;
+/// Each form of the stopping line in vouy's own theme, kept by `beginExit`
+/// before the closer can show one (`ui_render.stopping_line_forms`).
+var stopping_lines: [ui_render.stopping_line_forms.len][96]u8 = undefined;
+var stopping_line_lens: [ui_render.stopping_line_forms.len]usize = @splat(0);
+/// Puts the cursor back on the stopping line's first column once it is
+/// written. A terminal that rewraps the line when the pane narrows keeps the
+/// cursor there, at the start of the rows the line then takes.
+const stopping_line_park = "\r";
+/// Erases the stopping line: from the cursor, on its first column, to the end
+/// of the screen. Below it is nothing but the line, so this clears every row
+/// a rewrap gave it, and it never moves up, so no row above the line is
+/// touched on any terminal.
+const stopping_line_erase = "\r\x1b[J";
+
+/// The tty mode vouy found at startup. Written once, before the close handlers
+/// are installed, and only read by them after that.
+var found_termios: ?std.posix.termios = null;
+
+/// Puts back the tty mode vouy found at startup. It runs in signal context, so it
+/// uses the raw call, whose result cannot be reported from there, and TCSANOW,
+/// which does not wait for queued output the way DRAIN and FLUSH do.
+/// `tests/tla/tui_close/TuiClose.tla` `TtyRestored` pins this restore.
+fn restoreFoundTty(fd: std.posix.fd_t) void {
+    const found = found_termios orelse return;
+    _ = std.c.tcsetattr(fd, .NOW, &found);
+}
+
+/// Kills every child a signal stops, vouy's runs in flight and the hook groups
+/// among them, restores terminal state, installs the default disposition,
+/// and re-raises. A terminal is left to its launcher's watchdog, which ends
+/// the shell's group once vouy's end closes its pipe. The closer reaches this
+/// too, so the TUI's close path stops hook groups as well (R3.9). Must remain
+/// async-signal-safe: only `kill(2)`, `tcsetattr(3)`, `write(2)`,
+/// `sigaction(2)`, and `raise(3)`.
+fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.SIG) void {
+    // A sign-in helper or git runs in a group of its own, so the terminal's
+    // signal never reached it (`tests/tla/process_group/ProcessGroup.tla`
+    // `NoGroupAfterEnd`). The closer has already stopped them in its pass.
+    process_group.killLive();
+    // The exit already gave the terminal back, as a third Ctrl+C during the
+    // exit finds it: the restore again would move the shell's cursor.
+    if (!terminal_given_back.load(.acquire)) {
+        restoreFoundTty(std.posix.STDIN_FILENO);
+        // Signal context cannot recover from a failed async-signal-safe write.
+        _ = std.c.write(
+            std.posix.STDOUT_FILENO,
+            restore.ptr,
+            restore.len,
+        );
+    }
+    // A close signal after the exit kept its last words, such as one after
+    // its own end claimed the exit, still says them.
+    writeExitLines();
+
+    const default_action: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(sig, &default_action, null);
+    _ = std.c.raise(sig);
+}
+
+fn abnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
+    abnormalExitHandlerWithRestore(abnormal_exit_restore, sig);
+}
+
+fn progressAbnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
+    abnormalExitHandlerWithRestore(progress_abnormal_exit_restore, sig);
+}
+
+fn tmuxAbnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
+    abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, sig);
+}
+
+/// A terminal that hangs up is a closed window too, and vouy often sees the
+/// hang-up before SIGHUP. With any agent's turn running, main's, another
+/// instance's, or a subagent's, vouy closes here as the closer does: it saves
+/// every request in flight marked clean and ends by SIGHUP. Each turn stays
+/// open, and the next launch resumes main's and each instance's turn
+/// (`tests/tla/recovery/Resume.tla` Close, `tests/tla/tui_close/HangupClose.tla`
+/// RunningResumes); a subagent's work ends interrupted, and its report goes to
+/// main. A graceful shutdown would cancel those turns as Esc does, and nothing
+/// would send them again.
+/// Returns only when no turn is running.
+pub fn closeOnHangup(turn_running: bool) void {
+    if (!turn_running) {
+        // The exit that follows keeps this deadline (`closer.beginExit`).
+        _ = close_latch.setEndDeadline(closer.waitsEndFrom(io_mod.awakeMilliTimestamp()));
+        // The terminal's hang-up never reached a sign-in helper, git, or a
+        // hook in a group of its own, nor a terminal's job-control command,
+        // and releasing the terminal next puts SIGHUP's default back. So the
+        // close's own stop runs first: no child starts from here on, and every
+        // one stops by how it stops, terminals included
+        // (`tests/tla/process_group/ProcessGroup.tla` HangupStop,
+        // `tests/tla/recovery/HeadlessClose.tla` StopsByKind).
+        closer.stopEveryChild();
+        return;
+    }
+    // The window's SIGHUP often comes with the hang-up. Only one of the two
+    // closes: when the signal came first, its closer ends vouy.
+    closer.claimClose();
+    const saved = closer.saveAndStop();
+    debug_trace.logf("app", "event=closing cause=hangup records_saved={d} turn=left_open", .{saved});
+    if (io_mod.getenv("TMUX") != null) {
+        abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, std.posix.SIG.HUP);
+    } else if (terminal_progress.supported()) {
+        abnormalExitHandlerWithRestore(progress_abnormal_exit_restore, std.posix.SIG.HUP);
+    } else {
+        abnormalExitHandlerWithRestore(abnormal_exit_restore, std.posix.SIG.HUP);
+    }
+    // SIGHUP is blocked in this thread: end at once, with the status it
+    // gives, as a death by SIGHUP would.
+    std.c._exit(closer.signal_exit_base + @as(c_int, @intCast(@backingInt(std.posix.SIG.HUP))));
+}
+
+/// Installs handlers for SIGINT, SIGTERM, and SIGHUP, so an externally ended
+/// vouy saves the request in flight and restores the tty and the screen before
+/// dying. Raw mode turns the terminal's own Ctrl-C into a key, so a SIGINT
+/// here comes from outside. Called before raw mode turns on, with the tty
+/// mode vouy found at startup. A signal that vouy's parent ignored stays ignored
+/// (`signal_disposition.zig`).
+pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) void {
+    installAbnormalExitHandlersWithProgress(tmux, false, found);
+}
+
+fn installAbnormalExitHandlersWithProgress(
+    tmux: ?[]const u8,
+    progress_enabled: bool,
+    found: std.posix.termios,
+) void {
+    if (!shell_runtime.supports_resize_signal) return;
+    found_termios = found;
+
+    // SIGINT, SIGTERM, and SIGHUP close vouy through the closer: it saves
+    // every request in flight marked clean, then this restore re-raises
+    // (`closer.zig`). Without the closer, the restore runs as the handler.
+    const finish: closer.Finish = if (tmux != null)
+        tmuxAbnormalExitHandler
+    else if (progress_enabled)
+        progressAbnormalExitHandler
+    else
+        abnormalExitHandler;
+    cut_restore = if (tmux != null)
+        tmux_abnormal_exit_restore
+    else if (progress_enabled)
+        progress_abnormal_exit_restore
+    else
+        abnormal_exit_restore;
+    // Every close and cut asks the MCP servers to end before it kills them.
+    closer.setSignalChildren(mcp_host.signalServersForExit, mcp_host.serversLeftForExit);
+    const handler: std.posix.Sigaction.handler_fn = if (closer.start(finish)) closer.handler else finish;
+    const act: std.posix.Sigaction = .{
+        .handler = .{ .handler = handler },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+
+    old_sigterm_action = signal_disposition.installUnlessIgnored(std.posix.SIG.TERM, &act);
+    old_sighup_action = signal_disposition.installUnlessIgnored(std.posix.SIG.HUP, &act);
+    // The uninstall never puts SIGINT's old action back.
+    _ = signal_disposition.installUnlessIgnored(std.posix.SIG.INT, &act);
+    close_handlers_installed = true;
+}
+
+/// The exit's last words, which every end of it writes: its own end, a cut,
+/// and a close signal's handler.
+pub const ExitLastWords = struct {
+    /// The notices no frame showed yet, one a line (`OwedNotices.take`).
+    owed_notices: []const u8 = "",
+    /// How many prompts the exit dropped before they started (R3.8).
+    unsent_prompts: usize,
+    /// The resume line the exit's close prints, in vouy's own theme, or null
+    /// when it prints none.
+    resume_line: ?[]const u8,
+};
+
+/// Begins the app's own exit (`closer.beginExit`): from here one deadline
+/// bounds it, and past it, or on a close signal such as a third Ctrl+C, the
+/// closer cuts it, saves and stops, and ends vouy with the exit's last words.
+/// The words are a fact of the exit's start, so they are kept before the
+/// closer can see the exit: a cut at once after it still writes them
+/// (`tests/tla/tui_close/TuiClose.tla` LastWords).
+pub fn beginExit(words: ExitLastWords) void {
+    keepExitOwedNotices(words.owed_notices);
+    noteExitUnsentPrompts(words.unsent_prompts);
+    if (words.resume_line) |line| keepExitResumeLine(line);
+    keepStoppingLines();
+    exit_began.store(true, .release);
+    // A slow exit says that vouy is stopping, not stuck, once it has run as
+    // long as the activity row lets any wait run unnamed.
+    closer.beginExit(exitCutFinish, .{ .after_ms = @intCast(wait.wait_grace_ms), .show = showStoppingLine });
+}
+
+/// Room for the notices an exit can still owe, with the line that counts the ones left out.
+pub const owed_notices_max_bytes = 2048;
+const owed_left_out_room = 64;
+
+/// The notices written to an agent's transcript that no frame has shown on that transcript, which the person has
+/// not seen, in the order written. Each keeps the screen of the agent whose transcript it went to, and a frame
+/// that paints an agent's transcript clears only that agent's (`painted`): a switch to another agent before a frame
+/// leaves them owed. The exit writes the ones left first among its last words, so an input pass that writes a
+/// notice and then ends vouy, such as a second `/close` right after the first, does not lose it (R3.8).
+pub const OwedNotices = struct {
+    const max_entries = 64;
+    /// The closing reset for a body with a style of its own, so none reaches the lines after it.
+    const style_reset = "\x1b[0m";
+
+    /// A notice's bytes in `bytes`, with its newline; `len` 0 for one that did not fit, which the exit counts.
+    const Entry = struct { screen: u64, start: u16, len: u16 };
+
+    bytes: [owed_notices_max_bytes]u8 = undefined,
+    used: usize = 0,
+    entries: [max_entries]Entry = undefined,
+    count: usize = 0,
+    /// Notices past `max_entries`, whose own entries are not kept.
+    untracked: usize = 0,
+    /// The screen every untracked notice went to, or null once they went to more than one: then no paint
+    /// can tell which it showed, so the count stays, and may count one a paint showed, but never drops one.
+    untracked_screen: ?u64 = null,
+
+    /// A notice `body` went to the transcript of the agent on screen `screen`.
+    pub fn note(self: *OwedNotices, screen: u64, body: []const u8) void {
+        if (body.len == 0) return;
+        if (self.count == max_entries) {
+            if (self.untracked == 0) {
+                self.untracked_screen = screen;
+            } else if (self.untracked_screen != screen) {
+                self.untracked_screen = null;
+            }
+            self.untracked += 1;
+            return;
+        }
+        const reset: []const u8 = if (std.mem.findScalar(u8, body, 0x1b) != null) style_reset else "";
+        const size = body.len + reset.len + 1;
+        // Once one did not fit, none after it is written either, so none comes ahead of one left out.
+        const fits = !self.leftOut() and size <= owed_notices_max_bytes - owed_left_out_room - self.used;
+        self.entries[self.count] = .{ .screen = screen, .start = @intCast(self.used), .len = if (fits) @intCast(size) else 0 };
+        self.count += 1;
+        if (!fits) return;
+        const line = self.bytes[self.used..][0..size];
+        @memcpy(line[0..body.len], body);
+        @memcpy(line[body.len..][0..reset.len], reset);
+        line[size - 1] = '\n';
+        self.used += size;
+    }
+
+    /// A frame painted the transcript of the agent on screen `screen`, and that agent's notices with it.
+    pub fn painted(self: *OwedNotices, screen: u64) void {
+        var kept: usize = 0;
+        var used: usize = 0;
+        for (self.entries[0..self.count]) |entry| {
+            if (entry.screen == screen) continue;
+            @memmove(self.bytes[used..][0..entry.len], self.bytes[entry.start..][0..entry.len]);
+            self.entries[kept] = .{ .screen = entry.screen, .start = @intCast(used), .len = entry.len };
+            used += entry.len;
+            kept += 1;
+        }
+        self.count = kept;
+        self.used = used;
+        if (self.untracked_screen == screen) {
+            self.untracked = 0;
+            self.untracked_screen = null;
+        }
+    }
+
+    fn leftOut(self: *const OwedNotices) bool {
+        for (self.entries[0..self.count]) |entry| {
+            if (entry.len == 0) return true;
+        }
+        return false;
+    }
+
+    /// The owed notices, one a line in the order written, and a line that counts the ones that did not fit.
+    pub fn take(self: *OwedNotices) []const u8 {
+        var left_out = self.untracked;
+        for (self.entries[0..self.count]) |entry| {
+            if (entry.len == 0) left_out += 1;
+        }
+        var end = self.used;
+        if (left_out > 0) {
+            // `note` keeps `owed_left_out_room` free for this line, which every count fits.
+            var count_buf: [owed_left_out_room]u8 = undefined;
+            const line = if (left_out == 1)
+                "1 more notice was not shown.\n"
+            else
+                std.mem.print(&count_buf, "{d} more notices were not shown.\n", .{left_out}) catch "More notices were not shown.\n";
+            @memcpy(self.bytes[end..][0..line.len], line);
+            end += line.len;
+        }
+        return self.bytes[0..end];
+    }
+};
+
+fn keepExitOwedNotices(text: []const u8) void {
+    const len = @min(text.len, cut_owed_notices.len);
+    @memcpy(cut_owed_notices[0..len], text[0..len]);
+    cut_owed_notices_len.store(len, .release);
+}
+
+/// The notices the exit kept (`OwedNotices`), for its own end to write first.
+pub fn keptOwedNotices() []const u8 {
+    return cut_owed_notices[0..cut_owed_notices_len.load(.acquire)];
+}
+
+/// Keeps each form of the stopping line in vouy's own theme, while the theme
+/// is still vouy's to read.
+fn keepStoppingLines() void {
+    for (&stopping_lines, &stopping_line_lens, 0..) |*buffer, *len, index| {
+        // Every form fits its buffer; without one the exit shows none.
+        const line_len = if (ui_render.formatOwnStoppingLine(buffer[0 .. buffer.len - stopping_line_park.len], index)) |line| line.len else |_| 0;
+        len.* = 0;
+        if (line_len == 0) continue;
+        @memcpy(buffer[line_len..][0..stopping_line_park.len], stopping_line_park);
+        len.* = line_len + stopping_line_park.len;
+    }
+}
+
+/// The closer's notice for an exit that still runs past its grace: writes
+/// the stopping line where the footer was, in the longest form narrower than
+/// the terminal is now, so it never wraps. Returns false while the exit has
+/// not given the terminal back, so the closer asks again. Writes nothing once
+/// an end took the last words, so the line never comes after them, nor when
+/// stdout is no terminal, such as one that hung up, nor when even the
+/// shortest form does not fit.
+fn showStoppingLine() bool {
+    if (!terminal_given_back.load(.acquire)) return false;
+    const shown = shown: {
+        const hold = ScreenHold.take();
+        defer hold.release();
+        if (exit_lines_taken or stopping_line_shown) break :shown false;
+        const form = ui_render.stoppingLineForm(terminal_env.stdoutColumns()) orelse break :shown false;
+        const len = stopping_line_lens[form];
+        if (len == 0) break :shown false;
+        stopping_line_shown = writeExitScreen(stopping_lines[form][0..len]);
+        break :shown stopping_line_shown;
+    };
+    if (shown) debug_trace.logf("shutdown", "event=exit_stopping_line_shown", .{});
+    return true;
+}
+
+/// The exit screen's lock, held with the close signals blocked on the
+/// holder's thread. Async-signal-safe: a signal mask change and atomics.
+const ScreenHold = struct {
+    before: if (shell_runtime.supports_resize_signal) std.posix.sigset_t else void,
+
+    fn take() ScreenHold {
+        var hold: ScreenHold = undefined;
+        if (comptime shell_runtime.supports_resize_signal) {
+            var close_signals = std.posix.sigemptyset();
+            for ([_]std.posix.SIG{ .INT, .TERM, .HUP }) |sig| std.posix.sigaddset(&close_signals, sig);
+            setThreadSignalMask(std.posix.SIG.BLOCK, &close_signals, &hold.before);
+        }
+        while (exit_screen_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+        return hold;
+    }
+
+    fn release(hold: ScreenHold) void {
+        exit_screen_lock.store(false, .release);
+        if (comptime shell_runtime.supports_resize_signal) setThreadSignalMask(std.posix.SIG.SETMASK, &hold.before, null);
+    }
+};
+
+/// Sets the calling thread's signal mask: `sigprocmask` is the thread's own
+/// on Linux, and macOS names it `pthread_sigmask`.
+fn setThreadSignalMask(how: anytype, set: *const std.posix.sigset_t, before: ?*std.posix.sigset_t) void {
+    if (comptime builtin.target.os.tag.isDarwin()) {
+        var unused: std.posix.sigset_t = undefined;
+        _ = std.c.pthread_sigmask(@intCast(how), set, before orelse &unused);
+    } else {
+        std.posix.sigprocmask(@intCast(how), set, before);
+    }
+}
+
+/// Takes the exit's last words for the caller, under the exit screen's lock:
+/// false when another end took them first. Erases the stopping line first.
+fn takeExitLinesLocked() bool {
+    if (exit_lines_taken) return false;
+    exit_lines_taken = true;
+    if (stopping_line_shown) {
+        // Nothing is left to tell when this write fails.
+        _ = writeExitScreen(stopping_line_erase);
+        stopping_line_shown = false;
+    }
+    return true;
+}
+
+/// Keeps the resume line that a cut of the exit writes as the exit would
+/// have, once the exit gave the terminal back and vouy's own theme styles it.
+fn keepExitResumeLine(line: []const u8) void {
+    const len = @min(line.len, cut_resume_line.len);
+    @memcpy(cut_resume_line[0..len], line[0..len]);
+    cut_resume_line_len.store(len, .release);
+}
+
+/// The exit gave the terminal back.
+pub fn noteTerminalGivenBack() void {
+    terminal_given_back.store(true, .release);
+}
+
+/// How many prompts the exit dropped before they started, for the cut's
+/// notice.
+fn noteExitUnsentPrompts(count: usize) void {
+    const line = unsentPromptsLine(&cut_unsent_line, count) orelse "";
+    // The literal for one prompt is not in the buffer yet.
+    if (line.ptr != &cut_unsent_line) @memcpy(cut_unsent_line[0..line.len], line);
+    cut_unsent_line_len.store(line.len, .release);
+}
+
+/// Claims the exit's last words for its own end, which writes them itself.
+/// Returns false when a cut or a close signal took them first. A host that
+/// began no exit always writes its own.
+pub fn claimExitLines() bool {
+    if (!exit_began.load(.acquire)) return true;
+    const hold = ScreenHold.take();
+    defer hold.release();
+    // Once taken, no other end and no stopping line writes, so the caller's
+    // own writes after this need no lock.
+    return takeExitLinesLocked();
+}
+
+/// Test-only: forgets the exit's last words and their claim.
+fn resetExitLinesForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetExitLinesForTest is test-only");
+    exit_began.store(false, .seq_cst);
+    exit_lines_taken = false;
+    stopping_line_shown = false;
+    stopping_line_lens = @splat(0);
+    cut_owed_notices_len.store(0, .seq_cst);
+    cut_unsent_line_len.store(0, .seq_cst);
+    cut_resume_line_len.store(0, .seq_cst);
+}
+
+/// Writes the exit's last words that it kept, unless another took them.
+/// Async-signal-safe: the exit screen's lock and `write(2)`.
+fn writeExitLines() void {
+    const hold = ScreenHold.take();
+    defer hold.release();
+    if (!takeExitLinesLocked()) return;
+    // Nothing is left to tell when these writes fail.
+    const owed = keptOwedNotices();
+    if (owed.len > 0) _ = writeExitScreen(owed);
+    const unsent_len = cut_unsent_line_len.load(.acquire);
+    if (unsent_len > 0) _ = writeExitScreen(cut_unsent_line[0..unsent_len]);
+    const resume_len = cut_resume_line_len.load(.acquire);
+    if (resume_len > 0) _ = writeExitScreen(cut_resume_line[0..resume_len]);
+}
+
+/// The exit screen's one writer to stdout: the stopping line, its erase, a
+/// cut's terminal give-back, and a cut's last words. Async-signal-safe: one
+/// `write(2)`. Returns whether any of `bytes` went out.
+fn writeExitScreen(bytes: []const u8) bool {
+    return std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len) > 0;
+}
+
+/// The line that says how many prompts the exit dropped before they started,
+/// or null for none (R3.8).
+pub fn unsentPromptsLine(buffer: []u8, count: usize) ?[]const u8 {
+    if (count == 0) return null;
+    if (count == 1) return "1 prompt had not started, so it was not sent.\n";
+    return std.mem.print(buffer, "{d} prompts had not started, so they were not sent.\n", .{count}) catch null;
+}
+
+/// Ends every cut of the exit, on the closer thread after its save, at the
+/// deadline or on a close signal: gives the terminal back when the exit had
+/// not, then says what the exit would have said. The closer then ends vouy,
+/// with status 0 for the deadline, or by the signal.
+fn exitCutFinish() void {
+    if (!terminal_given_back.load(.acquire)) {
+        restoreFoundTty(std.posix.STDIN_FILENO);
+        // Nothing is left to tell when this write fails.
+        _ = writeExitScreen(cut_restore);
+        // The signal's own handler then leaves the terminal as it is.
+        terminal_given_back.store(true, .release);
+    }
+    writeExitLines();
+    debug_trace.logf("shutdown", "exit_ready cause=cut", .{});
+}
+
+/// Gives SIGTERM and SIGHUP back once the exit took its end. SIGINT keeps its
+/// close handler: a Ctrl+C from here ends vouy at once by the signal
+/// (`closer.handler`, `tests/tla/tui_close/TuiClose.tla` KeyExit).
+pub fn uninstallAbnormalExitHandlers() void {
+    if (!shell_runtime.supports_resize_signal) return;
+    if (!close_handlers_installed) return;
+    // vouy ends next. A close signal that came first ends it instead, after its
+    // save, and this waits for that (`closer.claimExit`).
+    closer.claimExit();
+
+    if (old_sigterm_action) |old| {
+        std.posix.sigaction(std.posix.SIG.TERM, &old, null);
+        old_sigterm_action = null;
+    }
+    if (old_sighup_action) |old| {
+        std.posix.sigaction(std.posix.SIG.HUP, &old, null);
+        old_sighup_action = null;
+    }
+    close_handlers_installed = false;
+}
+
+pub const BootstrapConfig = struct {
+    alloc: Allocator,
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    terminal_title: host.TerminalTitle,
+    footer_rows: u16,
+    /// Gets the launch cursor query and its answer
+    /// (`shell_runtime.launch_cursor`); `finishLaunchViewport` reads the
+    /// answer. Null sends no query.
+    launch_cursor: ?*LaunchCursor = null,
+    default_model: []const u8,
+    default_agent_step_limit: usize,
+    secret_store: host.SecretStore,
+    auth_mode: credentials.AuthMode = .local,
+    resize_handler: ResizeHandler,
+    vouy_version: []const u8 = "",
+    /// Interactive launch `--provider` override; null keeps the configured provider.
+    provider_override: ?model_provider.ProviderId = null,
+    /// Interactive launch `--model`; stands in for a provider without a saved model.
+    model_override: ?[]const u8 = null,
+};
+
+pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState {
+    try cfg.terminal.ensureInteractive();
+    try cfg.terminal.captureOriginalTermios();
+
+    cfg.shell.sync_updates_enabled = shell_runtime.detectSyncUpdatesEnabled(cfg.alloc);
+    cfg.shell.history_reset_uses_ris = shell_runtime.detectHistoryResetUsesRis(cfg.alloc);
+    cfg.shell.layout = minimalLayout();
+    try cfg.shell.initBacking(cfg.alloc);
+    // From here every byte vouy writes to the terminal goes through the shell's
+    // one writer, after the bytes a busy terminal is still owed.
+    cfg.terminal.tty_writer = .{ .shell = cfg.shell, .metrics = cfg.metrics };
+
+    var state = try startup_state.loadInteractiveStartupState(
+        cfg.alloc,
+        cfg.secret_store,
+        cfg.default_model,
+        cfg.default_agent_step_limit,
+        cfg.auth_mode,
+        cfg.provider_override,
+        cfg.model_override,
+    );
+    errdefer state.deinit(cfg.alloc);
+
+    state.credential_onboarding_skipped = cfg.auth_mode == .host_managed or startup_state.credentialOnboardingDisabled();
+
+    errdefer shutdownInteractiveShell(
+        cfg.terminal,
+        cfg.shell,
+        cfg.metrics,
+        cfg.terminal_title,
+    );
+
+    installAbnormalExitHandlersWithProgress(
+        io_mod.getenv("TMUX"),
+        terminal_progress.supported(),
+        cfg.terminal.original_termios,
+    );
+    try cfg.terminal.enableRawMode();
+    cfg.terminal.installResizeSignal(cfg.resize_handler);
+    cfg.shell.layout = try cfg.terminal.queryLayout(cfg.footer_rows);
+
+    record_tape.configureFromEnv(
+        cfg.alloc,
+        cfg.shell.layout.cols,
+        cfg.shell.layout.rows,
+        cfg.vouy_version,
+    ) catch |err| {
+        debug_trace.logf("record", "startup recording failed err={s}", .{@errorName(err)});
+        return record_tape.startFailure(err);
+    };
+
+    // The shadow VT is load-bearing: frame commit diffs the target
+    // surface against it and records the accepted terminal state.
+    try cfg.shell.enableShadowVt(cfg.alloc);
+
+    // Enable keyboard/paste protocol modes and disable autowrap for the
+    // interactive session, before any query, so every key and paste the
+    // terminal sends from here on comes in the form the input loop reads:
+    // a paste typed while vouy waits for the cursor answer comes bracketed,
+    // not as keys whose line breaks press Enter. Shutdown restores each
+    // mode.
+    try enableInteractiveTerminalModes(cfg.shell, cfg.metrics, true);
+
+    // Asked before theme detection and the session load, so the terminal
+    // answers while vouy does them; `finishLaunchViewport` reads the answer.
+    if (cfg.launch_cursor) |launch| cfg.terminal.askLaunchCursor(launch) catch |err| {
+        debug_trace.logf("render", "launch_cursor_query_failed err={s}", .{@errorName(err)});
+    };
+
+    const truecolor = ui_render.truecolorSupportedForValues(
+        io_mod.getenv("COLORTERM"),
+        io_mod.getenv("TERM_PROGRAM"),
+    );
+    ui_render.setTruecolorSupport(truecolor);
+    // light, dark, and off pin their theme and skip the OSC 11 probe; vouy
+    // follows the terminal; any other value names a theme.
+    const configured_theme = themes.configured(state.theme);
+    const theme_value = configured_theme.value;
+    const theme_origin = configured_theme.origin orelse .settings;
+    switch (theme_value) {
+        .light, .dark => {
+            // Any configured pin locks live theme updates out.
+            shared_theme.setSource(null, if (theme_value == .light) .light else .dark);
+            ui_render.initTheme(theme_value == .light, null);
+        },
+        .off => {
+            // The terminal's own colors look the same in either mode.
+            shared_theme.setSource(null, .off);
+            ui_render.applyTheme(shared_theme.off(false), null);
+        },
+        .named => |name| {
+            shared_theme.setSource(name, .none);
+            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal, cfg.launch_cursor);
+            if (detected.known) ui_render.noteTerminalMode(detected.light);
+            const resolved = state.theme_source.resolve(cfg.alloc, cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
+                debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
+                break :blk null;
+            };
+            if (if (resolved) |result| result.loaded() else null) |theme| {
+                ui_render.applyTheme(theme, detected.rgb);
+                shared_theme.noteSourceShown(true);
+            } else {
+                ui_render.initTheme(detected.light, detected.rgb);
+            }
+            if (resolved) |*result| state.theme_notice = try themes.fallbackNotice(cfg.alloc, theme_origin, name, result, null);
+        },
+        .vouy => {
+            shared_theme.setSource(null, .none);
+            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal, cfg.launch_cursor);
+            if (detected.known) ui_render.noteTerminalMode(detected.light);
+            ui_render.initTheme(detected.light, detected.rgb);
+        },
+    }
+    // Custom themes keep live monitoring: terminal mode flips re-resolve the
+    // theme pair. Only a configured light/dark pin locks updates out.
+    state.theme_monitor_enabled = !ui_render.themeInputLocked();
+
+    return state;
+}
+
+pub const LaunchViewportConfig = struct {
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    /// The launch cursor that `bootstrapInteractiveApp` asked with, or null.
+    launch_cursor: ?*LaunchCursor,
+    startup_min_body_rows: u16 = 0,
+    /// The terminal still shows the screen of the vouy build this launch
+    /// replaces after an update, and the first frame clears it and draws the
+    /// conversation from the top. Startup leaves that screen where it is
+    /// instead of scrolling it to keep rows free for the welcome.
+    takes_over_screen: bool = false,
+};
+
+/// Places vouy's first row, right before the first frame: where the launch
+/// cursor answer puts it, the row below the shell's text. Only when the
+/// terminal did not answer within `launch_cursor.cursor_reply_deadline_ms`
+/// of the query does vouy put it at the footer row, and it traces
+/// `launch_cursor_unknown` (`tests/tla/flow_ledger/FlowLedger.tla`
+/// `NoInventedRows`). The interactive terminal modes are already on
+/// (`bootstrapInteractiveApp`).
+pub fn finishLaunchViewport(cfg: LaunchViewportConfig) !void {
+    const cursor = launchCursorPosition(cfg);
+    const start_row = shell_runtime.normalizeStartCursor(cfg.shell.layout, cursor).row;
+    if (cursor.row == 0 or cursor.row > cfg.shell.layout.rows) {
+        debug_trace.logf("render", "launch_cursor_clamped raw_row={d} raw_col={d} clamped_row={d} rows={d}", .{
+            cursor.row,
+            cursor.col,
+            start_row,
+            cfg.shell.layout.rows,
+        });
+    }
+    var launch_start_row = start_row;
+    const effective_startup_min_body_rows = if (cfg.takes_over_screen) kept: {
+        // Scrolling here would move the old screen up until the first frame
+        // clears it.
+        debug_trace.logf("render", "launch_scrollback_push skipped start_row={d} reason=first_frame_clears_terminal", .{start_row});
+        break :kept cfg.startup_min_body_rows;
+    } else try prepareStartupViewport(
+        cfg.shell,
+        cfg.metrics,
+        &launch_start_row,
+        cfg.startup_min_body_rows,
+    );
+    try cfg.shell.initViewportWithReservedRows(cfg.metrics, launch_start_row, effective_startup_min_body_rows);
+}
+
+/// The launch cursor answer, read until it comes or its deadline passes, or
+/// the footer row when there is none.
+fn launchCursorPosition(cfg: LaunchViewportConfig) CursorPosition {
+    const fallback: CursorPosition = .{ .row = cfg.shell.layout.content_bottom, .col = 1 };
+    const launch = cfg.launch_cursor orelse {
+        debug_trace.logf("render", "launch_cursor_unknown reason=not_asked fallback_row={d}", .{fallback.row});
+        return fallback;
+    };
+    if (launch.waiting()) cfg.terminal.awaitLaunchCursorAnswer(launch);
+    if (!launch.asked and launch.position == null) launch.giveUp(.not_asked);
+    // The input loop reads these bytes before any it reads itself.
+    record_tape.recordStdin(launch.heldBytes());
+    if (launch.position) |position| return position;
+    debug_trace.logf("render", "launch_cursor_unknown reason={s} deadline_ms={d} fallback_row={d} held_bytes={d}", .{
+        @tagName(launch.miss.?),
+        launch_cursor.cursor_reply_deadline_ms,
+        fallback.row,
+        launch.heldBytes().len,
+    });
+    return fallback;
+}
+
+fn prepareStartupViewport(
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    launch_start_row: *u16,
+    startup_min_body_rows: u16,
+) !u16 {
+    if (shell.layout.content_bottom > 0) {
+        const reserve_rows = @min(startup_min_body_rows, shell.layout.content_bottom);
+        const max_start_row = if (reserve_rows > 0)
+            shell.layout.content_bottom - reserve_rows + 1
+        else
+            shell.layout.content_bottom;
+        if (launch_start_row.* > max_start_row) {
+            try pushLaunchRowsIntoScrollback(shell, metrics, launch_start_row.* - max_start_row);
+            launch_start_row.* = max_start_row;
+        }
+    }
+    return startup_min_body_rows;
+}
+
+fn pushLaunchRowsIntoScrollback(
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    rows: u16,
+) !void {
+    if (rows == 0 or shell.layout.rows == 0) return;
+    debug_trace.logf("render", "launch_scrollback_push rows={d} cols={d} content_bottom={d}", .{
+        rows,
+        shell.layout.cols,
+        shell.layout.content_bottom,
+    });
+    var cursor_buf: [32]u8 = undefined;
+    const cursor = try ui_terminal.moveCursorSequence(&cursor_buf, shell.layout.rows, 1);
+    try writeLifecycleTerminalBytes(shell, metrics, cursor);
+
+    var newlines: [64]u8 = undefined;
+    @memset(newlines[0..], '\n');
+    var remaining = rows;
+    while (remaining > 0) {
+        const count: u16 = @min(remaining, newlines.len);
+        try writeLifecycleTerminalBytes(shell, metrics, newlines[0..count]);
+        remaining -= count;
+    }
+}
+
+const shutdown_hold_timeout_ms: i64 = 15_000;
+const shutdown_hold_file_permissions = std.Io.File.Permissions.fromMode(0o600);
+
+const ShutdownReleaseControls = struct {
+    held_path: []const u8,
+    release_path: []const u8,
+};
+
+fn shutdownReleaseControls(
+    held_path: ?[]const u8,
+    release_path: ?[]const u8,
+) ?ShutdownReleaseControls {
+    return .{
+        .held_path = held_path orelse return null,
+        .release_path = release_path orelse return null,
+    };
+}
+
+fn writeShutdownMarker(path: []const u8) !void {
+    var marker = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), path, .{
+        .truncate = true,
+        .permissions = shutdown_hold_file_permissions,
+    });
+    defer marker.close(io_mod.getIo());
+    try marker.writeStreamingAll(io_mod.getIo(), "shutdown_release_held");
+    try marker.sync(io_mod.getIo());
+}
+
+// Test-only barrier holding `shutdownInteractiveShell` before `disableRawMode`
+// (`tests/e2e/tui-resume.test.ts`); compiled out of libvouy and returns after one
+// getenv when unset. Move onto `test_markers.zig` after PR #2295 merges.
+var before_disable_raw_test_hook: if (builtin.is_test) ?*const fn () void else void = if (builtin.is_test) null else {};
+
+fn holdBeforeDisableRawMode() void {
+    if (builtin.is_test) {
+        if (before_disable_raw_test_hook) |hook| hook();
+    }
+    if (comptime build_options.libvouy) return;
+    const controls = shutdownReleaseControls(
+        io_mod.getenvAbsolutePath("VOUY_TEST_SHUTDOWN_RELEASE_HELD"),
+        io_mod.getenvAbsolutePath("VOUY_TEST_SHUTDOWN_RELEASE_RELEASE"),
+    ) orelse return;
+    writeShutdownMarker(controls.held_path) catch return;
+
+    const deadline = io_mod.milliTimestamp() + shutdown_hold_timeout_ms;
+    while (io_mod.milliTimestamp() < deadline) {
+        if (std.Io.Dir.accessAbsolute(io_mod.getIo(), controls.release_path, .{})) |_| break else |_| {}
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+}
+
+pub fn shutdownInteractiveShell(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    terminal_title: host.TerminalTitle,
+) void {
+    shutdownInteractiveShellWithOptions(terminal, shell, metrics, terminal_title, true);
+}
+
+/// Restores the terminal without removing TERM/HUP close handlers yet, so
+/// `App.shutdownForProcessExit` keeps saving any active request until
+/// persistence finishes (`tests/tla/tui_close/TuiClose.tla` `CloseSavesRequest`).
+pub fn shutdownInteractiveShellForProcessExit(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    terminal_title: host.TerminalTitle,
+) void {
+    shutdownInteractiveShellWithOptions(terminal, shell, metrics, terminal_title, false);
+    // Also on an error path, which gives the terminal back before the exit
+    // begins: a cut or a close signal then leaves it as it is.
+    noteTerminalGivenBack();
+}
+
+fn shutdownInteractiveShellWithOptions(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    terminal_title: host.TerminalTitle,
+    uninstall_close_handlers: bool,
+) void {
+    leaveAlternateScreens(terminal, shell, metrics);
+    _ = writeLifecycleTerminalBytes(
+        shell,
+        metrics,
+        normalExitRestoreSequenceWithProgress(io_mod.getenv("TMUX"), terminal_progress.supported()),
+    ) catch {};
+    terminal_title.clear();
+    record_tape.shutdown();
+    holdBeforeDisableRawMode();
+    finishLeavingInteractiveMode(terminal, shell, metrics);
+    terminal.tty_writer = null;
+    terminal.uninstallResizeSignal();
+    if (uninstall_close_handlers) uninstallAbnormalExitHandlers();
+}
+
+/// Stage timing for interactive shutdown. Each mark logs the delta since the
+/// previous stage plus the total, so a slow exit names its stage in
+/// VOUY_TRACE_LOG under the "shutdown" scope. Stages are also recorded in
+/// memory and persisted at exit, so the next session's /trace report shows
+/// the last shutdown breakdown without any flag.
+pub const ShutdownStageTrace = struct {
+    pub const max_recorded_stages = 16;
+
+    pub const Stage = struct {
+        name: []const u8,
+        step_ms: i64,
+        total_ms: i64,
+    };
+
+    started_ms: i64,
+    last_ms: i64,
+    /// The step that began last and has not ended, or null.
+    open_step: ?[]const u8 = null,
+    stages: [max_recorded_stages]Stage = undefined,
+    stages_len: usize = 0,
+
+    pub fn init() ShutdownStageTrace {
+        const now_ms = io_mod.milliTimestamp();
+        return .{ .started_ms = now_ms, .last_ms = now_ms };
+    }
+
+    /// Logs that a step starts, before it can wait, so a stuck exit names its
+    /// step while it waits, and ends the step before it: its line and its
+    /// stage in the report say how long it took. A step has no mark of its
+    /// own at its end.
+    pub fn begin(self: *ShutdownStageTrace, step: []const u8) void {
+        self.endOpenStep();
+        debug_trace.logf(
+            "shutdown",
+            "stage_begin name={s} total_ms={d}",
+            .{ step, io_mod.milliTimestamp() - self.started_ms },
+        );
+        self.open_step = step;
+    }
+
+    /// Ends the last step: the exit's own steps are over.
+    pub fn finish(self: *ShutdownStageTrace) void {
+        self.endOpenStep();
+    }
+
+    fn endOpenStep(self: *ShutdownStageTrace) void {
+        const step = self.open_step orelse return;
+        self.open_step = null;
+        const now_ms = io_mod.milliTimestamp();
+        const step_ms = now_ms - self.last_ms;
+        const total_ms = now_ms - self.started_ms;
+        debug_trace.logf(
+            "shutdown",
+            "stage name={s} step_ms={d} total_ms={d}",
+            .{ step, step_ms, total_ms },
+        );
+        self.last_ms = now_ms;
+        if (self.stages_len < max_recorded_stages) {
+            self.stages[self.stages_len] = .{ .name = step, .step_ms = step_ms, .total_ms = total_ms };
+            self.stages_len += 1;
+        }
+    }
+
+    pub fn recordedStages(self: *const ShutdownStageTrace) []const Stage {
+        return self.stages[0..self.stages_len];
+    }
+
+    pub fn totalMs(self: *const ShutdownStageTrace) i64 {
+        return self.last_ms - self.started_ms;
+    }
+};
+
+/// Persists the shutdown breakdown for the next session's /trace report.
+/// Best-effort: a diagnostics write failure must never fail exit. It ends the
+/// last step first, and its own write is traced after the report is saved, so
+/// the report never holds it. A diagnostic, so it is replaced whole but never
+/// synced to disk: a crash right after an exit may lose it.
+pub fn writeLastShutdownReport(alloc: Allocator, trace: *ShutdownStageTrace) void {
+    trace.finish();
+    debug_trace.logf("shutdown", "stage_begin name=shutdown_report_write total_ms={d}", .{io_mod.milliTimestamp() - trace.started_ms});
+    const write_started_ms = io_mod.milliTimestamp();
+    writeLastShutdownReportInner(alloc, trace) catch |err| {
+        debug_trace.logf("shutdown", "last shutdown report write failed err={s}", .{@errorName(err)});
+    };
+    const now_ms = io_mod.milliTimestamp();
+    debug_trace.logf("shutdown", "stage name=shutdown_report_write step_ms={d} total_ms={d}", .{ now_ms - write_started_ms, now_ms - trace.started_ms });
+}
+
+fn skipSyncFile(_: ?*anyopaque, _: std.Io.File) anyerror!void {}
+
+fn skipSyncDir(_: ?*anyopaque, _: std.Io.Dir) anyerror!void {}
+
+/// The report's replace: whole, private, and never synced.
+const report_write_ops: io_mod.DurableOps = .{ .sync_file = skipSyncFile, .sync_dir = skipSyncDir };
+
+fn writeLastShutdownReportInner(alloc: Allocator, trace: *const ShutdownStageTrace) !void {
+    const home = io_mod.homeDir() orelse return;
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll("{\"version\":1,\"recorded_at_ms\":");
+    try out.writer.print("{d}", .{io_mod.milliTimestamp()});
+    try out.writer.writeAll(",\"total_ms\":");
+    try out.writer.print("{d}", .{trace.totalMs()});
+    try out.writer.writeAll(",\"stages\":[");
+    for (trace.recordedStages(), 0..) |stage, index| {
+        if (index > 0) try out.writer.writeByte(',');
+        try out.writer.print(
+            "{{\"name\":\"{s}\",\"step_ms\":{d},\"total_ms\":{d}}}",
+            .{ stage.name, stage.step_ms, stage.total_ms },
+        );
+    }
+    try out.writer.writeAll("]}");
+
+    var home_dir = io_mod.VerifiedDir{
+        .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }),
+    };
+    defer home_dir.close();
+    var vouy_dir = try io_mod.openOrCreateVerifiedPrivateDir(&home_dir, profile_paths.rootName());
+    defer vouy_dir.close();
+    var diagnostics = try io_mod.openOrCreateVerifiedPrivateDir(&vouy_dir, profile_paths.diagnostics_dir_name);
+    defer diagnostics.close();
+    try io_mod.durableReplaceVerifiedWithOps(
+        alloc,
+        &diagnostics,
+        profile_paths.last_shutdown_report_file_name,
+        out.writer.buffered(),
+        report_write_ops,
+    );
+}
+
+/// Reads the persisted shutdown breakdown under `home` for the /trace report.
+/// A home folder that is not known reads as missing; the bytes are allocated
+/// in `alloc`.
+pub fn readLastShutdownReportIn(alloc: Allocator, home_dir: ?[]const u8) io_mod.FileRead {
+    const home = home_dir orelse return .missing;
+    const path = profile_paths.lastShutdownReportPath(alloc, home) catch return .unreadable;
+    defer alloc.free(path);
+    return readLastShutdownReportAt(alloc, path);
+}
+
+/// The most bytes of the saved shutdown report that the reader reads.
+const last_shutdown_max_bytes = 64 * 1024;
+
+/// Reads the shutdown breakdown at `path`, up to `last_shutdown_max_bytes`.
+fn readLastShutdownReportAt(alloc: Allocator, path: []const u8) io_mod.FileRead {
+    return io_mod.readRegularFile(alloc, path, last_shutdown_max_bytes);
+}
+
+test "last shutdown report read refuses a FIFO at once and reads a regular file" {
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(dir);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fifo = try std.Io.Dir.path.join(arena.allocator(), &.{ dir, "last-shutdown.json" });
+    const fifo_z = try arena.allocator().allocSentinel(u8, fifo.len, 0);
+    @memcpy(fifo_z, fifo);
+    try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(fifo_z, 0o600));
+    try std.testing.expect(std.meta.activeTag(readLastShutdownReportAt(arena.allocator(), fifo)) == .unreadable);
+
+    const normal_name = "shutdown.json";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = normal_name, .data = "{\"total_ms\":1}" });
+    const normal = try std.Io.Dir.path.join(arena.allocator(), &.{ dir, normal_name });
+    switch (readLastShutdownReportAt(arena.allocator(), normal)) {
+        .bytes => |bytes| try std.testing.expectEqualStrings("{\"total_ms\":1}", bytes),
+        else => return error.TestExpectedBytes,
+    }
+}
+
+test "shutdown stage trace advances monotonically and records each step when the next begins" {
+    var trace = ShutdownStageTrace.init();
+    trace.begin("first");
+    trace.begin("second");
+    try std.testing.expect(trace.last_ms >= trace.started_ms);
+    try std.testing.expectEqual(@as(usize, 1), trace.recordedStages().len);
+    trace.finish();
+    try std.testing.expect(trace.last_ms >= trace.started_ms);
+    try std.testing.expectEqual(@as(usize, 2), trace.recordedStages().len);
+    try std.testing.expectEqualStrings("first", trace.recordedStages()[0].name);
+    try std.testing.expectEqualStrings("second", trace.recordedStages()[1].name);
+}
+
+test "shutdown stage trace names a step when it begins and records only finished stages" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const path = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.log" });
+    defer alloc.free(path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, path);
+
+    var trace = ShutdownStageTrace.init();
+    trace.begin("worker_join");
+    switch (io_mod.readRegularFile(alloc, path, 64 * 1024)) {
+        .bytes => |before_end| {
+            defer alloc.free(before_end);
+            try std.testing.expect(std.mem.find(u8, before_end, "[shutdown] stage_begin name=worker_join total_ms=") != null);
+        },
+        else => return error.TestExpectedBytes,
+    }
+    try std.testing.expectEqual(@as(usize, 0), trace.recordedStages().len);
+
+    trace.finish();
+    try std.testing.expectEqual(@as(usize, 1), trace.recordedStages().len);
+    try std.testing.expectEqualStrings("worker_join", trace.recordedStages()[0].name);
+}
+
+test "the last shutdown report write is traced when it starts and ends, and saves only the finished stages" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "shutdown");
+
+    var trace = ShutdownStageTrace.init();
+    trace.begin("session_close");
+    writeLastShutdownReport(alloc, &trace);
+
+    const trace_text = switch (io_mod.readRegularFile(alloc, trace_path, 64 * 1024)) {
+        .bytes => |bytes| bytes,
+        else => return error.TestExpectedBytes,
+    };
+    defer alloc.free(trace_text);
+    const write_begin = std.mem.find(u8, trace_text, "[shutdown] stage_begin name=shutdown_report_write ") orelse
+        return error.TestExpectedReportWriteBegin;
+    const written = std.mem.find(u8, trace_text, "[shutdown] stage name=shutdown_report_write ") orelse
+        return error.TestExpectedReportWritten;
+    try std.testing.expect(write_begin < written);
+
+    const report_path = try profile_paths.lastShutdownReportPath(alloc, home);
+    defer alloc.free(report_path);
+    const report = switch (io_mod.readRegularFile(alloc, report_path, 64 * 1024)) {
+        .bytes => |bytes| bytes,
+        else => return error.TestExpectedBytes,
+    };
+    defer alloc.free(report);
+    try std.testing.expect(std.mem.startsWith(u8, report, "{\"version\":1,\"recorded_at_ms\":"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report, "\"name\":"));
+    try std.testing.expect(std.mem.find(u8, report, "\"name\":\"session_close\"") != null);
+}
+
+test "the last shutdown report write traces its start, its failure, and its end when the diagnostics folder cannot be made" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    // A regular file where the profile folder goes: the verified open refuses it, whatever the sandbox lets a
+    // read-only file take.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = profile_paths.rootName(), .data = "not a folder" });
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "shutdown");
+
+    var trace = ShutdownStageTrace.init();
+    trace.begin("session_close");
+    // Best effort: a write that fails never fails exit (R7.1).
+    writeLastShutdownReport(alloc, &trace);
+
+    const trace_text = switch (io_mod.readRegularFile(alloc, trace_path, 64 * 1024)) {
+        .bytes => |bytes| bytes,
+        else => return error.TestExpectedBytes,
+    };
+    defer alloc.free(trace_text);
+    const write_begin = std.mem.find(u8, trace_text, "[shutdown] stage_begin name=shutdown_report_write ") orelse
+        return error.TestExpectedReportWriteBegin;
+    const failed = std.mem.find(u8, trace_text, "[shutdown] last shutdown report write failed err=DurablePathUnsafe") orelse
+        return error.TestExpectedReportWriteFailure;
+    const written = std.mem.find(u8, trace_text, "[shutdown] stage name=shutdown_report_write ") orelse
+        return error.TestExpectedReportWritten;
+    try std.testing.expect(write_begin < failed and failed < written);
+    // The write itself is traced, not recorded.
+    try std.testing.expectEqual(@as(usize, 1), trace.recordedStages().len);
+}
+
+test "shutdown stage trace bounds recorded stages" {
+    var trace = ShutdownStageTrace.init();
+    for (0..ShutdownStageTrace.max_recorded_stages + 4) |_| trace.begin("stage");
+    trace.finish();
+    try std.testing.expectEqual(ShutdownStageTrace.max_recorded_stages, trace.recordedStages().len);
+}
+
+/// Cooked-mode handoff for Ctrl-Z / SIGTSTP. Same terminal restore as
+/// shutdown, but keeps signal handlers, title, and recording so resume can
+/// continue the same session.
+fn suspendTerminalForJobControl(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+) void {
+    leaveAlternateScreens(terminal, shell, metrics);
+    _ = writeLifecycleTerminalBytes(
+        shell,
+        metrics,
+        normalExitRestoreSequenceWithProgress(io_mod.getenv("TMUX"), terminal_progress.supported()),
+    ) catch {};
+    finishLeavingInteractiveMode(terminal, shell, metrics);
+}
+
+/// Raise SIGTSTP after restoring cooked mode; on SIGCONT rebuild interactive
+/// terminal state and request a full repaint. Platforms without job-control
+/// signals (same set as `supports_resize_signal`) are a no-op.
+pub fn suspendToJobControl(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    footer_rows: u16,
+    paste_events_enabled: bool,
+) !void {
+    if (!shell_runtime.supports_resize_signal) return;
+
+    suspendTerminalForJobControl(terminal, shell, metrics);
+    stopForJobControl();
+    try resumeTerminalAfterJobControl(terminal, shell, metrics, footer_rows, paste_events_enabled);
+}
+
+/// Stops vouy for Ctrl+Z. A stop the kernel discards still leads to the
+/// resume's redraw, so the person's key does nothing: before the raise, vouy
+/// traces that this is likely and why (R3.8). The raise happens in every
+/// case, so the trace never changes what Ctrl+Z does.
+fn stopForJobControl() void {
+    if (job_stop.forecast()) |reason| job_stop.trace("app", reason);
+    _ = std.c.raise(std.posix.SIG.TSTP);
+}
+
+fn leaveAlternateScreens(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) void {
+    switch (terminal.alternate_screen_owner) {
+        .none => {},
+        .file_approval => _ = leaveApprovalScreen(terminal, shell, metrics) catch {},
+        .full_transcript => _ = leaveFullTranscriptScreen(terminal, shell, metrics) catch {},
+        .catalog_menu => _ = leaveCatalogMenuScreen(terminal, shell, metrics) catch {},
+    }
+}
+
+fn finishLeavingInteractiveMode(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) void {
+    shell.footer_viewport.eraseCurrentFrame(shell, metrics) catch {};
+    terminal.disableRawMode();
+    emitShutdownCleanupAndResume(shell, metrics);
+}
+
+/// Re-arm raw mode after a job-control continue, re-query layout in case the
+/// terminal was resized while stopped, then request a full repaint.
+fn resumeTerminalAfterJobControl(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    footer_rows: u16,
+    paste_events_enabled: bool,
+) !void {
+    adoptResumedLayout(shell, terminal.queryLayout(footer_rows));
+    try terminal.captureOriginalTermios();
+    try terminal.enableRawMode();
+    try enableInteractiveTerminalModes(shell, metrics, paste_events_enabled);
+    debug_trace.logf("app", "event=job_control_resume_redraw dropped=terminal_screen_and_scrollback reason=resumed_after_suspend", .{});
+    try shell.requestTerminalReset(metrics);
+    shell.render_requests.request(.first_frame);
+}
+
+/// The terminal can have any size when vouy continues, and no resize signal
+/// tells vouy of a change made while it was stopped. A size vouy draws becomes the
+/// layout. One it cannot draw keeps the last layout and holds frames until a
+/// resize brings a size that fits, as a live resize to it does
+/// (`resize_runtime.handleInvalidResize`). A terminal that hung up keeps the
+/// last layout, and the next write to it finds the hang-up.
+/// (`tests/tla/resize_runtime/ResizeLifecycle.tla` `Resume`, `NoFrameAtBad`)
+fn adoptResumedLayout(shell: *TranscriptRuntime, read: anyerror!types.Layout) void {
+    const layout = read catch |err| {
+        if (!ui_terminal.isInvalidLayoutError(err)) return;
+        shell.terminal_dimensions_invalid = true;
+        debug_trace.logf("resize", "invalid_dimensions err={s} prior_layout={d}x{d} after=job_control_resume", .{ @errorName(err), shell.layout.cols, shell.layout.rows });
+        return;
+    };
+    // A tape replays its frames at the size its last resize frame names, so
+    // a new size goes on it, as a live resize records it
+    // (`resize_runtime.applyResizeWithLayoutResolved`).
+    if (layout.cols != shell.layout.cols or layout.rows != shell.layout.rows) record_tape.recordResize(layout.cols, layout.rows);
+    shell.layout = layout;
+    shell.terminal_dimensions_invalid = false;
+}
+
+fn enableInteractiveTerminalModes(shell: *TranscriptRuntime, metrics: *Metrics, paste_events_enabled: bool) !void {
+    try writeLifecycleTerminalBytes(
+        shell,
+        metrics,
+        ui_terminal.interactiveModeEnableSequenceWithPasteEvents(io_mod.getenv("TMUX"), paste_events_enabled),
+    );
+}
+
+fn normalExitRestoreSequence(tmux: ?[]const u8) []const u8 {
+    return normalExitRestoreSequenceWithProgress(tmux, false);
+}
+
+fn normalExitRestoreSequenceWithProgress(tmux: ?[]const u8, progress_enabled: bool) []const u8 {
+    if (tmux != null) return tmux_normal_exit_restore;
+    return if (progress_enabled)
+        progress_normal_exit_restore
+    else
+        normal_exit_restore;
+}
+
+/// Full transcript steady state is `active`: the terminal owns the
+/// full-transcript alternate screen and the shell projection is active.
+/// The drift states exist only while a recovery or approval handoff path
+/// is resolving a partially transitioned screen.
+const FullTranscriptLifecycleState = enum {
+    inactive,
+    active,
+    terminal_only,
+    projection_only,
+};
+
+pub const FullTranscriptApprovalTransition = enum {
+    inactive,
+    closed,
+    handed_off,
+};
+
+fn fullTranscriptLifecycleState(
+    terminal: *const TerminalState,
+    shell: *const TranscriptRuntime,
+) FullTranscriptLifecycleState {
+    const terminal_active = terminal.fullTranscriptScreenActive();
+    const projection_active = shell.fullTranscriptActive();
+    if (terminal_active and projection_active) return .active;
+    if (terminal_active) return .terminal_only;
+    if (projection_active) return .projection_only;
+    return .inactive;
+}
+
+fn fullTranscriptActive(
+    terminal: *const TerminalState,
+    shell: *const TranscriptRuntime,
+) bool {
+    return fullTranscriptStateIsActive(fullTranscriptLifecycleState(terminal, shell));
+}
+
+fn fullTranscriptStateIsActive(state: FullTranscriptLifecycleState) bool {
+    return state != .inactive;
+}
+
+fn fullTranscriptStateOwnsAlternateScreen(state: FullTranscriptLifecycleState) bool {
+    return state == .active or state == .terminal_only;
+}
+
+fn fullTranscriptStateDrifted(state: FullTranscriptLifecycleState) bool {
+    return state == .terminal_only or state == .projection_only;
+}
+
+pub fn closeFullTranscriptIfActive(
+    alloc: Allocator,
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+) !bool {
+    if (!fullTranscriptActive(terminal, shell)) return false;
+    try closeFullTranscript(alloc, terminal, shell, metrics);
+    return true;
+}
+
+pub fn recoverFullTranscriptDriftBeforeRender(
+    alloc: Allocator,
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+) !bool {
+    const state = fullTranscriptLifecycleState(terminal, shell);
+    if (!fullTranscriptStateDrifted(state)) return false;
+
+    debug_trace.logf(
+        "full_transcript",
+        "reconcile_before_render state={s} action=recover_to_inline",
+        .{@tagName(state)},
+    );
+    try closeFullTranscript(alloc, terminal, shell, metrics);
+    return true;
+}
+
+pub fn transitionFullTranscriptForApproval(
+    alloc: Allocator,
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    approval_screen_active: bool,
+) !FullTranscriptApprovalTransition {
+    const state = fullTranscriptLifecycleState(terminal, shell);
+    if (!fullTranscriptStateIsActive(state)) return .inactive;
+
+    if (approval_screen_active and fullTranscriptStateOwnsAlternateScreen(state)) {
+        try handoffFullTranscriptToApproval(alloc, terminal, shell, metrics);
+        return .handed_off;
+    }
+
+    try closeFullTranscript(alloc, terminal, shell, metrics);
+    return .closed;
+}
+
+pub fn enterApprovalScreen(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) !void {
+    try enterAlternateScreen(terminal, shell, metrics, .file_approval);
+}
+
+pub fn leaveApprovalScreen(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) !void {
+    try leaveAlternateScreen(terminal, shell, metrics, .file_approval);
+}
+
+pub fn approvalInlineRestoreTransition(
+    terminal: *const TerminalState,
+) terminal_diff.FrameTerminalTransition {
+    if (!terminal.fileApprovalScreenActive()) return .none;
+    return .{ .restore_normal_screen = .{
+        .mouse_tracking_active = terminal.alternate_mouse_tracking_active,
+    } };
+}
+
+pub fn commitApprovalInlineRestore(terminal: *TerminalState, shell: *TranscriptRuntime) void {
+    if (!terminal.fileApprovalScreenActive()) return;
+    terminal.alternate_mouse_tracking_active = false;
+    setAlternateScreenOwner(terminal, shell, .none);
+}
+
+pub fn setApprovalScreenMouseTracking(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    enabled: bool,
+) !void {
+    try setAlternateScreenMouseTracking(terminal, shell, metrics, .file_approval, enabled);
+}
+
+pub fn enterCatalogMenuScreen(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) !void {
+    try enterAlternateScreen(terminal, shell, metrics, .catalog_menu);
+}
+
+pub fn leaveCatalogMenuScreen(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) !void {
+    try leaveAlternateScreen(terminal, shell, metrics, .catalog_menu);
+}
+
+pub fn openFullTranscript(
+    alloc: Allocator,
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+) !void {
+    if (terminal.alternate_screen_owner != .none and !terminal.fullTranscriptScreenActive()) {
+        return error.AlternateScreenAlreadyOwned;
+    }
+
+    try setFullTranscriptProjection(alloc, shell, .full);
+    errdefer {
+        if (terminal.fullTranscriptScreenActive()) {
+            leaveFullTranscriptScreen(terminal, shell, metrics) catch {};
+        }
+        setFullTranscriptProjection(alloc, shell, .inline_mode) catch {};
+    }
+
+    try enterFullTranscriptScreen(terminal, shell, metrics);
+}
+
+pub fn closeFullTranscript(
+    alloc: Allocator,
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+) !void {
+    const primary_restore = shell.fullTranscriptPrimaryRestore();
+    debug_trace.logf(
+        "full_transcript",
+        "close_full_transcript restore={s}",
+        .{@tagName(primary_restore)},
+    );
+    if (terminal.fullTranscriptScreenActive()) {
+        try leaveFullTranscriptScreen(terminal, shell, metrics);
+    }
+    try setFullTranscriptProjection(alloc, shell, .inline_mode);
+    switch (primary_restore) {
+        .changed => {},
+        .exact => shell.retainRestoredPrimaryTranscript(),
+        .resized => shell.repaintRestoredPrimaryTranscriptAfterResize(),
+    }
+}
+
+pub fn handoffFullTranscriptToApproval(
+    alloc: Allocator,
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+) !void {
+    if (!fullTranscriptStateOwnsAlternateScreen(fullTranscriptLifecycleState(terminal, shell))) {
+        return error.FullTranscriptScreenNotActive;
+    }
+    try setFullTranscriptScreenMouseTracking(terminal, shell, metrics, true);
+    const from = shell.transcriptPresentationDepth();
+    try setFullTranscriptProjection(alloc, shell, .inline_mode);
+    debug_trace.logf(
+        "full_transcript",
+        "depth_transition from={s} to=inline route=root trigger=approval_handoff",
+        .{switch (from) {
+            .inline_mode => "inline",
+            .full => "full",
+        }},
+    );
+    setAlternateScreenOwner(terminal, shell, .file_approval);
+}
+
+fn setFullTranscriptProjection(
+    alloc: Allocator,
+    shell: *TranscriptRuntime,
+    depth: transcript_presentation.Depth,
+) !void {
+    _ = try shell.setTranscriptPresentationDepth(alloc, depth);
+}
+
+fn enterFullTranscriptScreen(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) !void {
+    try enterAlternateScreen(terminal, shell, metrics, .full_transcript);
+}
+
+fn leaveFullTranscriptScreen(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) !void {
+    try leaveAlternateScreen(terminal, shell, metrics, .full_transcript);
+}
+
+fn setFullTranscriptScreenMouseTracking(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    enabled: bool,
+) !void {
+    try setAlternateScreenMouseTracking(terminal, shell, metrics, .full_transcript, enabled);
+}
+
+fn enterAlternateScreen(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    owner: shell_runtime.AlternateScreenOwner,
+) !void {
+    if (terminal.alternate_screen_owner == owner) return;
+    if (terminal.alternate_screen_owner != .none) return error.AlternateScreenAlreadyOwned;
+    // Keep the flag set if the write fails so shutdown still attempts a restore.
+    setAlternateScreenOwner(terminal, shell, owner);
+    try writeLifecycleTerminalBytes(shell, metrics, alternate_screen_enter);
+}
+
+fn leaveAlternateScreen(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    owner: shell_runtime.AlternateScreenOwner,
+) !void {
+    if (terminal.alternate_screen_owner != owner) return;
+    const restore = ui_terminal.alternateScreenLeaveSequence(
+        terminal.alternate_mouse_tracking_active,
+    );
+    try writeLifecycleTerminalBytes(shell, metrics, restore);
+    terminal.alternate_mouse_tracking_active = false;
+    setAlternateScreenOwner(terminal, shell, .none);
+}
+
+/// Every change of the alternate screen's owner goes through here. The new
+/// owner starts with no frame layout and no kept paint: a paint cut on one
+/// screen never resumes on another (`TranscriptRuntime.writeScreenFrame`).
+fn setAlternateScreenOwner(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    owner: shell_runtime.AlternateScreenOwner,
+) void {
+    terminal.alternate_screen_owner = owner;
+    terminal.alternate_frame_layout = .{};
+    shell.forgetScreenPaintCut(.alternate_screen_owner_change);
+}
+
+fn setAlternateScreenMouseTracking(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    owner: shell_runtime.AlternateScreenOwner,
+    enabled: bool,
+) !void {
+    if (terminal.alternate_screen_owner != owner or
+        terminal.alternate_mouse_tracking_active == enabled)
+    {
+        return;
+    }
+    if (enabled) {
+        // Keep the state armed on an enable write failure so leave/shutdown
+        // still attempts to restore the terminal mode.
+        terminal.alternate_mouse_tracking_active = true;
+        try writeLifecycleTerminalBytes(shell, metrics, alternate_mouse_tracking_enter);
+        return;
+    }
+
+    // Keep the state armed on a disable failure so leave/shutdown still
+    // attempts to restore the terminal mode.
+    try writeLifecycleTerminalBytes(
+        shell,
+        metrics,
+        ui_terminal.alternate_mouse_tracking_leave_sequence,
+    );
+    terminal.alternate_mouse_tracking_active = false;
+}
+
+fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) void {
+    if (shell.sync_updates_enabled) {
+        _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?2026l") catch {};
+    }
+    _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?7h\x1b[0m") catch {};
+
+    // Before a frame commits, this process has not drawn on the terminal, so
+    // erasing from a clamped startup row or printing a newline would disturb
+    // the previous screen (for example during an upgrade relaunch fallback).
+    if (!shell.has_committed_frame and !shell.footer_viewport.has_frame) {
+        // Best-effort visibility restore during shutdown; caller is already exiting.
+        _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?25h") catch {};
+        return;
+    }
+
+    var cursor_buf: [32]u8 = undefined;
+    if (ui_terminal.moveCursorSequence(&cursor_buf, shutdownCleanupRow(shell), 1)) |cursor| {
+        _ = writeLifecycleTerminalBytes(shell, metrics, cursor) catch {};
+    } else |_| {}
+    _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[J\x1b[?25h\n") catch {};
+}
+
+/// Writes `bytes` whole after the bytes the terminal still owes, so they never
+/// go out ahead of a cut frame's cleanup (`TranscriptRuntime.writeTerminalBytes`).
+pub fn writeLifecycleTerminalBytes(shell: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
+    try shell.writeTerminalBytes(metrics, bytes);
+    feedLifecycleShadow(shell, bytes);
+}
+
+/// Feeds bytes vouy wrote outside a frame commit to the shadow grid.
+pub fn feedLifecycleShadow(shell: *TranscriptRuntime, bytes: []const u8) void {
+    if (shell.shadow_vt) |grid| {
+        grid.feed(bytes) catch |err| debug_trace.logf(
+            "render",
+            "lifecycle_shadow_feed_drop bytes={d} err={s}",
+            .{ bytes.len, @errorName(err) },
+        );
+    }
+}
+
+fn shutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
+    const row = if (shell.footer_viewport.has_frame)
+        shell.footer_viewport.geometry.top
+    else
+        shell.cursor_row;
+
+    if (row == 0) return 1;
+    if (shell.layout.rows == 0) return row;
+    return @min(row, shell.layout.rows);
+}
+
+fn minimalLayout() types.Layout {
+    return .{
+        .rows = 1,
+        .cols = 1,
+        .content_bottom = 1,
+        .divider_top_row = 1,
+        .input_row = 1,
+        .divider_bottom_row = 1,
+        .hint_row = 1,
+    };
+}
+
+test "minimal layout is safe for shutdown fallback" {
+    const layout = minimalLayout();
+    try std.testing.expectEqual(@as(u16, 1), layout.rows);
+    try std.testing.expectEqual(@as(u16, 1), layout.cols);
+    try std.testing.expectEqual(@as(u16, 1), layout.input_row);
+}
+
+test "lifecycle terminal writer updates bytes metrics and shadow" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const out_path = "lifecycle.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{
+            .rows = 4,
+            .cols = 8,
+            .content_bottom = 1,
+            .divider_top_row = 1,
+            .input_row = 2,
+            .divider_bottom_row = 3,
+            .hint_row = 4,
+        },
+    };
+    defer shell.deinit(alloc);
+    try shell.enableShadowVt(alloc);
+
+    var metrics = Metrics{};
+    try writeLifecycleTerminalBytes(&shell, &metrics, "x");
+    shell.stdout_file.close(io_mod.getIo());
+
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+    defer read_file.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &read_file, 32);
+    defer alloc.free(bytes);
+
+    try std.testing.expectEqualStrings("x", bytes);
+    try std.testing.expectEqual(@as(usize, 1), metrics.ansi_bytes);
+    try std.testing.expectEqual(@as(u21, 'x'), shell.shadow_vt.?.cellAt(1, 1).?.codepoint);
+}
+
+test "approval alternate screen lifecycle restores the shadow terminal once" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const out_path = "approval-screen.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{
+            .rows = 4,
+            .cols = 16,
+            .content_bottom = 1,
+            .divider_top_row = 1,
+            .input_row = 2,
+            .divider_bottom_row = 3,
+            .hint_row = 4,
+        },
+    };
+    defer shell.deinit(alloc);
+    try shell.enableShadowVt(alloc);
+
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+    try writeLifecycleTerminalBytes(&shell, &metrics, "normal");
+
+    try enterApprovalScreen(&terminal, &shell, &metrics);
+    try enterApprovalScreen(&terminal, &shell, &metrics);
+    try setApprovalScreenMouseTracking(&terminal, &shell, &metrics, true);
+    try setApprovalScreenMouseTracking(&terminal, &shell, &metrics, true);
+    try writeLifecycleTerminalBytes(&shell, &metrics, "approval");
+    try leaveApprovalScreen(&terminal, &shell, &metrics);
+    try leaveApprovalScreen(&terminal, &shell, &metrics);
+    shell.stdout_file.close(io_mod.getIo());
+
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+    defer read_file.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &read_file, 256);
+    defer alloc.free(bytes);
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1049h"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1049l"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1000h"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1006h"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1000l"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1006l"));
+    try std.testing.expect(!terminal.fileApprovalScreenActive());
+    try std.testing.expect(!terminal.alternate_mouse_tracking_active);
+    try std.testing.expectEqual(@as(u21, 'n'), shell.shadow_vt.?.cellAt(1, 1).?.codepoint);
+}
+
+test "approval inline restore keeps ownership armed until frame commit" {
+    var terminal = TerminalState{
+        .alternate_screen_owner = .file_approval,
+        .alternate_mouse_tracking_active = true,
+        .alternate_frame_layout = .{ .layout_id = 51 },
+    };
+
+    switch (approvalInlineRestoreTransition(&terminal)) {
+        .none => return error.TestExpectedApprovalRestore,
+        .restore_normal_screen => |restore| {
+            try std.testing.expect(restore.mouse_tracking_active);
+        },
+    }
+    try std.testing.expect(terminal.fileApprovalScreenActive());
+    try std.testing.expect(terminal.alternate_mouse_tracking_active);
+    try std.testing.expectEqual(@as(u64, 51), terminal.alternate_frame_layout.layout_id);
+
+    var shell = TranscriptRuntime{ .stdout_file = std.Io.File.stdout() };
+    defer shell.deinit(std.testing.allocator);
+    try shell.screen_paint_cut.appendSlice(std.testing.allocator, "\x1b[?25l");
+    commitApprovalInlineRestore(&terminal, &shell);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+    try std.testing.expect(!terminal.fileApprovalScreenActive());
+    try std.testing.expect(!terminal.alternate_mouse_tracking_active);
+    try std.testing.expectEqual(@as(u64, 0), terminal.alternate_frame_layout.layout_id);
+    try std.testing.expectEqual(
+        terminal_diff.FrameTerminalTransition.none,
+        approvalInlineRestoreTransition(&terminal),
+    );
+}
+
+test "full transcript alternate screen preserves native selection and restores the shadow terminal once" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const out_path = "full-transcript-screen.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{
+            .rows = 4,
+            .cols = 16,
+            .content_bottom = 1,
+            .divider_top_row = 1,
+            .input_row = 2,
+            .divider_bottom_row = 3,
+            .hint_row = 4,
+        },
+    };
+    defer shell.deinit(alloc);
+    try shell.enableShadowVt(alloc);
+
+    var metrics = Metrics{};
+    var terminal = TerminalState{
+        .alternate_frame_layout = .{ .layout_id = 41 },
+    };
+    try enterFullTranscriptScreen(&terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(u64, 0), terminal.alternate_frame_layout.layout_id);
+    try enterFullTranscriptScreen(&terminal, &shell, &metrics);
+    try std.testing.expect(!terminal.alternate_mouse_tracking_active);
+    terminal.alternate_frame_layout.layout_id = 42;
+    try leaveFullTranscriptScreen(&terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(u64, 0), terminal.alternate_frame_layout.layout_id);
+    try leaveFullTranscriptScreen(&terminal, &shell, &metrics);
+    shell.stdout_file.close(io_mod.getIo());
+
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+    defer read_file.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &read_file, 256);
+    defer alloc.free(bytes);
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1049h"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1049l"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, bytes, "\x1b[?1000h"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, bytes, "\x1b[?1006h"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, bytes, "\x1b[?1000l"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, bytes, "\x1b[?1006l"));
+    try std.testing.expect(!terminal.fullTranscriptScreenActive());
+    try std.testing.expect(!terminal.alternate_mouse_tracking_active);
+}
+
+test "skills menu alternate screen lifecycle restores the shadow terminal once" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const out_path = "skills-menu-screen.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{
+            .rows = 4,
+            .cols = 16,
+            .content_bottom = 1,
+            .divider_top_row = 1,
+            .input_row = 2,
+            .divider_bottom_row = 3,
+            .hint_row = 4,
+        },
+    };
+    defer shell.deinit(alloc);
+    try shell.enableShadowVt(alloc);
+
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+    try enterCatalogMenuScreen(&terminal, &shell, &metrics);
+    try enterCatalogMenuScreen(&terminal, &shell, &metrics);
+    try writeLifecycleTerminalBytes(&shell, &metrics, "skills");
+    try leaveCatalogMenuScreen(&terminal, &shell, &metrics);
+    try leaveCatalogMenuScreen(&terminal, &shell, &metrics);
+    shell.stdout_file.close(io_mod.getIo());
+
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+    defer read_file.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &read_file, 256);
+    defer alloc.free(bytes);
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1049h"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1049l"));
+    try std.testing.expect(!terminal.catalogMenuScreenActive());
+    try std.testing.expectEqual(@as(u21, ' '), shell.shadow_vt.?.cellAt(1, 1).?.codepoint);
+}
+
+test "full transcript handoff to approval reuses the alternate screen" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const out_path = "full-transcript-to-approval-screen.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{
+            .rows = 4,
+            .cols = 16,
+            .content_bottom = 1,
+            .divider_top_row = 1,
+            .input_row = 2,
+            .divider_bottom_row = 3,
+            .hint_row = 4,
+        },
+    };
+    defer shell.deinit(alloc);
+    try shell.enableShadowVt(alloc);
+
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+    try writeLifecycleTerminalBytes(&shell, &metrics, "normal");
+    try openFullTranscript(alloc, &terminal, &shell, &metrics);
+    try writeLifecycleTerminalBytes(&shell, &metrics, "viewer");
+    try std.testing.expect(shell.fullTranscriptActive());
+    terminal.alternate_frame_layout.layout_id = 43;
+    try handoffFullTranscriptToApproval(alloc, &terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(u64, 0), terminal.alternate_frame_layout.layout_id);
+    try std.testing.expect(terminal.fileApprovalScreenActive());
+    try std.testing.expect(!shell.fullTranscriptActive());
+    try std.testing.expect(terminal.alternate_mouse_tracking_active);
+    try writeLifecycleTerminalBytes(&shell, &metrics, "approval");
+    try leaveApprovalScreen(&terminal, &shell, &metrics);
+    shell.stdout_file.close(io_mod.getIo());
+
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+    defer read_file.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &read_file, 256);
+    defer alloc.free(bytes);
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1049h"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1049l"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1000h"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1006h"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1000l"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1006l"));
+    try std.testing.expect(!terminal.fileApprovalScreenActive());
+    try std.testing.expect(!terminal.alternate_mouse_tracking_active);
+    try std.testing.expectEqual(@as(u21, 'n'), shell.shadow_vt.?.cellAt(1, 1).?.codepoint);
+}
+
+test "full transcript transitions own terminal and projection together" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const out_path = "full-transcript-transition.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{
+            .rows = 4,
+            .cols = 16,
+            .content_bottom = 1,
+            .divider_top_row = 1,
+            .input_row = 2,
+            .divider_bottom_row = 3,
+            .hint_row = 4,
+        },
+    };
+    defer shell.deinit(alloc);
+    try shell.enableShadowVt(alloc);
+
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+
+    try openFullTranscript(alloc, &terminal, &shell, &metrics);
+    try openFullTranscript(alloc, &terminal, &shell, &metrics);
+    try std.testing.expectEqual(
+        FullTranscriptLifecycleState.active,
+        fullTranscriptLifecycleState(&terminal, &shell),
+    );
+    try std.testing.expect(terminal.fullTranscriptScreenActive());
+    try std.testing.expect(shell.fullTranscriptActive());
+    try std.testing.expect(!terminal.alternate_mouse_tracking_active);
+
+    try handoffFullTranscriptToApproval(alloc, &terminal, &shell, &metrics);
+    try std.testing.expectEqual(
+        FullTranscriptLifecycleState.inactive,
+        fullTranscriptLifecycleState(&terminal, &shell),
+    );
+    try std.testing.expect(terminal.fileApprovalScreenActive());
+    try std.testing.expect(!shell.fullTranscriptActive());
+    try std.testing.expect(terminal.alternate_mouse_tracking_active);
+    try leaveApprovalScreen(&terminal, &shell, &metrics);
+    try std.testing.expect(!terminal.fileApprovalScreenActive());
+    try std.testing.expect(!terminal.alternate_mouse_tracking_active);
+
+    try openFullTranscript(alloc, &terminal, &shell, &metrics);
+    try std.testing.expect(terminal.fullTranscriptScreenActive());
+    try std.testing.expect(shell.fullTranscriptActive());
+    try std.testing.expect(!terminal.alternate_mouse_tracking_active);
+    shell.render_requests.clearReason(.footer);
+    try closeFullTranscript(alloc, &terminal, &shell, &metrics);
+    try closeFullTranscript(alloc, &terminal, &shell, &metrics);
+    try std.testing.expect(!terminal.fullTranscriptScreenActive());
+    try std.testing.expect(!shell.fullTranscriptActive());
+    try std.testing.expect(!terminal.alternate_mouse_tracking_active);
+    try std.testing.expect(!shell.transcript_band_dirty);
+    try std.testing.expect(!shell.render_requests.hasReason(.transcript));
+    try std.testing.expect(shell.render_requests.hasReason(.footer));
+
+    try openFullTranscript(alloc, &terminal, &shell, &metrics);
+    shell.layout.cols += 1;
+    shell.terminal_reset_pending = true;
+    shell.resize_history_row_delta = 12;
+    try closeFullTranscript(alloc, &terminal, &shell, &metrics);
+    try std.testing.expect(shell.transcript_band_dirty);
+    try std.testing.expect(shell.render_requests.hasReason(.transcript));
+    try std.testing.expect(shell.terminal_reset_pending);
+    try std.testing.expectEqual(@as(?i32, null), shell.resize_history_row_delta);
+    shell.layout.cols -= 1;
+    shell.terminal_reset_pending = false;
+    shell.transcript_band_dirty = false;
+    shell.render_requests.clearReason(.transcript);
+
+    try openFullTranscript(alloc, &terminal, &shell, &metrics);
+    shell.markTranscriptContentDirty();
+    try closeFullTranscript(alloc, &terminal, &shell, &metrics);
+    try std.testing.expect(shell.transcript_band_dirty);
+    try std.testing.expect(shell.render_requests.hasReason(.transcript));
+
+    shell.stdout_file.close(io_mod.getIo());
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+    defer read_file.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &read_file, 512);
+    defer alloc.free(bytes);
+
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, bytes, "\x1b[?1049h"));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, bytes, "\x1b[?1049l"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1000h"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1006h"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1000l"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b[?1006l"));
+}
+
+test "full transcript drift recovery is explicit and scoped to lifecycle" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const terminal_only_path = "terminal-only.out";
+    const terminal_only_file = try tmp.dir.createFile(io_mod.getIo(), terminal_only_path, .{ .truncate = true });
+    var terminal_only_shell = TranscriptRuntime{
+        .stdout_file = terminal_only_file,
+        .layout = .{
+            .rows = 4,
+            .cols = 16,
+            .content_bottom = 1,
+            .divider_top_row = 1,
+            .input_row = 2,
+            .divider_bottom_row = 3,
+            .hint_row = 4,
+        },
+    };
+    defer terminal_only_shell.deinit(alloc);
+    try terminal_only_shell.enableShadowVt(alloc);
+
+    var metrics = Metrics{};
+    var terminal_only = TerminalState{ .alternate_screen_owner = .full_transcript };
+    try std.testing.expectEqual(
+        FullTranscriptLifecycleState.terminal_only,
+        fullTranscriptLifecycleState(&terminal_only, &terminal_only_shell),
+    );
+    try std.testing.expect(try recoverFullTranscriptDriftBeforeRender(
+        alloc,
+        &terminal_only,
+        &terminal_only_shell,
+        &metrics,
+    ));
+    try std.testing.expectEqual(
+        FullTranscriptLifecycleState.inactive,
+        fullTranscriptLifecycleState(&terminal_only, &terminal_only_shell),
+    );
+    terminal_only_shell.stdout_file.close(io_mod.getIo());
+
+    var terminal_only_read = try tmp.dir.openFile(io_mod.getIo(), terminal_only_path, .{});
+    defer terminal_only_read.close(io_mod.getIo());
+    const terminal_only_bytes = try io_mod.readFileToEnd(alloc, &terminal_only_read, 64);
+    defer alloc.free(terminal_only_bytes);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        std.mem.count(
+            u8,
+            terminal_only_bytes,
+            ui_terminal.alternate_screen_leave_sequence,
+        ),
+    );
+
+    const projection_only_path = "projection-only.out";
+    const projection_only_file = try tmp.dir.createFile(io_mod.getIo(), projection_only_path, .{ .truncate = true });
+    var projection_only_shell = TranscriptRuntime{
+        .stdout_file = projection_only_file,
+        .layout = terminal_only_shell.layout,
+    };
+    defer projection_only_shell.deinit(alloc);
+    try setFullTranscriptProjection(alloc, &projection_only_shell, .full);
+
+    var projection_only = TerminalState{};
+    try std.testing.expectEqual(
+        FullTranscriptLifecycleState.projection_only,
+        fullTranscriptLifecycleState(&projection_only, &projection_only_shell),
+    );
+    try std.testing.expect(try recoverFullTranscriptDriftBeforeRender(
+        alloc,
+        &projection_only,
+        &projection_only_shell,
+        &metrics,
+    ));
+    try std.testing.expectEqual(
+        FullTranscriptLifecycleState.inactive,
+        fullTranscriptLifecycleState(&projection_only, &projection_only_shell),
+    );
+    projection_only_shell.stdout_file.close(io_mod.getIo());
+
+    var projection_only_read = try tmp.dir.openFile(io_mod.getIo(), projection_only_path, .{});
+    defer projection_only_read.close(io_mod.getIo());
+    const projection_only_bytes = try io_mod.readFileToEnd(alloc, &projection_only_read, 64);
+    defer alloc.free(projection_only_bytes);
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        std.mem.count(
+            u8,
+            projection_only_bytes,
+            ui_terminal.alternate_screen_leave_sequence,
+        ),
+    );
+}
+
+test "abnormal exit restoration leaves the alternate screen" {
+    try std.testing.expect(std.mem.startsWith(u8, abnormal_exit_restore, "\x1b[?2026l"));
+    try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?2026l").? <
+        std.mem.find(u8, abnormal_exit_restore, ui_terminal.alternate_screen_leave_sequence).?);
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        normal_exit_restore,
+        ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l",
+    ));
+    try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?1000l") != null);
+    try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?1006l") != null);
+    try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?1049l") != null);
+    try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?2031l") != null);
+    try std.testing.expect(std.mem.find(u8, normal_exit_restore, "\x1b[?2031l") != null);
+}
+
+/// The close signals in the order of `startCloseSignalsForTest`.
+const test_close_signals = [_]std.posix.SIG{ .TERM, .HUP, .INT };
+
+/// Starts each of `test_close_signals` with the handler in `starts`, so a
+/// test does not depend on what the test process inherited, and returns what
+/// each had, for `restoreCloseSignalsForTest`.
+fn startCloseSignalsForTest(starts: [test_close_signals.len]?std.posix.Sigaction.handler_fn) [test_close_signals.len]std.posix.Sigaction {
+    var saved: [test_close_signals.len]std.posix.Sigaction = undefined;
+    for (test_close_signals, starts, &saved) |sig, start, *old| {
+        const action: std.posix.Sigaction = .{ .handler = .{ .handler = start }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        std.posix.sigaction(sig, &action, old);
+    }
+    return saved;
+}
+
+fn restoreCloseSignalsForTest(saved: [test_close_signals.len]std.posix.Sigaction) void {
+    for (test_close_signals, saved) |sig, old| std.posix.sigaction(sig, &old, null);
+}
+
+const at_default_for_test: [test_close_signals.len]?std.posix.Sigaction.handler_fn = @splat(std.posix.SIG.DFL);
+
+test "installed close handlers cover SIGINT as they cover SIGTERM" {
+    if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const saved = startCloseSignalsForTest(at_default_for_test);
+    defer restoreCloseSignalsForTest(saved);
+    // The install starts the closer and the uninstall claims the end of vouy,
+    // so a later test starts from neither.
+    defer closer.resetForTest();
+
+    installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
+    defer uninstallAbnormalExitHandlers();
+
+    var int_action: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.INT, null, &int_action);
+    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), int_action.handler.handler);
+}
+
+test "uninstalling the close handlers keeps SIGINT's close handler" {
+    if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const saved = startCloseSignalsForTest(at_default_for_test);
+    defer restoreCloseSignalsForTest(saved);
+    defer closer.resetForTest();
+
+    installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
+    uninstallAbnormalExitHandlers();
+
+    var int_action: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.INT, null, &int_action);
+    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), int_action.handler.handler);
+}
+
+/// Takes `sig` as its close handler does before any closer thread can wake,
+/// so the save has not begun, installs the close handlers, and reports
+/// whether the uninstall then waits for the closer instead of returning.
+fn uninstallWaitsAfterCloseForTest(sig: std.posix.SIG) !bool {
+    closer.resetForTest();
+    defer closer.resetForTest();
+    closer.handler(sig);
+    installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
+    const Uninstaller = struct {
+        returned: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            uninstallAbnormalExitHandlers();
+            self.returned.store(true, .seq_cst);
+        }
+    };
+    var uninstaller = Uninstaller{};
+    // An owned task, awaited below (RULES.md R3.9).
+    var task = try std.testing.io.concurrent(Uninstaller.run, .{&uninstaller});
+    while (closer.heldClaimsForTest() == 0 and !uninstaller.returned.load(.seq_cst)) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    const held = closer.heldClaimsForTest() == 1 and !uninstaller.returned.load(.seq_cst);
+    // Gives the claim back, as only a test can, so the uninstall ends.
+    closer.resetForTest();
+    task.await(std.testing.io);
+    return held;
+}
+
+test "uninstalling the close handlers waits for the closer once vouy took a close signal, even before its save" {
+    if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const saved = startCloseSignalsForTest(at_default_for_test);
+    defer restoreCloseSignalsForTest(saved);
+    // The shutdown neither ended vouy nor gave SIGTERM and SIGHUP back.
+    try std.testing.expect(try uninstallWaitsAfterCloseForTest(.TERM));
+}
+
+test "the close handlers leave each close signal that vouy's parent ignored, and the uninstall keeps it ignored" {
+    if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const ignored: [test_close_signals.len]?std.posix.Sigaction.handler_fn = @splat(std.posix.SIG.IGN);
+    const saved = startCloseSignalsForTest(ignored);
+    defer restoreCloseSignalsForTest(saved);
+    defer closer.resetForTest();
+
+    installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
+    var during: [test_close_signals.len]std.posix.Sigaction = undefined;
+    for (test_close_signals, &during) |sig, *now| std.posix.sigaction(sig, null, now);
+    uninstallAbnormalExitHandlers();
+    var after: [test_close_signals.len]std.posix.Sigaction = undefined;
+    for (test_close_signals, &after) |sig, *now| std.posix.sigaction(sig, null, now);
+
+    // `handler` is an untagged C union, so compare the handler pointer, the field the install sets.
+    for (during, after) |now, later| {
+        try std.testing.expect(now.handler.handler == std.posix.SIG.IGN);
+        try std.testing.expect(later.handler.handler == std.posix.SIG.IGN);
+    }
+}
+
+test "with SIGTERM and SIGHUP ignored, the uninstall still waits for the closer once vouy took SIGINT" {
+    if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const saved = startCloseSignalsForTest(.{ std.posix.SIG.IGN, std.posix.SIG.IGN, std.posix.SIG.DFL });
+    defer restoreCloseSignalsForTest(saved);
+    try std.testing.expect(try uninstallWaitsAfterCloseForTest(.INT));
+}
+
+test "the close path puts back the tty mode vouy found at startup" {
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+
+    const found = try io_mod.tcgetattr(pty.slave);
+    found_termios = found;
+    defer found_termios = null;
+
+    var raw = found;
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    raw.lflag.ISIG = false;
+    try io_mod.tcsetattr(pty.slave, .NOW, raw);
+
+    restoreFoundTty(pty.slave);
+
+    const after = try io_mod.tcgetattr(pty.slave);
+    try std.testing.expectEqual(found.lflag.ICANON, after.lflag.ICANON);
+    try std.testing.expectEqual(found.lflag.ECHO, after.lflag.ECHO);
+    try std.testing.expectEqual(found.lflag.ISIG, after.lflag.ISIG);
+}
+
+test "shutdown release test controls require both absolute paths" {
+    try std.testing.expect(shutdownReleaseControls("/tmp/held", null) == null);
+    try std.testing.expect(shutdownReleaseControls(null, "/tmp/release") == null);
+    try std.testing.expect(shutdownReleaseControls("/tmp/held", "/tmp/release") != null);
+}
+
+test "shutdownInteractiveShell keeps TERM and HUP close handlers until after disableRawMode" {
+    if (!shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+
+    const saved = startCloseSignalsForTest(at_default_for_test);
+    defer restoreCloseSignalsForTest(saved);
+
+    const found = try io_mod.tcgetattr(pty.slave);
+    defer closer.resetForTest();
+    installAbnormalExitHandlers(null, found);
+    defer uninstallAbnormalExitHandlers();
+    defer found_termios = null;
+
+    var raw = found;
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    raw.lflag.ISIG = false;
+    try io_mod.tcsetattr(pty.slave, .NOW, raw);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "shut.out", .{ .truncate = true });
+    var shell = TranscriptRuntime{ .stdout_file = out_file };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{
+        .stdin_fd = pty.slave,
+        .original_termios = found,
+        .raw_enabled = true,
+    };
+
+    const Probe = struct {
+        var saw_term_during_raw: bool = false;
+        var saw_hup_during_raw: bool = false;
+        fn check() void {
+            var act_term: std.posix.Sigaction = undefined;
+            var act_hup: std.posix.Sigaction = undefined;
+            std.posix.sigaction(std.posix.SIG.TERM, null, &act_term);
+            std.posix.sigaction(std.posix.SIG.HUP, null, &act_hup);
+            saw_term_during_raw = act_term.handler.handler == closer.handler;
+            saw_hup_during_raw = act_hup.handler.handler == closer.handler;
+        }
+    };
+    Probe.saw_term_during_raw = false;
+    Probe.saw_hup_during_raw = false;
+    before_disable_raw_test_hook = Probe.check;
+    defer before_disable_raw_test_hook = null;
+
+    shutdownInteractiveShell(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+    shell.stdout_file.close(io_mod.getIo());
+
+    try std.testing.expect(Probe.saw_term_during_raw);
+    try std.testing.expect(Probe.saw_hup_during_raw);
+    try std.testing.expect(!terminal.raw_enabled);
+    const after_tty = try io_mod.tcgetattr(pty.slave);
+    try std.testing.expectEqual(found.lflag.ICANON, after_tty.lflag.ICANON);
+    try std.testing.expectEqual(found.lflag.ECHO, after_tty.lflag.ECHO);
+    try std.testing.expectEqual(found.lflag.ISIG, after_tty.lflag.ISIG);
+
+    var term_after: std.posix.Sigaction = undefined;
+    var hup_after: std.posix.Sigaction = undefined;
+    var int_after: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TERM, null, &term_after);
+    std.posix.sigaction(std.posix.SIG.HUP, null, &hup_after);
+    std.posix.sigaction(std.posix.SIG.INT, null, &int_after);
+    try std.testing.expectEqual(std.posix.SIG.DFL, term_after.handler.handler);
+    try std.testing.expectEqual(std.posix.SIG.DFL, hup_after.handler.handler);
+    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), int_after.handler.handler);
+}
+
+test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers until uninstall" {
+    if (!shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+
+    const saved = startCloseSignalsForTest(at_default_for_test);
+    defer restoreCloseSignalsForTest(saved);
+
+    const found = try io_mod.tcgetattr(pty.slave);
+    defer closer.resetForTest();
+    installAbnormalExitHandlers(null, found);
+    defer uninstallAbnormalExitHandlers();
+    defer found_termios = null;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "shut-pe.out", .{ .truncate = true });
+    var shell = TranscriptRuntime{ .stdout_file = out_file };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{
+        .stdin_fd = pty.slave,
+        .original_termios = found,
+        .raw_enabled = true,
+    };
+
+    shutdownInteractiveShellForProcessExit(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+    shell.stdout_file.close(io_mod.getIo());
+    try std.testing.expect(!terminal.raw_enabled);
+
+    var term_mid: std.posix.Sigaction = undefined;
+    var hup_mid: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TERM, null, &term_mid);
+    std.posix.sigaction(std.posix.SIG.HUP, null, &hup_mid);
+    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), term_mid.handler.handler);
+    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), hup_mid.handler.handler);
+
+    uninstallAbnormalExitHandlers();
+    var term_end: std.posix.Sigaction = undefined;
+    var hup_end: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TERM, null, &term_end);
+    std.posix.sigaction(std.posix.SIG.HUP, null, &hup_end);
+    try std.testing.expectEqual(std.posix.SIG.DFL, term_end.handler.handler);
+    try std.testing.expectEqual(std.posix.SIG.DFL, hup_end.handler.handler);
+}
+
+test "every exit and suspend gives the terminal its own background back" {
+    for ([_][]const u8{
+        normal_exit_restore,
+        progress_normal_exit_restore,
+        tmux_normal_exit_restore,
+        abnormal_exit_restore,
+        progress_abnormal_exit_restore,
+        tmux_abnormal_exit_restore,
+    }) |restore| {
+        try std.testing.expect(std.mem.find(u8, restore, ui_terminal.background_reset_sequence) != null);
+    }
+}
+
+test "a Ctrl+Z stop that an ignored SIGTSTP discards is traced before the raise" {
+    if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "app");
+
+    const ignore: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var previous: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TSTP, &ignore, &previous);
+    defer std.posix.sigaction(std.posix.SIG.TSTP, &previous, null);
+    stopForJobControl();
+
+    const trace_text = switch (io_mod.readRegularFile(alloc, trace_path, 64 * 1024)) {
+        .bytes => |bytes| bytes,
+        else => return error.TestExpectedBytes,
+    };
+    defer alloc.free(trace_text);
+    try std.testing.expect(std.mem.find(u8, trace_text, "[app] event=suspend_stop_likely_discarded dropped=ctrl_z_stop reason=ignored") != null);
+}
+
+test "a suspend gives the terminal its own colors back and the shadow forgets them, so resume sets them again" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "suspend.out", .{ .truncate = true, .read = true });
+    defer out_file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{ .rows = 4, .cols = 16, .content_bottom = 1, .divider_top_row = 1, .input_row = 2, .divider_bottom_row = 3, .hint_row = 4 },
+    };
+    defer shell.deinit(alloc);
+    try shell.enableShadowVt(alloc);
+    // What a committed frame of a theme with both colors gave the terminal.
+    try shell.shadow_vt.?.feed("\x1b]10;#c80df5\x1b\\\x1b]11;#0b3d0b\x1b\\");
+    var terminal = TerminalState{};
+    var metrics = Metrics{};
+
+    suspendTerminalForJobControl(&terminal, &shell, &metrics);
+
+    var bytes: [4096]u8 = undefined;
+    const written = bytes[0..try out_file.readPositionalAll(io_mod.getIo(), &bytes, 0)];
+    try std.testing.expect(std.mem.find(u8, written, ui_terminal.foreground_reset_sequence) != null);
+    try std.testing.expect(std.mem.find(u8, written, ui_terminal.background_reset_sequence) != null);
+    try std.testing.expectEqual(@as(?u24, null), shell.shadow_vt.?.default_foreground);
+    try std.testing.expectEqual(@as(?u24, null), shell.shadow_vt.?.default_background);
+}
+
+test "a resume holds frames in a terminal larger than vouy draws, and draws at a size that fits again" {
+    if (!shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
+    // `native_session.resizeFd` knows the window size request on these two.
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const native_session = @import("../terminal/native_session.zig");
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "resume.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+
+    const footer_rows: u16 = 4;
+    const before = try ui_terminal.layoutFromSize(30, 120, footer_rows);
+    var shell = TranscriptRuntime{ .stdout_file = out_file, .layout = before, .owned_top_row = 1, .has_committed_frame = true };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{ .stdin_fd = pty.slave };
+
+    // The terminal grew past what vouy draws while vouy was stopped.
+    try native_session.resizeFd(pty.master, .{ .columns = 4, .rows = 65535 });
+    try resumeTerminalAfterJobControl(&terminal, &shell, &metrics, footer_rows, false);
+    terminal.disableRawMode();
+    try std.testing.expect(shell.terminal_dimensions_invalid);
+    try std.testing.expectEqual(before, shell.layout);
+
+    // It fits again by the next resume, and no resize signal said so.
+    try native_session.resizeFd(pty.master, .{ .columns = 100, .rows = 40 });
+    try resumeTerminalAfterJobControl(&terminal, &shell, &metrics, footer_rows, false);
+    terminal.disableRawMode();
+    try std.testing.expect(!shell.terminal_dimensions_invalid);
+    try std.testing.expectEqual(try ui_terminal.layoutFromSize(40, 100, footer_rows), shell.layout);
+}
+
+test "a resume into another size records it on the tape, and one vouy keeps or refuses records nothing" {
+    // From #5419's review: a session recorded with VOUY_RECORD and resized while
+    // vouy was stopped replayed the frames after `fg` at the old size.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const tape_path = try std.Io.Dir.path.join(alloc, &.{ dir, "resume.fxtape" });
+    defer alloc.free(tape_path);
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "resume.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+
+    record_tape.shutdown();
+    defer record_tape.shutdown();
+    try record_tape.configure(alloc, tape_path, 120, 30, "vtest");
+
+    const footer_rows: u16 = 4;
+    var shell = TranscriptRuntime{ .stdout_file = out_file, .layout = try ui_terminal.layoutFromSize(30, 120, footer_rows) };
+    defer shell.deinit(alloc);
+    adoptResumedLayout(&shell, ui_terminal.layoutFromSize(30, 120, footer_rows));
+    adoptResumedLayout(&shell, ui_terminal.layoutFromSize(65535, 4, footer_rows));
+    try std.testing.expect(shell.terminal_dimensions_invalid);
+    adoptResumedLayout(&shell, ui_terminal.layoutFromSize(40, 100, footer_rows));
+    record_tape.shutdown();
+
+    var tape = try tmp.dir.openFile(io_mod.getIo(), "resume.fxtape", .{});
+    defer tape.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &tape, 4096);
+    defer alloc.free(bytes);
+    var parser = try record_tape.Parser.init(bytes);
+    const frame = (try parser.next()) orelse return error.TestExpectedResizeFrame;
+    try std.testing.expectEqual(record_tape.Kind.resize, frame.kind);
+    try std.testing.expectEqual(@as(usize, 4), frame.payload.len);
+    try std.testing.expectEqual(@as(u16, 100), std.mem.readInt(u16, frame.payload[0..2], .little));
+    try std.testing.expectEqual(@as(u16, 40), std.mem.readInt(u16, frame.payload[2..4], .little));
+    try std.testing.expect((try parser.next()) == null);
+}
+
+test "exit and suspend restoration clear the program status record" {
+    for ([_][]const u8{
+        normal_exit_restore,
+        progress_normal_exit_restore,
+        tmux_normal_exit_restore,
+        abnormal_exit_restore,
+        progress_abnormal_exit_restore,
+        tmux_abnormal_exit_restore,
+    }) |restore| {
+        try std.testing.expect(std.mem.find(u8, restore, program_status.clear_sequence) != null);
+    }
+}
+
+test "exit restoration clears OSC 9;4 only when progress reporting is enabled outside tmux and abnormal exits clear OSC 0 title" {
+    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequenceWithProgress(null, true), terminal_progress.clear_sequence) != null);
+    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequenceWithProgress(null, false), terminal_progress.clear_sequence) == null);
+    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequenceWithProgress("tmux", true), terminal_progress.clear_sequence) == null);
+
+    try std.testing.expect(std.mem.find(u8, progress_abnormal_exit_restore, terminal_progress.clear_sequence) != null);
+    try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, terminal_progress.clear_sequence) == null);
+    try std.testing.expect(std.mem.find(u8, tmux_abnormal_exit_restore, terminal_progress.clear_sequence) == null);
+
+    for ([_][]const u8{
+        abnormal_exit_restore,
+        progress_abnormal_exit_restore,
+        tmux_abnormal_exit_restore,
+    }) |restore| {
+        try std.testing.expect(std.mem.find(u8, restore, ui_render.terminal_title_clear_sequence) != null);
+    }
+}
+
+test "terminal keyboard stack restore stays paired with enable policy" {
+    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequence(null), "\x1b[<u") != null);
+    try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[<u") != null);
+    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequence(null), "\x1b[?5522l") != null);
+    try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?5522l") != null);
+
+    const tmux_restore = normalExitRestoreSequence("");
+    try std.testing.expect(std.mem.find(u8, tmux_restore, "\x1b[<u") == null);
+    try std.testing.expect(std.mem.find(u8, tmux_abnormal_exit_restore, "\x1b[<u") == null);
+    try std.testing.expect(std.mem.find(u8, tmux_restore, "\x1b[?5522l") == null);
+    try std.testing.expect(std.mem.find(u8, tmux_abnormal_exit_restore, "\x1b[?5522l") == null);
+    try std.testing.expect(std.mem.find(u8, tmux_restore, "\x1b[?2004l") != null);
+    try std.testing.expect(std.mem.find(u8, tmux_restore, "\x1b[>4;0m") != null);
+}
+
+test "every exit returns the default text color a theme set" {
+    for ([_][]const u8{
+        normalExitRestoreSequence(null),
+        normalExitRestoreSequence(""),
+        abnormal_exit_restore,
+        tmux_abnormal_exit_restore,
+    }) |restore| {
+        try std.testing.expect(std.mem.find(u8, restore, ui_terminal.foreground_reset_sequence) != null);
+    }
+}
+
+test "launch scrollback push creates top-of-viewport space" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const out_path = "launch.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        },
+    };
+    defer shell.deinit(alloc);
+
+    var metrics = Metrics{};
+    try pushLaunchRowsIntoScrollback(&shell, &metrics, 3);
+    shell.stdout_file.close(io_mod.getIo());
+
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+    defer read_file.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &read_file, 1024);
+    defer alloc.free(bytes);
+
+    try std.testing.expectEqualStrings("\x1b[24;1H\n\n\n", bytes);
+}
+
+test "prepare startup viewport scrolls only the rows that do not fit" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fits_path = "fits.out";
+    const fits_file = try tmp.dir.createFile(io_mod.getIo(), fits_path, .{ .truncate = true });
+    var fits_shell = TranscriptRuntime{
+        .stdout_file = fits_file,
+        .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        },
+    };
+    defer fits_shell.deinit(alloc);
+
+    var metrics = Metrics{};
+    var fits_launch_row: u16 = 6;
+    const fits_reservation = try prepareStartupViewport(&fits_shell, &metrics, &fits_launch_row, 11);
+    fits_shell.stdout_file.close(io_mod.getIo());
+
+    var fits_read = try tmp.dir.openFile(io_mod.getIo(), fits_path, .{});
+    defer fits_read.close(io_mod.getIo());
+    const fits_bytes = try io_mod.readFileToEnd(alloc, &fits_read, 1024);
+    defer alloc.free(fits_bytes);
+
+    try std.testing.expectEqual(@as(u16, 6), fits_launch_row);
+    try std.testing.expectEqual(@as(u16, 11), fits_reservation);
+    try std.testing.expectEqualStrings("", fits_bytes);
+
+    const low_path = "low.out";
+    const low_file = try tmp.dir.createFile(io_mod.getIo(), low_path, .{ .truncate = true });
+    var low_shell = TranscriptRuntime{
+        .stdout_file = low_file,
+        .layout = fits_shell.layout,
+    };
+    defer low_shell.deinit(alloc);
+
+    var low_launch_row: u16 = 15;
+    const low_reservation = try prepareStartupViewport(&low_shell, &metrics, &low_launch_row, 11);
+    low_shell.stdout_file.close(io_mod.getIo());
+
+    var low_read = try tmp.dir.openFile(io_mod.getIo(), low_path, .{});
+    defer low_read.close(io_mod.getIo());
+    const low_bytes = try io_mod.readFileToEnd(alloc, &low_read, 1024);
+    defer alloc.free(low_bytes);
+
+    try std.testing.expectEqual(@as(u16, 10), low_launch_row);
+    try std.testing.expectEqual(@as(u16, 11), low_reservation);
+    try std.testing.expectEqualStrings("\x1b[24;1H\n\n\n\n\n", low_bytes);
+}
+
+test "prepare startup viewport with welcome reservation does not push ten blank lines" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const out_path = "bottom.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{
+            .rows = 49,
+            .cols = 146,
+            .content_bottom = 45,
+            .divider_top_row = 46,
+            .input_row = 47,
+            .divider_bottom_row = 48,
+            .hint_row = 49,
+        },
+    };
+    defer shell.deinit(alloc);
+
+    var metrics = Metrics{};
+    var launch_row: u16 = 45;
+    _ = try prepareStartupViewport(&shell, &metrics, &launch_row, ui_render.welcome_message_reserved_rows);
+    shell.stdout_file.close(io_mod.getIo());
+
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+    defer read_file.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &read_file, 1024);
+    defer alloc.free(bytes);
+
+    try std.testing.expectEqual(@as(u16, 2), ui_render.welcome_message_reserved_rows);
+    try std.testing.expectEqual(@as(u16, 44), launch_row);
+    try std.testing.expectEqualStrings("\x1b[49;1H\n", bytes);
+}
+
+test "shutdown cleanup erases from footer frame top after frame commit" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const out_path = "shutdown.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .sync_updates_enabled = false,
+        .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        },
+        .cursor_row = 6,
+        .cursor_col = 1,
+        .has_committed_frame = true,
+    };
+    defer shell.deinit(alloc);
+    shell.footer_viewport.has_frame = true;
+    shell.footer_viewport.geometry = .{
+        .top = 21,
+        .top_divider = 21,
+        .input_base = 22,
+        .bottom_divider = 23,
+        .hint = 24,
+    };
+
+    var metrics = Metrics{};
+    emitShutdownCleanupAndResume(&shell, &metrics);
+    shell.stdout_file.close(io_mod.getIo());
+
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+    defer read_file.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &read_file, 1024);
+    defer alloc.free(bytes);
+
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[6;1H\x1b[J") == null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[21;1H\x1b[J") != null);
+}
+
+test "shutdown cleanup before first frame leaves existing screen untouched" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const out_path = "shutdown_unpainted.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .sync_updates_enabled = false,
+        .layout = .{
+            .rows = 49,
+            .cols = 146,
+            .content_bottom = 45,
+            .divider_top_row = 46,
+            .input_row = 47,
+            .divider_bottom_row = 48,
+            .hint_row = 49,
+        },
+        .cursor_row = 35,
+        .cursor_col = 1,
+        .has_committed_frame = false,
+    };
+    defer shell.deinit(alloc);
+
+    var metrics = Metrics{};
+    emitShutdownCleanupAndResume(&shell, &metrics);
+    shell.stdout_file.close(io_mod.getIo());
+
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+    defer read_file.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &read_file, 1024);
+    defer alloc.free(bytes);
+
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[35;1H") == null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[J") == null);
+    try std.testing.expect(std.mem.findScalar(u8, bytes, '\n') == null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[?25h") != null);
+}
+
+test "writeLifecycleTerminalBytes returns TerminalHungUp when the terminal hangs up" {
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer if (master) |file| file.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+
+    var shell = TranscriptRuntime{ .stdout_file = slave };
+    defer shell.deinit(std.testing.allocator);
+    var metrics = Metrics{};
+
+    try writeLifecycleTerminalBytes(&shell, &metrics, "abc");
+
+    master.?.close(io_mod.getIo());
+    master = null;
+    try std.testing.expectError(error.TerminalHungUp, writeLifecycleTerminalBytes(&shell, &metrics, "abc"));
+}
+
+test "every change of the alternate screen's owner drops a kept paint" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "owner-changes.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{
+            .rows = 4,
+            .cols = 16,
+            .content_bottom = 1,
+            .divider_top_row = 1,
+            .input_row = 2,
+            .divider_bottom_row = 3,
+            .hint_row = 4,
+        },
+    };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+    const kept = "\x1b[?25l\x1b[1;1Hrow one";
+
+    try openFullTranscript(alloc, &terminal, &shell, &metrics);
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    try handoffFullTranscriptToApproval(alloc, &terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    try leaveApprovalScreen(&terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    try openFullTranscript(alloc, &terminal, &shell, &metrics);
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    try closeFullTranscript(alloc, &terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    try enterCatalogMenuScreen(&terminal, &shell, &metrics);
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    try leaveCatalogMenuScreen(&terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+}
+
+test "an owner change that drops a kept paint traces what it dropped and why" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal");
+
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "owner-trace.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{ .stdout_file = out_file };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+
+    // Nothing kept: the change drops nothing and says nothing.
+    try enterApprovalScreen(&terminal, &shell, &metrics);
+    try shell.screen_paint_cut.appendSlice(alloc, "\x1b[?25l\x1b[1;1Hrow one");
+    try leaveApprovalScreen(&terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "screen paint cut dropped"));
+    try std.testing.expect(std.mem.find(u8, trace, "screen paint cut dropped bytes=19 reason=alternate_screen_owner_change") != null);
+}
+
+test "the exit's last words are claimed once, by the exit's end or by a cut, and kept ready to write" {
+    resetExitLinesForTest();
+    defer resetExitLinesForTest();
+    // A host that began no exit writes its own words every time.
+    try std.testing.expect(claimExitLines());
+    try std.testing.expect(claimExitLines());
+
+    exit_began.store(true, .seq_cst);
+    noteExitUnsentPrompts(1);
+    try std.testing.expectEqualStrings("1 prompt had not started, so it was not sent.\n", cut_unsent_line[0..cut_unsent_line_len.load(.seq_cst)]);
+    noteExitUnsentPrompts(3);
+    try std.testing.expectEqualStrings("3 prompts had not started, so they were not sent.\n", cut_unsent_line[0..cut_unsent_line_len.load(.seq_cst)]);
+    keepExitResumeLine("Resume this session with:\nvouy --resume session-123\n");
+    try std.testing.expectEqualStrings("Resume this session with:\nvouy --resume session-123\n", cut_resume_line[0..cut_resume_line_len.load(.seq_cst)]);
+    // The exit's own end takes them first: a cut after it writes nothing.
+    try std.testing.expect(claimExitLines());
+    try std.testing.expect(!claimExitLines());
+
+    // A cut takes them first: the exit's end then leaves them. The test
+    // writes no words, since stdout here is the test runner's.
+    resetExitLinesForTest();
+    exit_began.store(true, .seq_cst);
+    noteExitUnsentPrompts(0);
+    try std.testing.expectEqual(@as(usize, 0), cut_unsent_line_len.load(.seq_cst));
+    writeExitLines();
+    try std.testing.expect(!claimExitLines());
+}
+
+/// A closer `Finish` that records its signal and returns, so the test binary
+/// goes on.
+const CutFinishForTest = struct {
+    var signal: std.atomic.Value(i32) = .init(0);
+
+    fn finish(sig: std.posix.SIG) callconv(.c) void {
+        signal.store(@intCast(@backingInt(sig)), .seq_cst);
+    }
+};
+
+test "a close signal at once after the exit began still writes the exit's last words, the notices no frame showed first" {
+    resetExitLinesForTest();
+    closer.resetForTest();
+    CutFinishForTest.signal.store(0, .seq_cst);
+    defer {
+        closer.resetForTest();
+        close_latch.resetForTest();
+        process_group.resetStopForTest();
+        resetExitLinesForTest();
+        terminal_given_back.store(false, .seq_cst);
+    }
+    // The exit gave the terminal back, so the cut writes only the words.
+    terminal_given_back.store(true, .seq_cst);
+    // The words go to a pipe in place of stdout, which here is the test
+    // runner's.
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    const stdout_copy = std.c.dup(std.posix.STDOUT_FILENO);
+    try std.testing.expect(stdout_copy >= 0);
+    defer _ = std.c.close(stdout_copy);
+    try std.testing.expect(std.c.dup2(pipe[1], std.posix.STDOUT_FILENO) >= 0);
+    _ = std.c.close(pipe[1]);
+    defer _ = std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO);
+
+    try std.testing.expect(closer.start(CutFinishForTest.finish));
+    beginExit(.{
+        .owed_notices = "1 queued prompt was not sent.\n",
+        .unsent_prompts = 2,
+        .resume_line = "Resume this session with:\nvouy --resume session-123\n",
+    });
+    // A third Ctrl+C, before the exit took any other step.
+    closer.handler(.INT);
+    while (CutFinishForTest.signal.load(.seq_cst) == 0) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    // Stdout back, so the pipe's last writer is gone and its read ends.
+    try std.testing.expect(std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO) >= 0);
+    var buffer: [256]u8 = undefined;
+    var len: usize = 0;
+    while (len < buffer.len) {
+        const read = std.c.read(pipe[0], buffer[len..].ptr, buffer.len - len);
+        if (read <= 0) break;
+        len += @intCast(read);
+    }
+    try std.testing.expectEqualStrings(
+        "1 queued prompt was not sent.\n2 prompts had not started, so they were not sent.\nResume this session with:\nvouy --resume session-123\n",
+        buffer[0..len],
+    );
+}
+
+test "owed notices are the ones no frame painted, and the exit counts the ones that did not fit" {
+    var owed: OwedNotices = .{};
+    owed.note(0, "first");
+    owed.painted(0);
+    owed.note(0, "second");
+    owed.note(0, "");
+    owed.note(0, "third");
+    try std.testing.expectEqualStrings("second\nthird\n", owed.take());
+
+    owed.painted(0);
+    try std.testing.expectEqualStrings("", owed.take());
+
+    // A notice too long for the room left is counted, and so is every one after it, so no later notice is
+    // written ahead of one left out.
+    owed.note(0, "kept");
+    const too_long: [owed_notices_max_bytes]u8 = @splat('x');
+    owed.note(0, &too_long);
+    owed.note(0, "after");
+    try std.testing.expectEqualStrings("kept\n2 more notices were not shown.\n", owed.take());
+}
+
+test "a frame of another agent's transcript leaves a notice owed, and the exit writes every owed one in order" {
+    var owed: OwedNotices = .{};
+    // `/close` writes its notice to main's transcript (screen 0), and `/launch` shows a new agent (screen 3)
+    // before a frame: that agent's frame paints only its own transcript.
+    owed.note(0, "1 queued prompt was not sent.");
+    owed.note(3, "launched");
+    owed.note(0, "second on main");
+    owed.painted(3);
+    try std.testing.expectEqualStrings("1 queued prompt was not sent.\nsecond on main\n", owed.take());
+
+    owed.note(3, "on the new agent");
+    owed.painted(0);
+    try std.testing.expectEqualStrings("on the new agent\n", owed.take());
+}
+
+test "past the entry limit, a paint clears the count only of notices that all went to its own screen" {
+    var owed: OwedNotices = .{};
+    for (0..OwedNotices.max_entries) |_| owed.note(5, "tracked");
+
+    // Every untracked notice went to main's transcript: another agent's paint keeps them, main's clears them.
+    owed.note(0, "past the limit on main");
+    owed.painted(5);
+    try std.testing.expectEqualStrings("1 more notice was not shown.\n", owed.take());
+    owed.painted(0);
+    try std.testing.expectEqualStrings("", owed.take());
+
+    // Untracked notices on two screens: no paint can tell which it showed, so the count stays and may count
+    // one that a paint showed, but never drops one.
+    for (0..OwedNotices.max_entries) |_| owed.note(5, "tracked");
+    owed.note(0, "past the limit on main");
+    owed.note(3, "past the limit on another agent");
+    owed.painted(5);
+    owed.painted(0);
+    owed.painted(3);
+    try std.testing.expectEqualStrings("2 more notices were not shown.\n", owed.take());
+}
+
+test "an owed notice with a style of its own ends with a reset, so the exit's next line has none" {
+    var owed: OwedNotices = .{};
+    owed.note(0, "plain");
+    owed.note(0, "\x1b[1mbold");
+    try std.testing.expectEqualStrings("plain\n\x1b[1mbold\x1b[0m\n", owed.take());
+}
+
+/// Test-only: points stdout at `fd` until `restoreStdoutForTest` with the
+/// copy this returns, so the exit's lines go where a test reads them and
+/// never to the test runner's own stdout.
+fn pointStdoutForTest(fd: std.posix.fd_t) !std.posix.fd_t {
+    if (comptime !builtin.is_test) @compileError("pointStdoutForTest is test-only");
+    const saved = std.c.dup(std.posix.STDOUT_FILENO);
+    if (saved < 0) return error.DupFailed;
+    if (std.c.dup2(fd, std.posix.STDOUT_FILENO) < 0) return error.DupFailed;
+    return saved;
+}
+
+/// Test-only: stdout back from `pointStdoutForTest`.
+fn restoreStdoutForTest(saved: std.posix.fd_t) void {
+    if (comptime !builtin.is_test) @compileError("restoreStdoutForTest is test-only");
+    // A failed restore leaves nothing a test can do.
+    _ = std.c.dup2(saved, std.posix.STDOUT_FILENO);
+    _ = std.c.close(saved);
+}
+
+/// Test-only: what `fd` holds now, waiting at most a moment for each part.
+fn drainForTest(fd: std.posix.fd_t, buffer: []u8) []u8 {
+    var len: usize = 0;
+    while (len < buffer.len) {
+        var fds = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (std.c.poll(&fds, 1, 100) <= 0) break;
+        const read = std.c.read(fd, buffer[len..].ptr, buffer.len - len);
+        if (read <= 0) break;
+        len += @intCast(read);
+    }
+    return buffer[0..len];
+}
+
+fn beginLinesForTest() void {
+    resetExitLinesForTest();
+    exit_began.store(true, .seq_cst);
+    terminal_given_back.store(false, .seq_cst);
+    keepStoppingLines();
+    noteExitUnsentPrompts(1);
+    keepExitResumeLine("Resume this session with:\nvouy --resume session-123\n");
+}
+
+test "a slow exit's stopping line waits for the terminal, comes before the last words, and never after them" {
+    if (comptime !test_pty.supports_test_pty or !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    try pty.setSize(24, 80);
+    beginLinesForTest();
+    defer resetExitLinesForTest();
+    defer terminal_given_back.store(false, .seq_cst);
+    var buffer: [512]u8 = undefined;
+    const saved_stdout = try pointStdoutForTest(pty.slave);
+    // The closer asks before the exit gave the terminal back: nothing yet, ask again.
+    const before_given_back = showStoppingLine();
+    const nothing = drainForTest(pty.master, &buffer).len;
+    terminal_given_back.store(true, .seq_cst);
+    const shown = showStoppingLine();
+    const line_bytes = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
+    defer std.testing.allocator.free(line_bytes);
+    // The exit's own end takes the last words: it erases the line first.
+    const took = claimExitLines();
+    const erase_bytes = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
+    defer std.testing.allocator.free(erase_bytes);
+    // The closer's timer fires at the edge, right after the words began.
+    const late = showStoppingLine();
+    const late_bytes = drainForTest(pty.master, &buffer).len;
+    restoreStdoutForTest(saved_stdout);
+
+    try std.testing.expect(!before_given_back);
+    try std.testing.expectEqual(@as(usize, 0), nothing);
+    try std.testing.expect(shown);
+    try std.testing.expect(std.mem.find(u8, line_bytes, ui_render.stopping_line_forms[0]) != null);
+    try std.testing.expect(std.mem.find(u8, line_bytes, "\n") == null);
+    try std.testing.expect(took);
+    try std.testing.expectEqualStrings(stopping_line_erase, erase_bytes);
+    try std.testing.expect(late);
+    try std.testing.expectEqual(@as(usize, 0), late_bytes);
+    try std.testing.expect(!claimExitLines());
+}
+
+test "a cut after the stopping line erases it before it writes the last words" {
+    if (comptime !test_pty.supports_test_pty or !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    try pty.setSize(24, 80);
+    beginLinesForTest();
+    defer resetExitLinesForTest();
+    defer terminal_given_back.store(false, .seq_cst);
+    terminal_given_back.store(true, .seq_cst);
+    var buffer: [512]u8 = undefined;
+    const saved_stdout = try pointStdoutForTest(pty.slave);
+    _ = showStoppingLine();
+    writeExitLines();
+    const out = drainForTest(pty.master, &buffer);
+    restoreStdoutForTest(saved_stdout);
+
+    const line_at = std.mem.find(u8, out, ui_render.stopping_line_forms[0]) orelse return error.TestExpectedLine;
+    const erase_at = std.mem.findPos(u8, out, line_at, stopping_line_erase) orelse return error.TestExpectedErase;
+    const words_at = std.mem.find(u8, out, "1 prompt had not started") orelse return error.TestExpectedWords;
+    try std.testing.expect(line_at < erase_at and erase_at < words_at);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "Resume this session with:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, ui_render.stopping_line_forms[0]));
+}
+
+test "a narrow pane gets the stopping line's short form, and one too narrow for it gets none" {
+    if (comptime !test_pty.supports_test_pty or !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    defer resetExitLinesForTest();
+    defer terminal_given_back.store(false, .seq_cst);
+    var buffer: [512]u8 = undefined;
+    const saved_stdout = try pointStdoutForTest(pty.slave);
+    defer restoreStdoutForTest(saved_stdout);
+
+    // 20 columns: the full form would wrap, so the short one shows, and the
+    // end's one erase clears it.
+    beginLinesForTest();
+    terminal_given_back.store(true, .seq_cst);
+    try pty.setSize(24, 20);
+    try std.testing.expect(showStoppingLine());
+    const short = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
+    defer std.testing.allocator.free(short);
+    try std.testing.expect(claimExitLines());
+    try std.testing.expectEqualStrings(stopping_line_erase, drainForTest(pty.master, &buffer));
+    try std.testing.expect(std.mem.find(u8, short, ui_render.stopping_line_forms[1]) != null);
+    try std.testing.expect(std.mem.find(u8, short, ui_render.stopping_line_forms[0]) == null);
+
+    // 11 columns: not even "Stopping vouy" fits, so nothing shows and the end
+    // erases nothing.
+    beginLinesForTest();
+    terminal_given_back.store(true, .seq_cst);
+    try pty.setSize(24, 11);
+    try std.testing.expect(showStoppingLine());
+    try std.testing.expect(claimExitLines());
+    try std.testing.expectEqual(@as(usize, 0), drainForTest(pty.master, &buffer).len);
+}
+
+test "a pane narrowed while the stopping line shows keeps every row above it, and the erase leaves none of the line" {
+    if (comptime !test_pty.supports_test_pty or !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const vt = @import("../terminal/engine.zig");
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    defer resetExitLinesForTest();
+    defer terminal_given_back.store(false, .seq_cst);
+    var buffer: [512]u8 = undefined;
+    const saved_stdout = try pointStdoutForTest(pty.slave);
+    defer restoreStdoutForTest(saved_stdout);
+    beginLinesForTest();
+    terminal_given_back.store(true, .seq_cst);
+    try pty.setSize(6, 80);
+    try std.testing.expect(showStoppingLine());
+    const line_bytes = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
+    defer std.testing.allocator.free(line_bytes);
+    try std.testing.expect(claimExitLines());
+    const erase_bytes = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
+    defer std.testing.allocator.free(erase_bytes);
+
+    // A terminal that clips a narrowed row, as vouy's own does, in place of
+    // rewrapping it: the transcript's last rows, the line under them, the
+    // pane narrowed to 20 columns, then the erase and the last words.
+    var grid = try vt.Grid.init(std.testing.allocator, 80, 6);
+    defer grid.deinit();
+    try grid.feed("row one\r\nrow two\r\n");
+    try grid.feed(line_bytes);
+    try grid.resize(20, 6);
+    try grid.feed(erase_bytes);
+    try grid.feed("Resume this session with:");
+    var rows: [6]std.ArrayList(u8) = @splat(.empty);
+    defer for (&rows) |*row| row.deinit(std.testing.allocator);
+    for (&rows, 1..) |*row, number| try grid.rowTextTrimmed(@intCast(number), row);
+    try std.testing.expectEqualStrings("row one", rows[0].items);
+    try std.testing.expectEqualStrings("row two", rows[1].items);
+    try std.testing.expectEqualStrings("Resume this se", rows[2].items[0..@min(rows[2].items.len, 14)]);
+    for (rows) |row| try std.testing.expect(std.mem.find(u8, row.items, "Stopping") == null);
+    // The erase never moves up: it starts on the line's first column.
+    try std.testing.expect(std.mem.find(u8, erase_bytes, "A") == null);
+    try std.testing.expect(std.mem.endsWith(u8, line_bytes, stopping_line_park));
+}
+
+test "with stdout no terminal the exit writes no stopping line and so erases none" {
+    if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    beginLinesForTest();
+    defer resetExitLinesForTest();
+    defer terminal_given_back.store(false, .seq_cst);
+    terminal_given_back.store(true, .seq_cst);
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    var buffer: [256]u8 = undefined;
+    const saved_stdout = try pointStdoutForTest(pipe[1]);
+    _ = std.c.close(pipe[1]);
+    const done = showStoppingLine();
+    const took = claimExitLines();
+    restoreStdoutForTest(saved_stdout);
+    const out = drainForTest(pipe[0], &buffer);
+
+    try std.testing.expect(done);
+    try std.testing.expect(took);
+    try std.testing.expectEqual(@as(usize, 0), out.len);
+}

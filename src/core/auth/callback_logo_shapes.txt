@@ -1,0 +1,1 @@
+<rect width="180" height="180" rx="37" fill="#08090a"/><rect x="1.5" y="1.5" width="177" height="177" rx="35.5" stroke="#27272a" stroke-width="3"/><path fill="#ffffff" d="M46 50H72L90 108L108 50H134L101 136H79L46 50Z"/>

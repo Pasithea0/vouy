@@ -1,0 +1,928 @@
+import AppKit
+import AVFoundation
+import CoreGraphics
+import Foundation
+import Speech
+import WebKit
+import UserNotifications
+
+private final class PreviewHost: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+    let webView: WKWebView
+    var currentURL: String = ""
+    var loading: Bool = false
+    var consoleEntries: [String] = []
+    var errorCount: Int32 = 0
+    var inspectedJSON: String = ""
+    var inspectActive: Bool = false
+
+    override init() {
+        let config = WKWebViewConfiguration()
+        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        let css = "::-webkit-scrollbar{display:none!important;width:0!important;height:0!important}html,body{scrollbar-width:none!important}"
+        let js = """
+        (function(){
+          var s=document.createElement('style');
+          s.textContent="\(css)";
+          (document.head||document.documentElement).appendChild(s);
+          function send(lvl,args){
+            try{
+              var txt=Array.prototype.slice.call(args).map(function(a){
+                if(typeof a==='string') return a;
+                try{return JSON.stringify(a);}catch(e){return String(a);}
+              }).join(' ');
+              window.webkit.messageHandlers.vouyConsole.postMessage({level:lvl,text:txt.slice(0,500)});
+            }catch(e){}
+          }
+          ['log','warn','error'].forEach(function(lvl){
+            var orig=console[lvl];
+            console[lvl]=function(){send(lvl,arguments);if(orig)return orig.apply(console,arguments);};
+          });
+          window.addEventListener('error',function(ev){
+            send('error',[ev.message+' ('+(ev.filename||'')+':'+(ev.lineno||0)+')']);
+          });
+          window.addEventListener('unhandledrejection',function(ev){
+            send('error',['Unhandled rejection: '+(ev.reason&&ev.reason.message?ev.reason.message:String(ev.reason))]);
+          });
+          var box=null,active=false;
+          function cssPath(el){
+            if(!el||el.nodeType!==1)return '';
+            if(el.id)return '#'+el.id;
+            var parts=[],cur=el;
+            while(cur&&cur.nodeType===1&&parts.length<4){
+              var tag=cur.tagName.toLowerCase();
+              if(cur.id){parts.unshift('#'+cur.id);break;}
+              var cls=(typeof cur.className==='string'?cur.className.trim().split(/\\s+/).slice(0,2).join('.'):'');
+              parts.unshift(cls?tag+'.'+cls:tag);
+              cur=cur.parentElement;
+            }
+            return parts.join(' > ');
+          }
+          function ensureBox(){
+            if(box)return box;
+            box=document.createElement('div');
+            box.style.cssText='position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #3b82f6;background:rgba(59,130,246,0.12);border-radius:4px;display:none;transition:all 40ms ease;';
+            document.documentElement.appendChild(box);
+            return box;
+          }
+          function onMove(ev){
+            if(!active)return;
+            var el=document.elementFromPoint(ev.clientX,ev.clientY);
+            if(!el||el===box)return;
+            var r=el.getBoundingClientRect();
+            var b=ensureBox();
+            b.style.display='block';
+            b.style.left=r.left+'px';b.style.top=r.top+'px';b.style.width=r.width+'px';b.style.height=r.height+'px';
+          }
+          function onClick(ev){
+            if(!active)return;
+            ev.preventDefault();ev.stopPropagation();
+            var el=document.elementFromPoint(ev.clientX,ev.clientY);
+            window.__vouySetInspect(false);
+            if(!el)return;
+            var r=el.getBoundingClientRect();
+            var info={
+              selector:cssPath(el),
+              tag:el.tagName.toLowerCase(),
+              text:(el.innerText||el.textContent||'').trim().slice(0,160),
+              rect:{x:Math.round(r.left),y:Math.round(r.top),w:Math.round(r.width),h:Math.round(r.height)}
+            };
+            try{window.webkit.messageHandlers.vouyInspect.postMessage(JSON.stringify(info));}catch(e){}
+          }
+          window.__vouySetInspect=function(on){
+            active=!!on;
+            if(active){
+              document.addEventListener('mousemove',onMove,true);
+              document.addEventListener('click',onClick,true);
+            }else{
+              document.removeEventListener('mousemove',onMove,true);
+              document.removeEventListener('click',onClick,true);
+              if(box)box.style.display='none';
+            }
+          };
+        })();
+        """
+        config.userContentController.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        let wv = WKWebView(frame: .zero, configuration: config)
+        wv.setValue(false, forKey: "drawsBackground")
+        wv.wantsLayer = true
+        wv.layer?.cornerRadius = 16
+        wv.layer?.masksToBounds = true
+        self.webView = wv
+        super.init()
+        config.userContentController.add(self, name: "vouyConsole")
+        config.userContentController.add(self, name: "vouyInspect")
+        wv.navigationDelegate = self
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "vouyConsole", let dict = message.body as? [String: Any] {
+            let level = (dict["level"] as? String) ?? "log"
+            let text = (dict["text"] as? String) ?? ""
+            if level == "error" {
+                errorCount += 1
+            }
+            consoleEntries.append("[\(level)] \(text)")
+            if consoleEntries.count > 80 {
+                consoleEntries.removeFirst(consoleEntries.count - 80)
+            }
+        } else if message.name == "vouyInspect", let json = message.body as? String {
+            inspectedJSON = json
+            inspectActive = false
+        }
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        loading = true
+        consoleEntries.removeAll()
+        errorCount = 0
+        inspectActive = false
+        if let u = webView.url?.absoluteString {
+            currentURL = u
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        loading = false
+        if let u = webView.url?.absoluteString {
+            currentURL = u
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        loading = false
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        loading = false
+    }
+}
+
+private var nextID: Int64 = 1
+private var hosts: [Int64: PreviewHost] = [:]
+
+@_cdecl("vouy_preview_create")
+public func vouyPreviewCreate(_ nsViewPtr: UnsafeMutableRawPointer?) -> Int64 {
+    guard let ptr = nsViewPtr else { return 0 }
+    let parent = Unmanaged<NSView>.fromOpaque(ptr).takeUnretainedValue()
+    let host = PreviewHost()
+    host.webView.isHidden = true
+    parent.addSubview(host.webView)
+    let id = nextID
+    nextID += 1
+    hosts[id] = host
+    return id
+}
+
+@_cdecl("vouy_preview_set_frame")
+public func vouyPreviewSetFrame(
+    _ id: Int64,
+    _ nsViewPtr: UnsafeMutableRawPointer?,
+    _ x: Double,
+    _ y: Double,
+    _ w: Double,
+    _ h: Double,
+    _ visible: Bool
+) {
+    guard let host = hosts[id] else { return }
+    let wv = host.webView
+    if !visible || w < 2 || h < 2 {
+        if !wv.isHidden {
+            wv.isHidden = true
+        }
+        return
+    }
+    if let ptr = nsViewPtr {
+        let parent = Unmanaged<NSView>.fromOpaque(ptr).takeUnretainedValue()
+        if wv.superview !== parent {
+            parent.addSubview(wv)
+        }
+        let fy = parent.isFlipped ? y : (Double(parent.bounds.height) - y - h)
+        let rect = NSRect(x: x, y: fy, width: w, height: h)
+        if wv.frame != rect {
+            wv.frame = rect
+        }
+    }
+    if wv.isHidden {
+        wv.isHidden = false
+    }
+}
+
+@_cdecl("vouy_preview_load")
+public func vouyPreviewLoad(_ id: Int64, _ urlPtr: UnsafePointer<CChar>?) {
+    guard let host = hosts[id], let urlPtr else { return }
+    let raw = String(cString: urlPtr).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !raw.isEmpty, let url = URL(string: raw) else { return }
+    host.currentURL = url.absoluteString
+    if url.isFileURL {
+        let dir = url.deletingLastPathComponent()
+        host.webView.loadFileURL(url, allowingReadAccessTo: dir)
+    } else {
+        host.webView.load(URLRequest(url: url))
+    }
+}
+
+@_cdecl("vouy_preview_reload")
+public func vouyPreviewReload(_ id: Int64) {
+    hosts[id]?.webView.reload()
+}
+
+@_cdecl("vouy_preview_back")
+public func vouyPreviewBack(_ id: Int64) {
+    hosts[id]?.webView.goBack()
+}
+
+@_cdecl("vouy_preview_forward")
+public func vouyPreviewForward(_ id: Int64) {
+    hosts[id]?.webView.goForward()
+}
+
+@_cdecl("vouy_preview_state")
+public func vouyPreviewState(_ id: Int64, _ flagsOut: UnsafeMutablePointer<Int32>?, _ buf: UnsafeMutablePointer<CChar>?, _ cap: Int) -> Int {
+    guard let host = hosts[id] else { return 0 }
+    let wv = host.webView
+    var flags: Int32 = 0
+    if wv.canGoBack { flags |= 1 }
+    if wv.canGoForward { flags |= 2 }
+    if host.loading || wv.isLoading { flags |= 4 }
+    flagsOut?.pointee = flags
+    let s = wv.url?.absoluteString ?? host.currentURL
+    let bytes = Array(s.utf8)
+    let n = min(bytes.count, max(0, cap - 1))
+    if let buf, cap > 0 {
+        for i in 0..<n {
+            buf[i] = CChar(bitPattern: bytes[i])
+        }
+        buf[n] = 0
+    }
+    return n
+}
+
+@_cdecl("vouy_preview_destroy")
+public func vouyPreviewDestroy(_ id: Int64) {
+    guard let host = hosts.removeValue(forKey: id) else { return }
+    host.webView.configuration.userContentController.removeScriptMessageHandler(forName: "vouyConsole")
+    host.webView.configuration.userContentController.removeScriptMessageHandler(forName: "vouyInspect")
+    host.webView.removeFromSuperview()
+}
+
+private func writeUtf8(_ s: String, _ buf: UnsafeMutablePointer<CChar>?, _ cap: Int) -> Int {
+    let bytes = Array(s.utf8)
+    let n = min(bytes.count, max(0, cap - 1))
+    if let buf, cap > 0 {
+        for i in 0..<n {
+            buf[i] = CChar(bitPattern: bytes[i])
+        }
+        buf[n] = 0
+    }
+    return n
+}
+
+@_cdecl("vouy_preview_console")
+public func vouyPreviewConsole(_ id: Int64, _ buf: UnsafeMutablePointer<CChar>?, _ cap: Int) -> Int {
+    guard let host = hosts[id] else { return 0 }
+    return writeUtf8(host.consoleEntries.joined(separator: "\n"), buf, cap)
+}
+
+@_cdecl("vouy_preview_console_clear")
+public func vouyPreviewConsoleClear(_ id: Int64) {
+    guard let host = hosts[id] else { return }
+    host.consoleEntries.removeAll()
+    host.errorCount = 0
+}
+
+@_cdecl("vouy_preview_error_count")
+public func vouyPreviewErrorCount(_ id: Int64) -> Int32 {
+    return hosts[id]?.errorCount ?? 0
+}
+
+@_cdecl("vouy_preview_set_inspect")
+public func vouyPreviewSetInspect(_ id: Int64, _ enabled: Bool) {
+    guard let host = hosts[id] else { return }
+    host.inspectActive = enabled
+    host.webView.evaluateJavaScript("window.__vouySetInspect && window.__vouySetInspect(\(enabled ? "true" : "false"))", completionHandler: nil)
+}
+
+@_cdecl("vouy_preview_take_inspected")
+public func vouyPreviewTakeInspected(_ id: Int64, _ buf: UnsafeMutablePointer<CChar>?, _ cap: Int) -> Int {
+    guard let host = hosts[id], !host.inspectedJSON.isEmpty else { return 0 }
+    let out = host.inspectedJSON
+    host.inspectedJSON = ""
+    return writeUtf8(out, buf, cap)
+}
+
+@_cdecl("vouy_preview_snapshot")
+public func vouyPreviewSnapshot(_ id: Int64, _ pathPtr: UnsafePointer<CChar>?) -> Int32 {
+    guard let p = pathPtr else { return 0 }
+    let path = String(cString: p)
+    if Thread.isMainThread {
+        return 0
+    }
+    let sem = DispatchSemaphore(value: 0)
+    var ok: Int32 = 0
+    DispatchQueue.main.async {
+        guard let host = hosts[id] else {
+            sem.signal()
+            return
+        }
+        host.webView.takeSnapshot(with: nil) { image, _ in
+            if let img = image,
+               let tiff = img.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:]) {
+                do {
+                    try png.write(to: URL(fileURLWithPath: path))
+                    ok = 1
+                } catch {}
+            }
+            sem.signal()
+        }
+    }
+    _ = sem.wait(timeout: .now() + 2.5)
+    return ok
+}
+
+@_cdecl("vouy_preview_dom_summary")
+public func vouyPreviewDomSummary(_ id: Int64, _ buf: UnsafeMutablePointer<CChar>?, _ cap: Int) -> Int {
+    if Thread.isMainThread {
+        return 0
+    }
+    let script = """
+    (function(){
+      var hs=Array.prototype.slice.call(document.querySelectorAll('h1,h2,h3')).slice(0,12).map(function(h){return h.tagName.toLowerCase()+': '+(h.innerText||'').trim().slice(0,80);});
+      var txt=(document.body&&document.body.innerText?document.body.innerText:'').replace(/\\s+/g,' ').trim().slice(0,1200);
+      return JSON.stringify({url:location.href,title:document.title||'',headings:hs,text:txt,links:document.links?document.links.length:0});
+    })();
+    """
+    let sem = DispatchSemaphore(value: 0)
+    var result = ""
+    DispatchQueue.main.async {
+        guard let host = hosts[id] else {
+            sem.signal()
+            return
+        }
+        host.webView.evaluateJavaScript(script) { val, _ in
+            if let s = val as? String {
+                result = s
+            }
+            sem.signal()
+        }
+    }
+    _ = sem.wait(timeout: .now() + 2.0)
+    return writeUtf8(result, buf, cap)
+}
+
+final class StatusTarget: NSObject {
+    var callback: (@convention(c) (Int32) -> Void)?
+    @objc func pick(_ sender: NSMenuItem) { callback?(Int32(sender.tag)) }
+}
+
+private var statusItem: NSStatusItem?
+private let statusTarget = StatusTarget()
+private var statusInfo: NSMenuItem?
+
+@_cdecl("vouy_status_install")
+public func vouyStatusInstall(_ png: UnsafePointer<UInt8>?, _ len: Int, _ labels: UnsafePointer<CChar>?, _ cb: (@convention(c) (Int32) -> Void)?) {
+    let names = labels.map { String(cString: $0) }?.components(separatedBy: "\n") ?? []
+    let data = png.map { Data(bytes: $0, count: len) }
+    DispatchQueue.main.async {
+        statusTarget.callback = cb
+        let item = statusItem ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let d = data, let img = NSImage(data: d) {
+            img.size = NSSize(width: 18, height: 18)
+            img.isTemplate = true
+            item.button?.image = img
+            item.button?.imagePosition = .imageLeading
+        }
+        let menu = NSMenu()
+        let info = NSMenuItem(title: names.first ?? "", action: nil, keyEquivalent: "")
+        info.isEnabled = false
+        menu.addItem(info)
+        menu.addItem(NSMenuItem.separator())
+        for (i, tag) in [1, 2, 3].enumerated() where i + 1 < names.count {
+            let m = NSMenuItem(title: names[i + 1], action: #selector(StatusTarget.pick(_:)), keyEquivalent: "")
+            m.target = statusTarget
+            m.tag = tag
+            menu.addItem(m)
+        }
+        menu.addItem(NSMenuItem.separator())
+        if names.count > 4 {
+            let q = NSMenuItem(title: names[4], action: #selector(StatusTarget.pick(_:)), keyEquivalent: "")
+            q.target = statusTarget
+            q.tag = 9
+            menu.addItem(q)
+        }
+        item.menu = menu
+        statusInfo = info
+        statusItem = item
+    }
+}
+
+@_cdecl("vouy_status_set")
+public func vouyStatusSet(_ text: UnsafePointer<CChar>?, _ running: Int32) {
+    let t = text.map { String(cString: $0) } ?? ""
+    DispatchQueue.main.async {
+        statusInfo?.title = t
+        statusItem?.button?.title = running > 0 ? " \(running)" : ""
+    }
+}
+
+@_cdecl("vouy_status_remove")
+public func vouyStatusRemove() {
+    DispatchQueue.main.async {
+        if let item = statusItem { NSStatusBar.system.removeStatusItem(item) }
+        statusItem = nil
+        statusInfo = nil
+    }
+}
+
+
+private var vouyNotifyAsked = false
+
+@_cdecl("vouy_notify")
+public func vouy_notify(_ title: UnsafePointer<CChar>, _ body: UnsafePointer<CChar>) -> Int32 {
+    guard Bundle.main.bundleIdentifier != nil, Bundle.main.bundleURL.pathExtension == "app" else { return 0 }
+    let t = String(cString: title)
+    let b = String(cString: body)
+    let center = UNUserNotificationCenter.current()
+    let send = {
+        let content = UNMutableNotificationContent()
+        content.title = t
+        content.body = b
+        content.sound = .default
+        center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+    }
+    if vouyNotifyAsked {
+        send()
+    } else {
+        vouyNotifyAsked = true
+        center.requestAuthorization(options: [.alert, .sound]) { ok, _ in
+            if ok { send() }
+        }
+    }
+    return 1
+}
+
+private var glassViews: [Int: NSView] = [:]
+
+@_cdecl("vouy_apply_native_glass")
+public func vouyApplyNativeGlass(_ nsViewPtr: UnsafeMutableRawPointer?, _ enabled: Bool) {
+    guard let ptr = nsViewPtr else { return }
+    let parent = Unmanaged<NSView>.fromOpaque(ptr).takeUnretainedValue()
+    let key = Int(bitPattern: ptr)
+    DispatchQueue.main.async {
+        if !enabled {
+            glassViews.removeValue(forKey: key)?.removeFromSuperview()
+            return
+        }
+        if glassViews[key] != nil {
+            return
+        }
+        let view: NSView
+        if #available(macOS 26.0, *) {
+            let g = NSGlassEffectView(frame: parent.bounds)
+            g.autoresizingMask = [.width, .height]
+            view = g
+        } else {
+            let v = NSVisualEffectView(frame: parent.bounds)
+            v.material = .hudWindow
+            v.blendingMode = .behindWindow
+            v.state = .active
+            v.autoresizingMask = [.width, .height]
+            view = v
+        }
+        parent.addSubview(view, positioned: .below, relativeTo: nil)
+        glassViews[key] = view
+    }
+}
+
+@_cdecl("vouy_screen_capture_allowed")
+public func vouyScreenCaptureAllowed() -> Int32 {
+    return CGPreflightScreenCaptureAccess() ? 1 : 0
+}
+
+@_cdecl("vouy_request_screen_capture")
+public func vouyRequestScreenCapture() -> Int32 {
+    return CGRequestScreenCaptureAccess() ? 1 : 0
+}
+
+private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
+    static let shared = GlideVoiceHost()
+    private let lock = NSLock()
+    private let synth = AVSpeechSynthesizer()
+    private var engine: AVAudioEngine?
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+    private var recognizer: SFSpeechRecognizer?
+    private var ttsProcess: Process?
+    private var playProcess: Process?
+    private var speechEpoch: Int64 = 0
+
+    private var listening: Bool = false
+    private var speaking: Bool = false
+    private var hasError: Bool = false
+    private var taskActive: Bool = false
+    private var audioLevel: Float = 0.0
+    private var lastSpeechMs: Int64 = 0
+    private var transcript: String = ""
+    private var errorText: String = ""
+
+    override init() {
+        super.init()
+        synth.delegate = self
+    }
+
+    private func nowMs() -> Int64 {
+        return Int64(Date().timeIntervalSince1970 * 1000.0)
+    }
+
+    func startListening() -> Int32 {
+        lock.lock()
+        let already = listening
+        hasError = false
+        errorText = ""
+        lock.unlock()
+        if already { return 1 }
+
+        SFSpeechRecognizer.requestAuthorization { [weak self] status in
+            guard let self = self else { return }
+            if status != .authorized {
+                self.setError("Enable Speech Recognition for Vouy in System Settings.")
+                return
+            }
+            AVCaptureDevice.requestAccess(for: .audio) { granted in
+                if !granted {
+                    self.setError("Enable Microphone for Vouy in System Settings.")
+                    return
+                }
+                DispatchQueue.main.async {
+                    self.beginEngine()
+                }
+            }
+        }
+        return 1
+    }
+
+    private func setError(_ msg: String) {
+        lock.lock()
+        listening = false
+        hasError = true
+        errorText = msg
+        audioLevel = 0.0
+        lock.unlock()
+    }
+
+    private func beginEngine() {
+        let rec = SFSpeechRecognizer(locale: Locale.current) ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+        guard let rec = rec, rec.isAvailable else {
+            setError("Speech recognizer is unavailable.")
+            return
+        }
+        self.recognizer = rec
+        if self.engine == nil {
+            let audioEngine = AVAudioEngine()
+            let inputNode = audioEngine.inputNode
+            let fmt = inputNode.outputFormat(forBus: 0)
+            if fmt.sampleRate <= 0 || fmt.channelCount == 0 {
+                setError("No active microphone detected.")
+                return
+            }
+            inputNode.removeTap(onBus: 0)
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buffer, _ in
+                guard let self = self else { return }
+                guard let ch = buffer.floatChannelData?[0] else { return }
+                let frames = Int(buffer.frameLength)
+                if frames <= 0 { return }
+                var sum: Float = 0.0
+                for i in 0..<frames {
+                    let s = ch[i]
+                    sum += s * s
+                }
+                let rms = sqrt(sum / Float(frames))
+                let norm = min(1.0, max(0.0, rms * 11.0))
+
+                self.lock.lock()
+                let isSpeaking = self.speaking
+                let isListening = self.listening
+                let hasTask = self.taskActive
+                let currentReq = self.request
+                self.audioLevel = isSpeaking ? 0.0 : (self.audioLevel * 0.62 + norm * 0.38)
+                self.lock.unlock()
+
+                if !isListening || isSpeaking {
+                    return
+                }
+                if let req = currentReq {
+                    req.append(buffer)
+                } else if rms > 0.014 && !hasTask {
+                    self.lock.lock()
+                    if !self.taskActive && self.listening && !self.speaking {
+                        self.taskActive = true
+                        self.lock.unlock()
+                        DispatchQueue.main.async {
+                            self.startRecognitionTask()
+                        }
+                    } else {
+                        self.lock.unlock()
+                    }
+                }
+            }
+            audioEngine.prepare()
+            do {
+                try audioEngine.start()
+            } catch {
+                inputNode.removeTap(onBus: 0)
+                setError("Could not start microphone: \(error.localizedDescription)")
+                return
+            }
+            self.engine = audioEngine
+        }
+        lock.lock()
+        self.listening = true
+        self.hasError = false
+        self.errorText = ""
+        lock.unlock()
+    }
+
+    private func endRecognitionTaskOnly() {
+        task?.cancel()
+        task = nil
+        request?.endAudio()
+        request = nil
+        lock.lock()
+        taskActive = false
+        lock.unlock()
+    }
+
+    private func startRecognitionTask() {
+        endRecognitionTaskOnly()
+        guard let rec = self.recognizer, rec.isAvailable else { return }
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        req.shouldReportPartialResults = true
+        lock.lock()
+        self.request = req
+        self.taskActive = true
+        lock.unlock()
+
+        self.task = rec.recognitionTask(with: req) { [weak self] result, err in
+            guard let self = self else { return }
+            if let res = result {
+                let text = res.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    self.lock.lock()
+                    if self.transcript != text {
+                        self.transcript = text
+                        self.lastSpeechMs = self.nowMs()
+                    }
+                    self.lock.unlock()
+                }
+                if res.isFinal {
+                    DispatchQueue.main.async {
+                        self.endRecognitionTaskOnly()
+                    }
+                }
+            }
+            if err != nil {
+                DispatchQueue.main.async {
+                    self.endRecognitionTaskOnly()
+                }
+            }
+        }
+    }
+
+    private func stopListeningInternal() {
+        endRecognitionTaskOnly()
+        if let eng = engine {
+            eng.inputNode.removeTap(onBus: 0)
+            eng.stop()
+        }
+        engine = nil
+        recognizer = nil
+    }
+
+    func stopListening() {
+        lock.lock()
+        listening = false
+        audioLevel = 0.0
+        lock.unlock()
+        DispatchQueue.main.async {
+            self.stopListeningInternal()
+        }
+    }
+
+    func clearTranscript() {
+        lock.lock()
+        transcript = ""
+        lastSpeechMs = 0
+        lock.unlock()
+        DispatchQueue.main.async {
+            self.endRecognitionTaskOnly()
+        }
+    }
+
+    func speak(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return }
+
+        lock.lock()
+        speechEpoch += 1
+        let myEpoch = speechEpoch
+        speaking = true
+        lock.unlock()
+
+        DispatchQueue.main.async {
+            self.endRecognitionTaskOnly()
+            self.killExternalTTS()
+            if self.synth.isSpeaking {
+                self.synth.stopSpeaking(at: .immediate)
+            }
+        }
+
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let edgeBin = "\(home)/.vouy/voice-venv/bin/edge-tts"
+        if FileManager.default.isExecutableFile(atPath: edgeBin) {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let mp3 = NSTemporaryDirectory() + "vouy-glide-\(myEpoch).mp3"
+                let gen = Process()
+                gen.executableURL = URL(fileURLWithPath: edgeBin)
+                gen.arguments = ["--voice", "en-US-AvaMultilingualNeural", "--rate", "+6%", "--text", trimmed, "--write-media", mp3]
+                gen.standardOutput = Pipe()
+                gen.standardError = Pipe()
+                self.lock.lock()
+                if self.speechEpoch != myEpoch {
+                    self.lock.unlock()
+                    return
+                }
+                self.ttsProcess = gen
+                self.lock.unlock()
+
+                do {
+                    try gen.run()
+                    gen.waitUntilExit()
+                } catch {
+                    self.fallbackSpeak(trimmed, epoch: myEpoch)
+                    return
+                }
+
+                self.lock.lock()
+                let cancelled = (self.speechEpoch != myEpoch)
+                self.ttsProcess = nil
+                self.lock.unlock()
+                if cancelled {
+                    try? FileManager.default.removeItem(atPath: mp3)
+                    return
+                }
+                if gen.terminationStatus != 0 || !FileManager.default.fileExists(atPath: mp3) {
+                    self.fallbackSpeak(trimmed, epoch: myEpoch)
+                    return
+                }
+
+                let play = Process()
+                play.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
+                play.arguments = [mp3]
+                self.lock.lock()
+                if self.speechEpoch != myEpoch {
+                    self.lock.unlock()
+                    try? FileManager.default.removeItem(atPath: mp3)
+                    return
+                }
+                self.playProcess = play
+                self.lock.unlock()
+
+                do {
+                    try play.run()
+                    play.waitUntilExit()
+                } catch {}
+                try? FileManager.default.removeItem(atPath: mp3)
+
+                self.lock.lock()
+                if self.speechEpoch == myEpoch {
+                    self.playProcess = nil
+                    self.speaking = false
+                }
+                self.lock.unlock()
+            }
+            return
+        }
+
+        fallbackSpeak(trimmed, epoch: myEpoch)
+    }
+
+    private func fallbackSpeak(_ trimmed: String, epoch: Int64) {
+        DispatchQueue.main.async {
+            self.lock.lock()
+            if self.speechEpoch != epoch {
+                self.lock.unlock()
+                return
+            }
+            self.lock.unlock()
+            let utterance = AVSpeechUtterance(string: trimmed)
+            let voices = AVSpeechSynthesisVoice.speechVoices()
+            var preferred: AVSpeechSynthesisVoice? = nil
+            if #available(macOS 13.0, *) {
+                preferred = voices.first { $0.language.hasPrefix("en") && $0.quality == .premium }
+            }
+            if preferred == nil {
+                preferred = voices.first { $0.language.hasPrefix("en") && $0.name.localizedCaseInsensitiveContains("siri") }
+                    ?? voices.first { $0.language.hasPrefix("en") && $0.quality == .enhanced }
+                    ?? AVSpeechSynthesisVoice(language: Locale.current.identifier)
+                    ?? AVSpeechSynthesisVoice(language: "en-US")
+            }
+            utterance.voice = preferred
+            utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 1.04
+            self.synth.speak(utterance)
+        }
+    }
+
+    private func killExternalTTS() {
+        lock.lock()
+        let t = ttsProcess
+        let p = playProcess
+        ttsProcess = nil
+        playProcess = nil
+        lock.unlock()
+        if let t = t, t.isRunning { t.terminate() }
+        if let p = p, p.isRunning { p.terminate() }
+    }
+
+    func stopSpeaking() {
+        lock.lock()
+        speechEpoch += 1
+        speaking = false
+        lock.unlock()
+        killExternalTTS()
+        DispatchQueue.main.async {
+            if self.synth.isSpeaking {
+                self.synth.stopSpeaking(at: .immediate)
+            }
+        }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        lock.lock()
+        speaking = false
+        lock.unlock()
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        lock.lock()
+        speaking = false
+        lock.unlock()
+    }
+
+    func pollState(_ flags: UnsafeMutablePointer<Int32>?, _ level: UnsafeMutablePointer<Float>?, _ lastMs: UnsafeMutablePointer<Int64>?, _ buf: UnsafeMutablePointer<CChar>?, _ cap: Int) -> Int {
+        lock.lock()
+        var f: Int32 = 0
+        if listening { f |= 1 }
+        if speaking { f |= 2 }
+        if hasError { f |= 4 }
+        let lvl = audioLevel
+        let ts = lastSpeechMs
+        let out = hasError ? errorText : transcript
+        lock.unlock()
+
+        flags?.pointee = f
+        level?.pointee = lvl
+        lastMs?.pointee = ts
+        guard let buf = buf, cap > 0 else { return 0 }
+        let utf8 = Array(out.utf8)
+        let n = min(utf8.count, cap - 1)
+        if n > 0 {
+            _ = utf8.withUnsafeBytes { ptr in
+                memcpy(buf, ptr.baseAddress!, n)
+            }
+        }
+        buf[n] = 0
+        return n
+    }
+}
+
+@_cdecl("vouy_voice_start")
+public func vouyVoiceStart() -> Int32 {
+    return GlideVoiceHost.shared.startListening()
+}
+
+@_cdecl("vouy_voice_stop")
+public func vouyVoiceStop() {
+    GlideVoiceHost.shared.stopListening()
+}
+
+@_cdecl("vouy_voice_clear_transcript")
+public func vouyVoiceClearTranscript() {
+    GlideVoiceHost.shared.clearTranscript()
+}
+
+@_cdecl("vouy_voice_speak")
+public func vouyVoiceSpeak(_ text: UnsafePointer<CChar>?) {
+    guard let text = text else { return }
+    GlideVoiceHost.shared.speak(String(cString: text))
+}
+
+@_cdecl("vouy_voice_stop_speaking")
+public func vouyVoiceStopSpeaking() {
+    GlideVoiceHost.shared.stopSpeaking()
+}
+
+@_cdecl("vouy_voice_state")
+public func vouyVoiceState(_ flags: UnsafeMutablePointer<Int32>?, _ level: UnsafeMutablePointer<Float>?, _ lastMs: UnsafeMutablePointer<Int64>?, _ buf: UnsafeMutablePointer<CChar>?, _ cap: Int) -> Int {
+    return GlideVoiceHost.shared.pollState(flags, level, lastMs, buf, cap)
+}

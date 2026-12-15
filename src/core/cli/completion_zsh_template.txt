@@ -1,0 +1,86 @@
+# zsh completion for vouy. Load it after compinit with:
+#   source <(vouy completion zsh)
+
+_vouy_words() {
+    case "$1" in
+@@WORDS@@        *) reply=() ;;
+    esac
+}
+
+_vouy_flags() {
+    case "$1" in
+@@FLAGS@@        *) reply=() ;;
+    esac
+}
+
+_vouy_values() {
+    case "$1" in
+@@VALUES@@        *) reply=() ;;
+    esac
+}
+
+_vouy_takes_value() {
+    case "$1" in
+        @@TAKES_VALUE@@) return 0 ;;
+    esac
+    return 1
+}
+
+_vouy_takes_key() {
+    case "$1" in
+        @@TAKES_KEY@@) return 0 ;;
+    esac
+    return 1
+}
+
+_vouy_keys=(@@KEYS@@)
+
+_vouy_takes_settable_key() {
+    case "$1" in
+        @@TAKES_SETTABLE_KEY@@) return 0 ;;
+    esac
+    return 1
+}
+
+_vouy_settable_keys=(@@SETTABLE_KEYS@@)
+
+_vouy() {
+    local word path='' i extra=0 skip=0
+    local -a reply names
+    for (( i = 2; i < CURRENT; i++ )); do
+        word=${words[i]}
+        if (( skip )); then skip=0; continue; fi
+        case $word in
+            --*=*) continue ;;
+            -*) _vouy_takes_value "$word" && skip=1; continue ;;
+        esac
+        _vouy_words "$path"
+        names=(${reply%%:*})
+        if (( extra == 0 && ${names[(Ie)$word]} )); then
+            path=${path:+$path }$word
+        else
+            extra=$((extra + 1))
+        fi
+    done
+    if (( skip )); then
+        _vouy_values "${words[CURRENT-1]}"
+        if (( ${#reply} )); then compadd -a reply; else _files; fi
+        return
+    fi
+    if [[ ${words[CURRENT]} == -* ]]; then
+        _vouy_flags "$path"
+        _describe -t options 'vouy option' reply
+        return
+    fi
+    if (( extra > 0 )); then _files; return; fi
+    if _vouy_takes_settable_key "$path"; then compadd -a _vouy_settable_keys; return; fi
+    if _vouy_takes_key "$path"; then compadd -a _vouy_keys; return; fi
+    _vouy_words "$path"
+    if (( ${#reply} )); then _describe -t commands 'vouy command' reply; else _files; fi
+}
+
+if (( $+functions[compdef] )); then
+    compdef _vouy vouy
+else
+    print -u2 'vouy completion: run compinit before loading this script'
+fi

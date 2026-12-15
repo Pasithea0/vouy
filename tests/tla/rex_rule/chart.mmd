@@ -1,0 +1,48 @@
+---
+title: One vouy attempt for the Rex resume rule
+---
+stateDiagram-v2
+    %% One vouy process runs one attempt. Source: tests/tla/rex_rule/RexRule.tla, which follows src/core/rex_rule/.
+    %% The branch (setting on or off) is read when the attempt takes the lock, and the attempt keeps it.
+    %% Every write to init.lua is one atomic step that first compares init.lua with what the attempt observed.
+    %% A change since the observation stops the attempt at once: no rollback, added and vouy.lua stay as they are
+    %% (vouy.lua this attempt created is deleted on the add path).
+    %% Rules checked on this chart: all five invariants hold (design and design-three, crashes and faults on).
+    %% Events left out: the user's own rule text, a foreign line, a missing init.lua, a config check that fails before the
+    %% attempt starts, a Rex restart, a user text edit that is not after the observation, cancellation of a record wait,
+    %% other vouy processes waiting on the lock, and a setting flip during an attempt (it affects only attempts that start later).
+    %% A user removal does not reopen adds: only an off attempt that finds the line present clears added, so after a
+    %% removal nothing clears it. The flip does not change this.
+    [*] --> Working : lock free
+    [*] --> Busy : lock held by another vouy
+    Busy --> [*]
+    Working --> Crashed : process killed at any step (lock dropped, files stay as they are)
+    Crashed --> [*]
+    state Working {
+        [*] --> Start
+        state Start <<choice>>
+        Start --> Asking : setting on
+        Start --> OffBackingUp : setting off, and vouy's line is in init.lua
+        Start --> Done : setting off and no line, or gave up before
+        Asking --> WritingVouyLua : Rex has no rule, vouy.lua is not foreign, and not (added and line gone)
+        Asking --> Done : Rex trusts vouy, or no answer, or vouy.lua foreign, or added and line gone
+        WritingVouyLua --> BackingUp : vouy.lua written as ours
+        BackingUp --> Comparing : init.lua copied
+        Comparing --> Done : init.lua changed since the observation; delete vouy.lua if this attempt created it
+        Comparing --> Checking : unchanged; vouy's line written (one atomic step)
+        Checking --> Reloading : check passes
+        Checking --> UndoingLine : check fails
+        Reloading --> Verifying : reload done
+        Reloading --> UndoingLine : reload fails
+        Verifying --> Done : Rex trusts vouy; added set
+        Verifying --> UndoingLine : Rex untrusted or no_rule (gave up), or no answer
+        UndoingLine --> DeletingVouyLua : take out only the line this attempt wrote, never put one back
+        DeletingVouyLua --> UndoingReload : delete vouy.lua if this attempt created it
+        UndoingReload --> Done : reload (failure ignored)
+        OffBackingUp --> OffComparing : init.lua copied
+        OffComparing --> Done : init.lua changed since the observation; nothing else changes
+        OffComparing --> OffChecking : unchanged; vouy's line removed (one atomic step)
+        OffChecking --> OffDeletingVouyLua : check result is only logged
+        OffDeletingVouyLua --> OffReloadClear : delete vouy.lua if the observation had it as ours
+        OffReloadClear --> Done : reload (failure ignored), then added cleared
+    }

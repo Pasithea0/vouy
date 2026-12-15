@@ -1,0 +1,948 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import { describe, expect, test } from "bun:test";
+import { allowlist, type AllowRule, ruleNames, unusedRuleFindings } from "./render-lab/direct-write-rules";
+
+const repoRoot = join(import.meta.dir, "..", "..");
+const auditScript = join(import.meta.dir, "render-lab", "audit-direct-writes.ts");
+
+type Fixture = {
+  name: string;
+  path: string;
+  source: string;
+  accepted: boolean;
+  /** For a rejected fixture: the function the audit must name for the write. */
+  functionName?: string;
+};
+
+function writeSource(root: string, path: string, source: string): void {
+  const fullPath = join(root, path);
+  mkdirSync(join(fullPath, ".."), { recursive: true });
+  writeFileSync(fullPath, `${source.trim()}\n`);
+}
+
+function writeFrameCommit(root: string, writes = 1): void {
+  writeSource(
+    root,
+    "src/ui/transcript/io.zig",
+    `fn writeFrameBytes(shell: anytype, bytes: []const u8) void {
+${"    _ = shell.stdout_file.writeStreaming(io, &.{}, &.{bytes}, 1);\n".repeat(writes)}}`,
+  );
+}
+
+function runFixture(fixture: Fixture): ReturnType<typeof spawnSync> {
+  const root = mkdtempSync(join(tmpdir(), "vouy-direct-write-audit-"));
+  try {
+    writeFrameCommit(root);
+    writeSource(root, fixture.path, fixture.source);
+    return spawnSync("bun", [auditScript, "--repo-root", root], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/** The names of the fixtures that the audit does not accept or reject as each expects. */
+function failedFixtures(fixtures: Fixture[]): string[] {
+  const failed: string[] = [];
+  for (const fixture of fixtures) {
+    const result = runFixture(fixture);
+    const held = fixture.accepted
+      ? result.status === 0 && String(result.stdout).includes("frame_commit=1")
+      : result.status !== 0 && String(result.stderr).includes(`unclassified_direct_write ${fixture.path}`) &&
+        (fixture.functionName === undefined || String(result.stderr).includes(` function=${fixture.functionName} primitive=`));
+    if (!held) failed.push(fixture.name);
+  }
+  return failed;
+}
+
+function zigSources(root: string): Array<{ path: string; source: string }> {
+  const files: Array<{ path: string; source: string }> = [];
+  const visit = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        visit(path);
+      } else if (entry.isFile() && entry.name.endsWith(".zig")) {
+        files.push({
+          path: relative(repoRoot, path),
+          source: readFileSync(path, "utf8"),
+        });
+      }
+    }
+  };
+  visit(root);
+  return files.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+describe("tui: direct-write audit", () => {
+  test("classifies the real repository with one frame commit", () => {
+    const output = execFileSync(
+      "bun",
+      [auditScript, "--repo-root", repoRoot, "--inventory"],
+      { cwd: repoRoot, encoding: "utf8" },
+    );
+    expect(output).toContain("frame_commit=1");
+    expect(output).toContain("unclassified=0");
+    expect(output).toContain("path=src/ui/transcript/io.zig");
+    expect(output).toContain("category=acp_protocol_transport");
+    expect(output).toContain("category=subprocess_protocol_transport");
+    expect(output).toMatch(
+      /path=src\/core\/terminal\/native_session\.zig .*function=acceptMarker .*category=subprocess_protocol_transport/,
+    );
+    expect(output).toMatch(
+      /path=src\/core\/terminal\/native_session\.zig .*function=runLauncher .*category=subprocess_protocol_transport/,
+    );
+    expect(output).toContain("path=src/core/app/app_entry_runtime.zig");
+    expect(output).toContain("function=writeRealStdout");
+    // The audit reads every Zig file under src/, about 1.4 million lines in
+    // December 2026, and grows with the tree. It took 2 to 3.5 s idle and up to
+    // 8 s with twice as many busy processes as CPUs, as a loaded CI runner has,
+    // past Bun's 5 s default. 30 s, as the stale-name test below has for two
+    // runs of it, leaves room for a busier runner and a larger tree.
+  }, 30_000);
+
+  test("accepts owned forms and rejects unowned acquisition or writes", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "terminal probe",
+        path: "src/ui/shell_runtime.zig",
+        accepted: true,
+        source: `const std = @import("std");
+          fn queryCursorPosition() !void {
+            const stdout = std.Io.File.stdout();
+            try stdout.writeStreamingAll(io, "\\x1b[6n");
+          }`,
+      },
+      {
+        name: "stdout terminal probe for help and session lists",
+        path: "src/core/shared/terminal_env.zig",
+        accepted: true,
+        source: `const std = @import("std");
+          fn stdoutIsTerminal() bool {
+            return std.c.isatty(std.posix.STDOUT_FILENO) != 0;
+          }`,
+      },
+      {
+        name: "tmux history reset outside the frame",
+        path: "src/ui/shell_runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          fn clearTmuxScreenAndHistory() !void {
+            const stdout_file = std.Io.File.stdout();
+            try stdout_file.writeStreamingAll(io, "\\x1b[3J");
+          }`,
+      },
+      {
+        name: "ordinary file output",
+        path: "src/core/files/write.zig",
+        accepted: true,
+        source: `fn writeFile(file: anytype, bytes: []const u8) !void {
+          try file.writeStreamingAll(io, bytes);
+        }`,
+      },
+      {
+        name: "local stdout alias",
+        path: "src/core/unexpected/local.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          fn leak(bytes: []const u8) !void {
+            const output = std.Io.File.stdout();
+            try output.writeStreamingAll(io, bytes);
+          }`,
+      },
+      {
+        name: "stdout function-value alias",
+        path: "src/core/unexpected/stdout-function-alias.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          const acquireOutput = std.Io.File.stdout;
+          fn leak(bytes: []const u8) !void {
+            const output = acquireOutput();
+            try output.writeStreamingAll(io, bytes);
+          }`,
+      },
+      {
+        name: "stderr function-value alias with renamed handle",
+        path: "src/core/unexpected/stderr-function-alias.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          const acquireError = std.Io.File.stderr;
+          fn leak(bytes: []const u8) !void {
+            const diagnostic = acquireError();
+            try diagnostic.writeStreamingAll(io, bytes);
+          }`,
+      },
+      {
+        name: "renamed stored stdout handle",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          const terminalOutput = std.Io.File.stdout();
+          fn leak(bytes: []const u8) !void {
+            const renamed = terminalOutput;
+            try renamed.writeStreamingAll(io, bytes);
+          }`,
+      },
+      {
+        name: "direct stdout function-value alias call in allowlisted owner",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          const acquireOutput = std.Io.File.stdout;
+          fn leak(bytes: []const u8) !void {
+            try acquireOutput().writeStreamingAll(io, bytes);
+          }`,
+      },
+      {
+        name: "stored stdout handle",
+        path: "src/core/unexpected/stored.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          const Runtime = struct { stdout_file: std.Io.File = std.Io.File.stdout() };`,
+      },
+      {
+        name: "buffered stdout",
+        path: "src/core/unexpected/buffered.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          fn leak() void {
+            const output = std.Io.File.stdout();
+            var buffer: [64]u8 = undefined;
+            _ = std.Io.File.Writer.initStreaming(output, io, &buffer);
+          }`,
+      },
+      {
+        name: "fixed descriptor",
+        path: "src/core/unexpected/fd.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          fn leak(bytes: []const u8) void {
+            _ = std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len);
+          }`,
+      },
+      {
+        name: "interactive write",
+        path: "src/ui/leak.zig",
+        accepted: false,
+        source: `fn leak(shell: anytype, bytes: []const u8) !void {
+          try shell.stdout_file.writeStreamingAll(io, bytes);
+        }`,
+      },
+      {
+        name: "debug print",
+        path: "src/core/unexpected/debug.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          fn leak() void { std.debug.print("leak", .{}); }`,
+      },
+      {
+        name: "debug print in a test whose name and text hold braces",
+        path: "src/core/shared/brace_test.zig",
+        accepted: true,
+        source: `const std = @import("std");
+          test "a URL joined to the next one by \`}\`" {
+            const joined = "https://a.com}https://b.com"; // }
+            const close = '}';
+            const text =
+              \\\\}
+            ;
+            errdefer std.debug.print("{s} {c} {s}\\n", .{ joined, close, text });
+          }`,
+      },
+      {
+        name: "debug print after a test whose text holds an open brace",
+        path: "src/core/unexpected/after_brace_test.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          test "brace text" {
+            const open = "{";
+            _ = open;
+          }
+          fn leak() void { std.debug.print("leak", .{}); }`,
+      },
+      {
+        name: "stdout in a function whose signature comment holds an open brace",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          fn rogue(
+            // returns {handle}
+            x: usize,
+          ) void {
+            _ = x;
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        name: "debug print in a test whose name holds an escaped quote",
+        path: "src/core/shared/escaped_test.zig",
+        accepted: true,
+        source: `const std = @import("std");
+          test "checks \\"shared\\": false" {
+            std.debug.print("inside test\\n", .{});
+          }`,
+      },
+      {
+        name: "stdout in a function whose signature string holds an open brace",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          fn rogue(
+            x: @TypeOf("{"),
+          ) void {
+            _ = x;
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        name: "stdout in a function whose signature character literal holds an open brace",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          fn rogue(
+            x: @TypeOf('{'),
+          ) void {
+            _ = x;
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        name: "debug print in a test whose name ends in an escaped backslash",
+        path: "src/core/shared/backslash_test.zig",
+        accepted: true,
+        source: `const std = @import("std");
+          test "ends with \\\\" {
+            std.debug.print("inside test\\n", .{});
+          }`,
+      },
+      {
+        name: "debug print in the production note of the subagent tool host",
+        path: "src/core/subagent/tool_host.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          const LeftoverDrops = struct {
+            fn note(self: *LeftoverDrops) void {
+              _ = self;
+              std.debug.print("leak", .{});
+            }
+          };`,
+      },
+      {
+        name: "stdout in a noinline function of the transcript runtime",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          const TranscriptRuntime = struct {
+            pub noinline fn init() TranscriptRuntime {
+              const s = std.Io.File.stdout();
+              _ = s;
+              return .{};
+            }
+          };`,
+      },
+      {
+        name: "stdout in an inline function of the transcript runtime",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          pub inline fn rogue() void {
+            _ = std.Io.File.stdout();
+          }`,
+      },
+      {
+        name: "stdout in an export function of the transcript runtime",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          export fn rogue() callconv(.c) void {
+            _ = std.Io.File.stdout();
+          }`,
+      },
+      {
+        name: "stored stdout handle after an extern prototype",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: true,
+        source: `const std = @import("std");
+          extern "c" fn write(
+            fd: c_int,
+          ) isize;
+          const Holder = struct {
+            stdout_file: std.Io.File = std.Io.File.stdout(),
+          };`,
+      },
+      {
+        name: "stdout in a function with an inline struct parameter",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          fn rogue(
+            options: struct { width: usize },
+          ) void {
+            _ = options;
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        name: "stdout in a function with a struct parameter over several lines",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          fn rogue(
+            options: struct {
+              width: usize,
+            },
+          ) void {
+            _ = options;
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        name: "stdout in a function whose error set return type spans lines",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          fn rogue(
+            x: usize,
+          ) error{
+            Bad,
+          }!void {
+            _ = x;
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        name: "debug print in the production run of a detached stop job",
+        path: "src/tools/shell/shell.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          const DetachedStopJob = struct {
+            fn run(self: *DetachedStopJob) void {
+              _ = self;
+              std.debug.print("leak", .{});
+            }
+          };`,
+      },
+    ];
+
+    expect(failedFixtures(fixtures)).toEqual([]);
+  });
+
+  test("reads a signature whose inline types declare methods, nest parentheses, or break lines", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout in a function whose struct return type spans lines",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: `const std = @import("std");
+          fn rogue(
+            x: usize,
+          ) struct {
+            width: usize,
+          } {
+            _ = x;
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        // zig fmt keeps "} {" on one line, which hides a type brace read as
+        // the body's; here the body's brace has a line of its own.
+        name: "stdout in a function whose packed struct return type nests its backing type three deep",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: `const std = @import("std");
+          fn rogue() packed struct(std.meta.Int(.unsigned, @bitSizeOf(u32))) {
+            width: u32,
+          }
+          {
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        name: "stdout in a function whose struct return type declares a method",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: `const std = @import("std");
+          fn rogue() struct {
+            fn helper() void {}
+          } {
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        name: "stdout in a function whose struct parameter declares a method",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: `const std = @import("std");
+          fn rogue(
+            options: struct {
+              fn helper() void {}
+            },
+          ) void {
+            _ = options;
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        // "struct" starts its line, so only the line break parts it from "packed".
+        name: "stdout in a function whose return type breaks the line between packed and struct",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: [
+          `const std = @import("std");`,
+          `fn rogue() packed`,
+          `struct {`,
+          `    width: u8,`,
+          `}`,
+          `{`,
+          `    const s = std.Io.File.stdout();`,
+          `    _ = s;`,
+          `}`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout in a function whose union(enum(...)) return type spans its parentheses over lines",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: `const std = @import("std");
+          fn rogue() union(enum(
+            u8
+          )) {
+            width: u8,
+          }
+          {
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        name: "stdout in a function whose return type puts packed, struct, (u32) and its brace on lines of their own",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: [
+          `const std = @import("std");`,
+          `fn rogue() packed`,
+          `struct`,
+          `(u32)`,
+          `{`,
+          `    width: u32,`,
+          `}`,
+          `{`,
+          `    const s = std.Io.File.stdout();`,
+          `    _ = s;`,
+          `}`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  });
+
+  test("reads a method of an inline struct as a function of its own, then the function around it", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout in a function after a method of a struct in its body",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: `const std = @import("std");
+          fn rogue(items: []u32) void {
+            std.mem.sort(u32, items, {}, struct {
+              fn lessThan(_: void, a: u32, b: u32) bool {
+                return a < b;
+              }
+            }.lessThan);
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        name: "stdout in a method of a function's inline struct return type",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "helper",
+        source: `const std = @import("std");
+          fn rogue() struct {
+            pub fn helper() void {
+              const s = std.Io.File.stdout();
+              _ = s;
+            }
+          } {
+            return .{};
+          }`,
+      },
+      {
+        name: "stdout in a method of a function's inline struct parameter type",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "helper",
+        source: `const std = @import("std");
+          fn rogue(
+            options: struct {
+              pub fn helper() void {
+                const s = std.Io.File.stdout();
+                _ = s;
+              }
+            },
+          ) void {
+            _ = options;
+          }`,
+      },
+      {
+        name: "stdout in a method of an extern prototype's packed struct parameter that nests its backing type three deep",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "helper",
+        source: `const std = @import("std");
+          extern "c" fn rogue(
+            options: packed struct(std.meta.Int(.unsigned, @bitSizeOf(u32))) {
+              width: u32,
+              fn helper() void {
+                const s = std.Io.File.stdout();
+                _ = s;
+              }
+            },
+          ) void;`,
+      },
+      {
+        name: "stored stdout handle after an extern prototype whose struct parameter declares a method",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: true,
+        source: `const std = @import("std");
+          extern "c" fn write(
+            options: struct {
+              fn helper() void {}
+            },
+          ) isize;
+          const Holder = struct {
+            stdout_file: std.Io.File = std.Io.File.stdout(),
+          };`,
+      },
+      {
+        // A signature's line belongs to its function, not to the top level,
+        // whose stored handles the transcript runtime may keep.
+        name: "stdout as a field default of a function's inline struct return type",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: `const std = @import("std");
+          fn rogue() struct {
+            out: std.Io.File = std.Io.File.stdout(),
+          } {
+            return .{};
+          }`,
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  });
+
+  test("names every line of a prototype after the prototype, its last line included, and no line after it", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout in a field default of a one-line extern prototype's struct parameter",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: [
+          `const std = @import("std");`,
+          `extern "c" fn rogue(x: extern struct { fd: c_int = std.Io.File.stdout().handle }) void;`,
+          `pub fn use() void {`,
+          `    rogue(.{});`,
+          `}`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout on the last line of an extern prototype over several lines",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: [
+          `const std = @import("std");`,
+          `extern "c" fn rogue(`,
+          `    x: c_int,`,
+          `) align(@intFromBool(@TypeOf(std.Io.File.stdout()) == std.Io.File)) void;`,
+        ].join("\n"),
+      },
+      {
+        // The ask presenter's init may keep stdout, so the prototype must not take its name.
+        name: "stdout in a one-line extern prototype of a local struct in the ask presenter's init",
+        path: "src/ui/ask_presentation.zig",
+        accepted: false,
+        functionName: "helper",
+        source: [
+          `const std = @import("std");`,
+          `pub fn init() void {`,
+          `    const Local = struct {`,
+          `        extern "c" fn helper(x: extern struct { fd: c_int = std.Io.File.stdout().handle }) void;`,
+          `    };`,
+          `    _ = Local;`,
+          `}`,
+        ].join("\n"),
+      },
+      {
+        name: "stored stdout handle on the line after a one-line extern prototype",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: true,
+        source: [
+          `const std = @import("std");`,
+          `extern "c" fn write(fd: c_int, bytes: [*]const u8, len: usize) isize;`,
+          `const Holder = struct {`,
+          `    stdout_file: std.Io.File = std.Io.File.stdout(),`,
+          `};`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout that the ask presenter's init keeps after a local struct's one-line extern prototype",
+        path: "src/ui/ask_presentation.zig",
+        accepted: true,
+        source: [
+          `const std = @import("std");`,
+          `pub fn init() void {`,
+          `    const Local = struct {`,
+          `        extern "c" fn write(fd: c_int, bytes: [*]const u8, len: usize) isize;`,
+          `    };`,
+          `    _ = Local;`,
+          `    const out = std.Io.File.stdout();`,
+          `    _ = out;`,
+          `}`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  });
+
+  test("reads the stdio names of every function around a line, as a local struct's method can use them", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout through the ask presenter init's alias in a local struct's method",
+        path: "src/ui/ask_presentation.zig",
+        accepted: false,
+        functionName: "helper",
+        source: [
+          `const std = @import("std");`,
+          `pub fn init(io: std.Io) void {`,
+          `    const out = std.Io.File.stdout;`,
+          `    const Local = struct {`,
+          `        fn helper(io2: std.Io) void {`,
+          `            const h = out();`,
+          `            h.writeStreamingAll(io2, "leak") catch {};`,
+          `        }`,
+          `    };`,
+          `    Local.helper(io);`,
+          `}`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  });
+
+  // zig fmt refuses these one-line layouts, but the audit does not rely on zig fmt.
+  test("reads every fn on a line, and names each part of the line after the function open over it", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout in a method of a one-line struct at the top level",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "helper",
+        source: [
+          `const std = @import("std");`,
+          `const Holder = struct { pub fn helper() void { const s = std.Io.File.stdout(); _ = s; } };`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout in a method of a method's inline struct type, all on one line",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "inner",
+        source: [
+          `const std = @import("std");`,
+          `fn rogue() struct { fn helper() struct { fn inner() void { const s = std.Io.File.stdout(); _ = s; } } { return .{}; } } { return .{}; }`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+
+    // A write before a one-line method and a write after it, on the method's line, belong to the function around it.
+    const result = runFixture({
+      name: "stdio before, in, and after a one-line method of a local struct",
+      path: "src/ui/transcript/runtime.zig",
+      accepted: false,
+      source: [
+        `const std = @import("std");`,
+        `fn rogue() void {`,
+        `    const a = std.Io.File.stdout(); const Local = struct { fn helper() void { const b = std.Io.File.stderr(); _ = b; } }; const c = std.Io.File.stderr(); _ = .{ a, c }; _ = Local;`,
+        `}`,
+      ].join("\n"),
+    });
+    const unclassified = String(result.stderr)
+      .split("\n")
+      .flatMap((line) => /^unclassified_direct_write (\S+) (function=\S+) primitive=/.exec(line)?.slice(1, 3).join(" ") ?? []);
+    expect({ failed: result.status !== 0, unclassified }).toEqual({
+      failed: true,
+      unclassified: [
+        "src/ui/transcript/runtime.zig:3 function=rogue",
+        "src/ui/transcript/runtime.zig:3 function=helper",
+        "src/ui/transcript/runtime.zig:3 function=rogue",
+      ],
+    });
+  });
+
+  test("requires exactly one normal interactive frame commit", () => {
+    for (const writes of [0, 2]) {
+      const root = mkdtempSync(join(tmpdir(), "vouy-direct-write-audit-"));
+      try {
+        if (writes > 0) writeFrameCommit(root, writes);
+        const result = spawnSync("bun", [auditScript, "--repo-root", root], {
+          cwd: repoRoot,
+          encoding: "utf8",
+        });
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain(`frame_commit expected=1 actual=${writes}`);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("keeps one render-request authority and no obsolete scheduler", () => {
+    const sources = zigSources(join(repoRoot, "src"));
+    const obsoleteSymbols = [
+      "force_footer_redraw",
+      "pending_frame_invalidations",
+      "ResizeCoordinator",
+      "RenderHooks",
+      "redrawNow",
+      "checkResizeAndRedraw",
+      "renderFrameIfAdmitted",
+      "loopRenderFrame",
+      "takePendingFrameInvalidations",
+      "drainFrameInvalidation",
+    ];
+
+    for (const symbol of obsoleteSymbols) {
+      const hits = sources
+        .filter(({ source }) => source.includes(symbol))
+        .map(({ path }) => path);
+      expect(hits, symbol).toEqual([]);
+    }
+
+    expect(existsSync(join(repoRoot, "src", "ui", "input", "submission.zig"))).toBe(false);
+
+    const flushFiles = sources
+      .filter(({ source }) => source.includes("flushRequestedFrame("))
+      .map(({ path }) => path);
+    expect(flushFiles).toEqual([
+      "src/core/app/app_render_runtime.zig",
+      "src/main.zig",
+    ]);
+
+    const main = sources.find(({ path }) => path === "src/main.zig")!.source;
+    expect(main.match(/RenderAppRuntime\.flushRequestedFrame\(self, self\.screenAgent\(\)\)/g) ?? []).toHaveLength(1);
+
+    const coordinator = sources.find(
+      ({ path }) => path === "src/core/app/app_render_runtime.zig",
+    )!.source;
+    const productionCoordinator = coordinator.split('\ntest "')[0]!;
+    expect(productionCoordinator.match(/flushRequestedFrame\(/g) ?? []).toHaveLength(1);
+    expect(
+      productionCoordinator.match(/attemptRequestedFrame\(app, agent, snapshot\)/g) ?? [],
+    ).toHaveLength(1);
+  });
+
+  test("reads the names a rule lists, with a shared prefix or suffix, each once", () => {
+    expect(ruleNames("(?:enableBracketedPaste|disablePasteEvents)")).toEqual(["enableBracketedPaste", "disablePasteEvents"]);
+    expect(ruleNames("(?:query|requestResize)CursorPosition")).toEqual(["queryCursorPosition", "requestResizeCursorPosition"]);
+    expect(ruleNames("requestTheme(?:ColorScheme|Background)")).toEqual(["requestThemeColorScheme", "requestThemeBackground"]);
+    expect(ruleNames("(?:finish|holdForTest|finish)")).toEqual(["finish", "holdForTest"]);
+    // One name, any function, or a pattern that is not a list of names.
+    for (const pattern of ["writeFrameBytes", "<top-level>", ".+", "(?:finish)", "(?:finish|hold.*)", "(?:finish|hold)+"]) {
+      expect(ruleNames(pattern)).toBeNull();
+    }
+  });
+
+  test("checks each name of every rule that lists names", () => {
+    const lists = allowlist.filter((entry) => entry.functionName.source.includes("|"));
+    expect(lists.length).toBeGreaterThan(0);
+    expect(lists.filter((entry) => entry.names === null).map((entry) => `${entry.path} ${entry.functionName.source}`)).toEqual([]);
+  });
+
+  test("reports a listed name that classifies no site, and a rule with no site only as a rule", () => {
+    const entry = (path: string, names: string[] | null): AllowRule => ({
+      path,
+      functionName: new RegExp(`^${names ? `(?:${names.join("|")})` : "write"}$`),
+      names,
+      primitive: /stdio_write/,
+      category: "tests",
+      reason: "test",
+    });
+    const listed = entry("src/a.zig", ["a", "b", "c"]);
+    const unused = entry("src/b.zig", ["d", "e"]);
+    const single = entry("src/c.zig", null);
+    const findings = unusedRuleFindings([listed, unused, single], new Set([listed, single]), new Map([[listed, new Set(["a", "c"])]]));
+    expect(findings.rules).toEqual([unused]);
+    expect(findings.names.map(({ entry, name }) => `${entry.path} ${name}`)).toEqual(["src/a.zig b"]);
+    // Each name used and each rule used: nothing to report.
+    expect(unusedRuleFindings([listed, single], new Set([listed, single]), new Map([[listed, new Set(["a", "b", "c"])]]))).toEqual({ rules: [], names: [] });
+  });
+
+  test("fails the repository audit on a stale name in a rule's list, and on no other finding", () => {
+    // The repository's own sources and rules, in a folder of their own whose
+    // rules a test can change; the audit checks unused rules and names only
+    // against its own repository.
+    const root = mkdtempSync(join(tmpdir(), "vouy-direct-write-stale-name-"));
+    try {
+      symlinkSync(join(repoRoot, "src"), join(root, "src"));
+      const lab = join(root, "tests", "e2e", "render-lab");
+      mkdirSync(lab, { recursive: true });
+      writeFileSync(join(lab, "audit-direct-writes.ts"), readFileSync(auditScript));
+      const rules = readFileSync(join(import.meta.dir, "render-lab", "direct-write-rules.ts"), "utf8");
+      const audit = () => spawnSync("bun", [join(lab, "audit-direct-writes.ts"), "--repo-root", root], { cwd: root, encoding: "utf8" });
+
+      writeFileSync(join(lab, "direct-write-rules.ts"), rules);
+      const kept = audit();
+      expect(kept.stderr).toBe("");
+      expect(kept.status).toBe(0);
+
+      const stale = rules.replace('"(?:query|requestResize)CursorPosition"', '"(?:query|requestResize|requestStale)CursorPosition"');
+      expect(stale).not.toBe(rules);
+      writeFileSync(join(lab, "direct-write-rules.ts"), stale);
+      const failed = audit();
+      expect(failed.status).toBe(1);
+      expect(failed.stderr).toContain("unused_direct_write_rule_name src/ui/shell_runtime.zig function=requestStaleCursorPosition\n");
+      expect(failed.stderr).toContain("direct-write audit found 1 rule name(s) that classify no site");
+      expect(failed.stderr).not.toContain("unused_direct_write_rule ");
+      expect(failed.stderr).not.toContain("unclassified_direct_write");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+});

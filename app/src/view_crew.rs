@@ -1,0 +1,1091 @@
+use gpui::{
+    AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, SharedString,
+    Styled, Subscription, div, prelude::*, px,
+};
+
+use crate::app::VouyApp;
+use crate::crew::{self, BotProfile, CrewMessage};
+use crate::i18n::tr;
+use crate::theme::Theme;
+use crate::ui::text_input::{InputEvent, TextInput};
+use crate::ui::{appear, button, field, icon, icon_button, working_indicator};
+
+const CREW_COLORS: [(u32, &str); 8] = [
+    (0x000000, "Neutral"),
+    (0x3B82F6, "Blue"),
+    (0x6366F1, "Indigo"),
+    (0xA855F7, "Purple"),
+    (0xEC4899, "Pink"),
+    (0xF97316, "Orange"),
+    (0xEAB308, "Gold"),
+    (0x14B8A6, "Teal"),
+];
+
+pub struct CrewState {
+    pub open: bool,
+    pub inspector_open: bool,
+    pub bots: Vec<BotProfile>,
+    pub selected: Option<String>,
+    pub messages: Vec<CrewMessage>,
+    pub busy: bool,
+    pub creating: bool,
+    pub pick_avatar: usize,
+    pub pick_color: u32,
+    pub pick_instance: Option<String>,
+    pub search: Entity<TextInput>,
+    pub input: Entity<TextInput>,
+    pub new_name: Entity<TextInput>,
+    pub new_role: Entity<TextInput>,
+    pub new_persona: Entity<TextInput>,
+    pub edit_name: Entity<TextInput>,
+    pub edit_role: Entity<TextInput>,
+    pub edit_persona: Entity<TextInput>,
+    pub edit_tag: Entity<TextInput>,
+}
+
+impl CrewState {
+    pub fn new(cx: &mut Context<VouyApp>) -> (Self, Vec<Subscription>) {
+        let search = cx.new(|cx| TextInput::new("Search", cx).translated());
+        let input = cx.new(|cx| TextInput::new("Message your mate...", cx).translated());
+        let new_name = cx.new(|cx| TextInput::new("Name (e.g. Alex, Design mate)", cx).translated());
+        let new_role = cx.new(|cx| TextInput::new("Role (e.g. Frontend, Research, QA)", cx).translated());
+        let new_persona = cx.new(|cx| TextInput::new("How they work and talk with you", cx).translated());
+        let edit_name = cx.new(|cx| TextInput::new("Name", cx).translated());
+        let edit_role = cx.new(|cx| TextInput::new("Role", cx).translated());
+        let edit_persona = cx.new(|cx| TextInput::new("Personality & instructions", cx).translated());
+        let edit_tag = cx.new(|cx| TextInput::new("Add tag...", cx).translated());
+        let mut subs = vec![
+            cx.subscribe(&input, |this, _, ev: &InputEvent, cx| match ev {
+                InputEvent::Submit(_) => this.send_crew_message(cx),
+                _ => cx.notify(),
+            }),
+            cx.subscribe(&edit_tag, |this, _, ev: &InputEvent, cx| match ev {
+                InputEvent::Submit(_) => this.add_crew_tag(cx),
+                _ => cx.notify(),
+            }),
+        ];
+        for e in [&search, &new_name, &new_role, &new_persona, &edit_name, &edit_role, &edit_persona] {
+            subs.push(cx.subscribe(e, |_, _, _: &InputEvent, cx| cx.notify()));
+        }
+        (
+            Self {
+                open: false,
+                inspector_open: false,
+                bots: vec![],
+                selected: None,
+                messages: vec![],
+                busy: false,
+                creating: false,
+                pick_avatar: 0,
+                pick_color: 0,
+                pick_instance: None,
+                search,
+                input,
+                new_name,
+                new_role,
+                new_persona,
+                edit_name,
+                edit_role,
+                edit_persona,
+                edit_tag,
+            },
+            subs,
+        )
+    }
+}
+
+fn avatar_path(idx: usize) -> SharedString {
+    SharedString::from(format!("crew/avatar-{}.png", idx % 8))
+}
+
+fn still_bot(avatar_idx: usize, size: f32) -> AnyElement {
+    div()
+        .size(px(size))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .child(
+            gpui::img(avatar_path(avatar_idx))
+                .size(px(size))
+                .object_fit(gpui::ObjectFit::Contain),
+        )
+        .into_any_element()
+}
+
+fn color_swatch(id: impl Into<gpui::ElementId>, c: u32, picked: bool, t: Theme) -> gpui::Stateful<gpui::Div> {
+    let fill: gpui::Hsla = if c == 0 { t.muted } else { gpui::rgb(c).into() };
+    let halo: gpui::Hsla = if c == 0 { t.selected } else { fill.opacity(0.28) };
+    let hover_bg: gpui::Hsla = if c == 0 { t.hover } else { fill.opacity(0.18) };
+    let mark: gpui::Hsla = if c == 0 {
+        t.canvas
+    } else if crate::theme::is_dark(c) {
+        gpui::white()
+    } else {
+        gpui::black()
+    };
+    div()
+        .id(id)
+        .size(px(28.))
+        .p(px(3.))
+        .rounded_full()
+        .cursor_pointer()
+        .when(picked, |d| d.bg(halo))
+        .hover(move |s| s.bg(hover_bg))
+        .child(
+            div()
+                .size_full()
+                .rounded_full()
+                .bg(fill)
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(picked, |d| d.child(icon("check", 11., mark))),
+        )
+}
+
+fn slug(s: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for ch in s.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            dash = false;
+        } else if !dash && !out.is_empty() {
+            out.push('-');
+            dash = true;
+        }
+    }
+    let out = out.trim_matches('-').to_string();
+    if out.is_empty() { format!("mate-{}", crew::now_ms()) } else { out }
+}
+
+fn fmt_time() -> String {
+    let secs = (crew::now_ms() / 1000) % 86400;
+    format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
+}
+
+impl VouyApp {
+    pub fn open_crew(&mut self, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.tides.open = false;
+        self.ext.open = false;
+        self.glide.open = false;
+        self.menu = None;
+        self.crew.open = true;
+        self.crew.creating = false;
+        self.crew.inspector_open = false;
+        self.crew.bots = crew::load_bots();
+        let keep = self.crew.selected.as_deref().is_some_and(|id| self.crew.bots.iter().any(|b| b.id == id));
+        if !keep {
+            self.crew.selected = self.crew.bots.first().map(|b| b.id.clone());
+        }
+        self.crew.messages = self.crew.selected.as_deref().map(crew::load_messages).unwrap_or_default();
+        if !self.crew.bots.is_empty() && !self.sidebar {
+            self.toggle_sidebar(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn select_crew_bot(&mut self, id: String, cx: &mut Context<Self>) {
+        self.crew.creating = false;
+        self.crew.selected = Some(id.clone());
+        self.crew.messages = crew::load_messages(&id);
+        if self.crew.inspector_open {
+            self.sync_crew_inspector_fields(cx);
+        }
+        cx.notify();
+    }
+
+    fn sync_crew_inspector_fields(&mut self, cx: &mut Context<Self>) {
+        let Some(bot) = self.crew.selected.as_deref().and_then(|id| self.crew.bots.iter().find(|b| b.id == id)).cloned() else {
+            return;
+        };
+        self.crew.edit_name.update(cx, |i, cx| i.set_text(bot.name, cx));
+        self.crew.edit_role.update(cx, |i, cx| i.set_text(bot.role, cx));
+        self.crew.edit_persona.update(cx, |i, cx| i.set_text(bot.personality, cx));
+        self.crew.edit_tag.update(cx, |i, cx| i.clear(cx));
+    }
+
+    pub fn toggle_crew_inspector(&mut self, cx: &mut Context<Self>) {
+        self.crew.inspector_open = !self.crew.inspector_open;
+        if self.crew.inspector_open {
+            self.sync_crew_inspector_fields(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn save_crew_inspector(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.crew.selected.clone() else { return };
+        let Some(mut bot) = self.crew.bots.iter().find(|b| b.id == id).cloned() else { return };
+        let name = self.crew.edit_name.read(cx).text().trim().to_string();
+        let role = self.crew.edit_role.read(cx).text().trim().to_string();
+        let persona = self.crew.edit_persona.read(cx).text().trim().to_string();
+        if !name.is_empty() {
+            bot.name = name;
+        }
+        if !role.is_empty() {
+            bot.role = role;
+        }
+        bot.personality = persona;
+        if let Ok(list) = crew::upsert_bot(bot) {
+            self.crew.bots = list;
+        }
+        cx.notify();
+    }
+
+    pub fn set_crew_avatar(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(id) = self.crew.selected.clone() else { return };
+        let Some(mut bot) = self.crew.bots.iter().find(|b| b.id == id).cloned() else { return };
+        bot.avatar_idx = idx % 8;
+        if let Ok(list) = crew::upsert_bot(bot) {
+            self.crew.bots = list;
+        }
+        cx.notify();
+    }
+
+    pub fn set_crew_color(&mut self, hex: u32, cx: &mut Context<Self>) {
+        let Some(id) = self.crew.selected.clone() else { return };
+        let Some(mut bot) = self.crew.bots.iter().find(|b| b.id == id).cloned() else { return };
+        bot.accent_hex = hex;
+        if let Ok(list) = crew::upsert_bot(bot) {
+            self.crew.bots = list;
+        }
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn toggle_crew_thinking(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.crew.selected.clone() else { return };
+        let Some(mut bot) = self.crew.bots.iter().find(|b| b.id == id).cloned() else { return };
+        bot.thinking = !bot.thinking;
+        if let Ok(list) = crew::upsert_bot(bot) {
+            self.crew.bots = list;
+        }
+        cx.notify();
+    }
+
+    pub fn add_crew_tag(&mut self, cx: &mut Context<Self>) {
+        let tag = self.crew.edit_tag.read(cx).text().trim().to_string();
+        if tag.is_empty() {
+            return;
+        }
+        self.crew.edit_tag.update(cx, |i, cx| i.clear(cx));
+        let Some(id) = self.crew.selected.clone() else { return };
+        let Some(mut bot) = self.crew.bots.iter().find(|b| b.id == id).cloned() else { return };
+        if !bot.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+            bot.tags.push(tag);
+            if let Ok(list) = crew::upsert_bot(bot) {
+                self.crew.bots = list;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn remove_crew_tag(&mut self, tag: String, cx: &mut Context<Self>) {
+        let Some(id) = self.crew.selected.clone() else { return };
+        let Some(mut bot) = self.crew.bots.iter().find(|b| b.id == id).cloned() else { return };
+        bot.tags.retain(|t| t != &tag);
+        if let Ok(list) = crew::upsert_bot(bot) {
+            self.crew.bots = list;
+        }
+        cx.notify();
+    }
+
+    pub fn create_crew_bot(&mut self, cx: &mut Context<Self>) {
+        let name = self.crew.new_name.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let role = self.crew.new_role.read(cx).text().trim().to_string();
+        let personality = self.crew.new_persona.read(cx).text().trim().to_string();
+        let id = slug(&name);
+        let inst = self.crew.pick_instance.clone();
+        let bot = BotProfile {
+            id: id.clone(),
+            name,
+            role: if role.is_empty() { tr("Teammate") } else { role },
+            personality: if personality.is_empty() { "Warm, concise, practical coworker.".into() } else { personality },
+            workspace: Some(self.active_cwd()),
+            instance_id: inst.clone(),
+            pinned: self.crew.bots.len() < 4,
+            accent_hex: self.crew.pick_color,
+            last_message: String::new(),
+            last_time: String::new(),
+            avatar_idx: self.crew.pick_avatar % 8,
+            model: self.config("model").map(|c| c.current.clone()).filter(|m| !m.is_empty()),
+            status: if inst.is_some() { "Hosted".into() } else { "Idle".into() },
+            mood: "idle".into(),
+            tags: vec![],
+            thinking: false,
+        };
+        if let Ok(list) = crew::upsert_bot(bot) {
+            self.crew.bots = list;
+            self.crew.selected = Some(id.clone());
+            self.crew.messages = crew::load_messages(&id);
+            self.crew.creating = false;
+            self.crew.pick_color = 0;
+            self.crew.new_name.update(cx, |i, cx| i.clear(cx));
+            self.crew.new_role.update(cx, |i, cx| i.clear(cx));
+            self.crew.new_persona.update(cx, |i, cx| i.clear(cx));
+            if !self.sidebar {
+                self.toggle_sidebar(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn delete_crew_bot(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Ok(list) = crew::delete_bot(&id) {
+            self.crew.bots = list;
+            self.crew.inspector_open = false;
+            if self.crew.selected.as_deref() == Some(id.as_str()) {
+                self.crew.selected = self.crew.bots.first().map(|b| b.id.clone());
+                self.crew.messages = self.crew.selected.as_deref().map(crew::load_messages).unwrap_or_default();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_pin_crew_bot(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(mut bot) = self.crew.bots.iter().find(|b| b.id == id).cloned() {
+            bot.pinned = !bot.pinned;
+            if let Ok(list) = crew::upsert_bot(bot) {
+                self.crew.bots = list;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn send_crew_message(&mut self, cx: &mut Context<Self>) {
+        if self.crew.busy {
+            return;
+        }
+        let text = self.crew.input.read(cx).text().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let Some(bot) = self.crew.selected.as_deref().and_then(|id| self.crew.bots.iter().find(|b| b.id == id)).cloned() else {
+            return;
+        };
+        self.crew.input.update(cx, |i, cx| i.clear(cx));
+        let user_msg = crew::new_message(None, None, text.clone());
+        let _ = crew::append_message(&bot.id, user_msg.clone());
+        self.crew.messages.push(user_msg);
+        self.crew.busy = true;
+        if let Some(b) = self.crew.bots.iter_mut().find(|b| b.id == bot.id) {
+            b.status = if b.thinking { "Thinking...".into() } else { "Working...".into() };
+            b.mood = if b.thinking { "thinking".into() } else { "working".into() };
+        }
+        cx.notify();
+        let cwd = self.active_cwd();
+        let all_bots = self.crew.bots.clone();
+        let bid = bot.id.clone();
+        cx.spawn(async move |this, cx| {
+            let reply = cx.background_executor().spawn(async move {
+                let res = crew::run_bot_turn(&bot, &text, &cwd);
+                let ok = res.is_ok();
+                let first = res.unwrap_or_else(|e| e);
+                let mentions = crew::extract_mentions(&first, &all_bots);
+                let mut handoffs: Vec<(String, String, String)> = vec![];
+                for mid in mentions {
+                    if mid == bot.id {
+                        continue;
+                    }
+                    if let Some(target) = all_bots.iter().find(|b| b.id == mid) {
+                        let prompt = format!("{} handed this off to you: {}", bot.name, first);
+                        let ans = crew::run_bot_turn(target, &prompt, &cwd).unwrap_or_else(|e| e);
+                        handoffs.push((target.id.clone(), target.name.clone(), ans));
+                    }
+                }
+                (ok, first, handoffs)
+            }).await;
+            let (ok, first, handoffs) = reply;
+            let now = fmt_time();
+            let first_msg = crew::new_message(Some(bid.clone()), handoffs.first().map(|h| h.1.clone()), first.clone());
+            let _ = crew::append_message(&bid, first_msg.clone());
+            let mut extra_msgs = vec![];
+            for (tid, _, ans) in handoffs {
+                let m = crew::new_message(Some(tid), None, ans);
+                let _ = crew::append_message(&bid, m.clone());
+                extra_msgs.push(m);
+            }
+            let _ = this.update(cx, |app, cx| {
+                app.crew.busy = false;
+                if let Some(b) = app.crew.bots.iter_mut().find(|b| b.id == bid) {
+                    b.last_message = first.lines().next().unwrap_or("").chars().take(80).collect();
+                    b.last_time = now;
+                    b.status = if b.instance_id.is_some() { "Hosted".into() } else { "Idle".into() };
+                    b.mood = if ok { "happy".into() } else { "mad".into() };
+                    let _ = crew::save_bots(&app.crew.bots);
+                }
+                if app.crew.selected.as_deref() == Some(bid.as_str()) {
+                    app.crew.messages.push(first_msg);
+                    app.crew.messages.extend(extra_msgs);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn render_crew_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let q = self.crew.search.read(cx).text().trim().to_ascii_lowercase();
+        let filtered: Vec<&BotProfile> = self
+            .crew
+            .bots
+            .iter()
+            .filter(|b| q.is_empty() || b.name.to_ascii_lowercase().contains(&q) || b.role.to_ascii_lowercase().contains(&q))
+            .collect();
+        let pinned: Vec<&BotProfile> = filtered.iter().copied().filter(|b| b.pinned).take(4).collect();
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .px(px(10.))
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(32.))
+                            .px(px(12.))
+                            .rounded_full()
+                            .bg(t.field)
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(icon("search", 13., t.faint))
+                            .child(div().flex_1().min_w_0().child(self.crew.search.clone())),
+                    )
+                    .child(
+                        div()
+                            .id("crew-add-sb")
+                            .size(px(32.))
+                            .rounded_full()
+                            .bg(t.field)
+                            .hover(|s| s.bg(t.selected))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("plus", 14., t.text))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.crew.creating = true;
+                                this.crew.inspector_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(!pinned.is_empty(), |d| {
+                d.child(
+                    div().flex().items_start().justify_center().gap(px(12.)).py(px(4.)).children(pinned.into_iter().map(|b| {
+                        let id = b.id.clone();
+                        let active = !self.crew.creating && self.crew.selected.as_deref() == Some(b.id.as_str());
+                        div()
+                            .id(SharedString::from(format!("cr-pin-{}", b.id)))
+                            .w(px(56.))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(2.))
+                            .cursor_pointer()
+                            .child(gpui::img(avatar_path(b.avatar_idx)).size(px(40.)).object_fit(gpui::ObjectFit::Contain))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_center()
+                                    .text_size(px(11.))
+                                    .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                                    .text_color(if active { t.text } else { t.muted })
+                                    .child(b.name.clone()),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| this.select_crew_bot(id.clone(), cx)))
+                    })),
+                )
+            })
+            .child(
+                div().id("crew-sb-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.)).children(filtered.into_iter().map(|b| {
+                    let id = b.id.clone();
+                    let active = !self.crew.creating && self.crew.selected.as_deref() == Some(b.id.as_str());
+                    let sub = if !b.last_message.is_empty() { b.last_message.clone() } else { b.role.clone() };
+                    let active_bg = if b.accent_hex != 0 {
+                        gpui::Hsla::from(gpui::rgb(b.accent_hex)).opacity(0.18)
+                    } else {
+                        t.selected
+                    };
+                    div()
+                        .id(SharedString::from(format!("cr-m-{}", b.id)))
+                        .px(px(8.))
+                        .py(px(7.))
+                        .rounded(px(12.))
+                        .cursor_pointer()
+                        .when(active, |d| d.bg(active_bg))
+                        .hover(|s| s.bg(t.hover))
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .child(gpui::img(avatar_path(b.avatar_idx)).size(px(34.)).object_fit(gpui::ObjectFit::Contain).flex_none())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(b.name.clone()))
+                                        .when(!b.last_time.is_empty(), |d| d.child(div().flex_none().text_size(px(11.)).text_color(t.faint).child(b.last_time.clone()))),
+                                )
+                                .child(div().truncate().text_size(px(12.)).text_color(t.muted).child(sub)),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_crew_bot(id.clone(), cx)))
+                })),
+            )
+            .into_any_element()
+    }
+
+    fn render_crew_inspector(&self, active: &BotProfile, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let id_pin = active.id.clone();
+        let id_del = active.id.clone();
+        let look_picked_bg = if active.accent_hex != 0 {
+            gpui::Hsla::from(gpui::rgb(active.accent_hex)).opacity(0.20)
+        } else {
+            t.selected
+        };
+
+        div()
+            .w(px(302.))
+            .h_full()
+            .flex_none()
+            .p(px(6.))
+            .pl(px(0.))
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(16.))
+                    .overflow_hidden()
+                    .bg(t.sidebar)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("crew-inspector")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px(px(16.))
+                            .py(px(18.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(tr("Mate profile")))
+                                    .child(icon_button("cr-insp-close", "close", 14., cx, cx.listener(|this, _, _, cx| {
+                                        this.crew.inspector_open = false;
+                                        cx.notify();
+                                    })).size(px(26.)).rounded_full()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(still_bot(active.avatar_idx, 72.))
+                                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(active.name.clone()))
+                                    .child(div().text_size(px(12.)).text_color(t.muted).child(active.role.clone())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child(tr("Look")))
+                                    .child(
+                                        div().flex().flex_wrap().gap(px(6.)).children((0..8usize).map(|idx| {
+                                            let picked = active.avatar_idx % 8 == idx;
+                                            div()
+                                                .id(("cr-insp-av", idx))
+                                                .size(px(52.))
+                                                .rounded(px(14.))
+                                                .cursor_pointer()
+                                                .when(picked, |d| d.bg(look_picked_bg))
+                                                .hover(|s| s.bg(t.hover))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(gpui::img(avatar_path(idx)).size(px(40.)).object_fit(gpui::ObjectFit::Contain))
+                                                .on_click(cx.listener(move |this, _, _, cx| this.set_crew_avatar(idx, cx)))
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child(tr("Color")))
+                                    .child(
+                                        div().flex().flex_wrap().items_center().gap(px(6.)).children(CREW_COLORS.iter().enumerate().map(|(i, (hex, _))| {
+                                            let c = *hex;
+                                            let picked = active.accent_hex == c;
+                                            color_swatch(("cr-insp-col", i), c, picked, t)
+                                                .on_click(cx.listener(move |this, _, _, cx| this.set_crew_color(c, cx)))
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child(tr("Details")))
+                                    .child(field(&self.crew.edit_name, cx))
+                                    .child(field(&self.crew.edit_role, cx))
+                                    .child(field(&self.crew.edit_persona, cx))
+                                    .child(
+                                        div().flex().justify_end().child(
+                                            button("cr-insp-save", tr("Save"), true, cx)
+                                                .h(px(28.))
+                                                .px(px(14.))
+                                                .text_size(px(12.))
+                                                .on_click(cx.listener(|this, _, _, cx| this.save_crew_inspector(cx))),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child(tr("Tags")))
+                                    .when(!active.tags.is_empty(), |d| {
+                                        d.child(
+                                            div().flex().flex_wrap().gap(px(6.)).children(active.tags.iter().enumerate().map(|(i, tag)| {
+                                                let tg = tag.clone();
+                                                div()
+                                                    .id(("cr-tag", i))
+                                                    .h(px(24.))
+                                                    .px(px(10.))
+                                                    .rounded_full()
+                                                    .bg(t.field)
+                                                    .hover(|s| s.bg(t.hover))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.))
+                                                    .text_size(px(11.5))
+                                                    .text_color(t.text)
+                                                    .child(tag.clone())
+                                                    .child(icon("close", 10., t.faint))
+                                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_crew_tag(tg.clone(), cx)))
+                                            })),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(div().flex_1().min_w_0().child(field(&self.crew.edit_tag, cx)))
+                                            .child(
+                                                icon_button("cr-tag-add", "plus", 14., cx, cx.listener(|this, _, _, cx| this.add_crew_tag(cx)))
+                                                    .size(px(30.))
+                                                    .rounded_full()
+                                                    .bg(t.field),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        button(
+                                            "cr-pin-toggle",
+                                            if active.pinned { tr("Pinned") } else { tr("Pin") },
+                                            active.pinned,
+                                            cx,
+                                        )
+                                        .h(px(28.))
+                                        .px(px(12.))
+                                        .text_size(px(12.))
+                                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_pin_crew_bot(id_pin.clone(), cx))),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        button("cr-del-mate", tr("Delete"), false, cx)
+                                            .h(px(28.))
+                                            .px(px(12.))
+                                            .text_size(px(12.))
+                                            .text_color(t.danger)
+                                            .on_click(cx.listener(move |this, _, _, cx| this.delete_crew_bot(id_del.clone(), cx))),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub fn render_crew(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        if self.crew.creating {
+            let instances = crate::remote_server::instances();
+            return div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(32.))
+                .when(self.crew.bots.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(14.))
+                            .left(px(18.))
+                            .child(icon_button("cr-empty-home", "home", 19., cx, cx.listener(|this, _, _, cx| {
+                                this.crew.open = false;
+                                this.crew.creating = false;
+                                cx.notify();
+                            }))),
+                    )
+                })
+                .child(appear(
+                    "crew-new-form",
+                    div()
+                        .w_full()
+                        .max_w(px(460.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(tr("New mate")))
+                        .child({
+                            let pick_bg = if self.crew.pick_color != 0 {
+                                gpui::Hsla::from(gpui::rgb(self.crew.pick_color)).opacity(0.20)
+                            } else {
+                                t.selected
+                            };
+                            div().flex().flex_wrap().items_center().gap(px(8.)).children((0..8usize).map(|idx| {
+                                let picked = self.crew.pick_avatar == idx;
+                                div()
+                                    .id(("cr-av", idx))
+                                    .size(px(54.))
+                                    .rounded(px(14.))
+                                    .cursor_pointer()
+                                    .when(picked, |d| d.bg(pick_bg))
+                                    .hover(|s| s.bg(t.hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(gpui::img(avatar_path(idx)).size(px(42.)).object_fit(gpui::ObjectFit::Contain))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.crew.pick_avatar = idx;
+                                        cx.notify();
+                                    }))
+                            }))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child(tr("Color")))
+                                .child(
+                                    div().flex().flex_wrap().items_center().gap(px(6.)).children(CREW_COLORS.iter().enumerate().map(|(i, (hex, _))| {
+                                        let c = *hex;
+                                        let picked = self.crew.pick_color == c;
+                                        color_swatch(("cr-new-col", i), c, picked, t)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.crew.pick_color = c;
+                                                cx.notify();
+                                            }))
+                                    })),
+                                ),
+                        )
+                        .child(field(&self.crew.new_name, cx))
+                        .child(field(&self.crew.new_role, cx))
+                        .child(field(&self.crew.new_persona, cx))
+                        .when(!instances.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .child(
+                                        button("cr-host-local", tr("Local"), self.crew.pick_instance.is_none(), cx)
+                                            .h(px(28.))
+                                            .px(px(12.))
+                                            .text_size(px(12.))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.crew.pick_instance = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .children(instances.into_iter().enumerate().map(|(i, inst)| {
+                                        let id = inst.id.clone();
+                                        let on = self.crew.pick_instance.as_deref() == Some(inst.id.as_str());
+                                        button(SharedString::from(format!("cr-host-{i}")), inst.name, on, cx)
+                                            .h(px(28.))
+                                            .px(px(12.))
+                                            .text_size(px(12.))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.crew.pick_instance = Some(id.clone());
+                                                cx.notify();
+                                            }))
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .pt(px(6.))
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(button("cr-cancel", tr("Cancel"), false, cx).on_click(cx.listener(|this, _, _, cx| {
+                                    this.crew.creating = false;
+                                    cx.notify();
+                                })))
+                                .child(button("cr-create", tr("Create"), true, cx).on_click(cx.listener(|this, _, _, cx| this.create_crew_bot(cx)))),
+                        ),
+                    6.,
+                ))
+                .into_any_element();
+        }
+
+        let Some(active) = self.crew.selected.as_deref().and_then(|id| self.crew.bots.iter().find(|b| b.id == id)).cloned() else {
+            return div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(32.))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(14.))
+                        .left(px(18.))
+                        .child(icon_button("cr-empty-home-btn", "home", 19., cx, cx.listener(|this, _, _, cx| {
+                            this.crew.open = false;
+                            cx.notify();
+                        }))),
+                )
+                .child(appear(
+                    "crew-empty",
+                    div()
+                        .max_w(px(400.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(14.))
+                        .child(still_bot(0, 96.))
+                        .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(tr("Create your first crew")))
+                        .child(div().text_center().text_size(px(13.5)).text_color(t.muted).child(tr("AI teammates with their own look, role, tags, and memory that work alongside you.")))
+                        .child(
+                            div().pt(px(6.)).child(button("cr-first", tr("Create crew"), true, cx).h(px(36.)).px(px(20.)).on_click(cx.listener(|this, _, _, cx| {
+                                this.crew.creating = true;
+                                cx.notify();
+                            }))),
+                        ),
+                    6.,
+                ))
+                .into_any_element();
+        };
+
+        let mut feed = div().w_full().max_w(px(720.)).mx_auto().px(px(28.)).pt(px(96.)).pb(px(96.)).flex().flex_col().gap(px(12.));
+        for (i, msg) in self.crew.messages.iter().enumerate() {
+            let is_user = msg.from_bot.is_none();
+            let sender_bot = msg.from_bot.as_deref().and_then(|id| self.crew.bots.iter().find(|b| b.id == id));
+            let is_handoff = sender_bot.is_some_and(|b| b.id != active.id);
+            if is_user {
+                feed = feed.child(
+                    div().flex().justify_end().child(
+                        div()
+                            .max_w(px(480.))
+                            .px(px(16.))
+                            .py(px(10.))
+                            .rounded(px(20.))
+                            .bg(t.bubble)
+                            .text_size(px(14.))
+                            .line_height(px(21.))
+                            .text_color(t.text)
+                            .child(msg.text.clone()),
+                    ),
+                );
+            } else {
+                let mut col = div().flex().flex_col().items_start().gap(px(4.));
+                col = col.child(
+                    div()
+                        .max_w(px(520.))
+                        .px(px(16.))
+                        .py(px(10.))
+                        .rounded(px(20.))
+                        .bg(t.field)
+                        .text_size(px(14.))
+                        .line_height(px(21.))
+                        .text_color(t.text)
+                        .child(msg.text.clone()),
+                );
+                if is_handoff
+                    && let Some(sb) = sender_bot
+                {
+                    col = col.child(
+                        div()
+                            .pl(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(11.5))
+                            .text_color(t.muted)
+                            .child(crate::tf!("From {name}", name = sb.name.clone()))
+                            .child(gpui::img(avatar_path(sb.avatar_idx)).size(px(18.)).object_fit(gpui::ObjectFit::Contain)),
+                    );
+                }
+                feed = feed.child(div().id(("cr-msg", i)).child(col));
+            }
+        }
+        if self.crew.busy {
+            feed = feed.child(div().pt(px(4.)).child(working_indicator("crew-work", tr("Working"), cx)));
+        }
+
+        let mut solid = t.canvas;
+        solid.a = 1.0;
+        let mut clear = t.canvas;
+        clear.a = 0.0;
+        let top_fade_tail = gpui::linear_gradient(180., gpui::linear_color_stop(solid, 0.), gpui::linear_color_stop(clear, 1.));
+        let bot_fade = gpui::linear_gradient(180., gpui::linear_color_stop(clear, 0.), gpui::linear_color_stop(solid, 0.65));
+
+        let model_pick = self.model_selector(cx);
+        let composer = div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .pt(px(28.))
+            .pb(px(16.))
+            .bg(bot_fade)
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(720.))
+                    .mx_auto()
+                    .px(px(28.))
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded_full()
+                            .bg(t.composer)
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon_button("cr-attach", "plus", 16., cx, cx.listener(|this, _, _, cx| this.pick_files(cx))).size(px(28.)).rounded_full())
+                            .child(div().flex_1().min_w_0().child(self.crew.input.clone()))
+                            .children(model_pick)
+                            .child(
+                                div()
+                                    .id("cr-send")
+                                    .size(px(30.))
+                                    .rounded_full()
+                                    .bg(t.accent)
+                                    .hover(|s| s.opacity(0.88))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon("send", 15., t.on_accent))
+                                    .on_click(cx.listener(|this, _, _, cx| this.send_crew_message(cx))),
+                            ),
+                    ),
+            );
+
+        let (pill_bg, pill_hover) = if active.accent_hex != 0 {
+            let accent: gpui::Hsla = gpui::rgb(active.accent_hex).into();
+            (
+                if self.crew.inspector_open { accent.opacity(0.26) } else { accent.opacity(0.16) },
+                accent.opacity(0.24),
+            )
+        } else {
+            (
+                if self.crew.inspector_open { t.selected } else { t.field },
+                t.selected,
+            )
+        };
+        let top_header = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .pt(px(6.))
+            .pb(px(24.))
+            .bg(top_fade_tail)
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(5.))
+            .child(still_bot(active.avatar_idx, 38.))
+            .child(
+                div()
+                    .id("cr-name-pill")
+                    .px(px(12.))
+                    .py(px(4.))
+                    .rounded_full()
+                    .bg(pill_bg)
+                    .hover(move |s| s.bg(pill_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text)
+                    .child(active.name.clone())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_crew_inspector(cx))),
+            );
+
+        let chat_pane = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(div().id("crew-feed").size_full().overflow_y_scroll().child(feed))
+            .child(top_header)
+            .child(composer);
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_row()
+            .child(chat_pane)
+            .when(self.crew.inspector_open, |d| d.child(self.render_crew_inspector(&active, cx)))
+            .into_any_element()
+    }
+}

@@ -1,0 +1,82 @@
+name: build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: dtolnay/rust-toolchain@stable
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype6-dev libssl-dev libasound2-dev pkg-config cmake clang libfuse2t64
+      - name: Build
+        working-directory: app
+        run: cargo build --release
+      - name: AppImage
+        run: |
+          set -e
+          D=AppDir
+          mkdir -p $D/usr/bin $D/usr/share/icons/hicolor/512x512/apps
+          cp app/target/release/vouy-app $D/usr/bin/vouy
+          cp app/assets/icon/vouy-full.png $D/vouy.png
+          cp app/assets/icon/vouy-full.png $D/usr/share/icons/hicolor/512x512/apps/vouy.png
+          printf '[Desktop Entry]\nType=Application\nName=Vouy\nExec=vouy\nIcon=vouy\nCategories=Development;\nTerminal=false\nStartupWMClass=uy.vo.app\n' > $D/uy.vo.app.desktop
+          printf '#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nexec "$HERE/usr/bin/vouy" --gui "$@"\n' > $D/AppRun
+          chmod +x $D/AppRun
+          curl -sSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 ./appimagetool $D Vouy-x86_64.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Vouy-linux
+          path: Vouy-x86_64.AppImage
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        working-directory: app
+        run: cargo build --release
+      - name: Installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" app\installer\vouy.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Vouy-windows
+          path: |
+            app/target/release/vouy-app.exe
+            app/dist/VouySetup.exe
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build bundle
+        run: bash app/bundle.sh
+      - name: Package unsigned DMG
+        run: |
+          set -e
+          hdiutil create -quiet -volname "Vouy" -srcfolder app/dist/Vouy.app -ov -format UDZO app/dist/Vouy-macos-arm64.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Vouy-macos
+          path: |
+            app/dist/Vouy-macos-arm64.dmg
