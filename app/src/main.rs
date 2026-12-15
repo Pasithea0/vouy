@@ -32,6 +32,8 @@ mod db;
 mod engine;
 mod i18n;
 mod imessage_bridge;
+#[cfg(target_os = "linux")]
+mod linux_voice;
 mod markdown;
 mod oauth;
 mod preview;
@@ -210,10 +212,10 @@ fn open_main(cx: &mut App) {
             window_min_size: Some(size(px(820.), px(540.))),
             window_decorations: if cfg!(target_os = "linux") { Some(gpui::WindowDecorations::Client) } else { None },
             app_id: Some("uy.vo.app".into()),
-            window_background: if cfg!(target_os = "linux") {
-                WindowBackgroundAppearance::Transparent
-            } else if theme::blur() {
+            window_background: if theme::blur() {
                 WindowBackgroundAppearance::Blurred
+            } else if cfg!(target_os = "linux") {
+                WindowBackgroundAppearance::Transparent
             } else {
                 WindowBackgroundAppearance::Opaque
             },

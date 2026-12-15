@@ -166,8 +166,9 @@ fn run_glide_inference(model: &str, user_text: &str, screen_ctx: &str, screen_pa
     } else {
         "INSTANT MODE (zero thinking, respond immediately): reply ONLY with compact JSON"
     };
+    let os_label = if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
     let system_prompt = format!(
-        "You are Glide, an ultra-fast macOS desktop copilot. {mode_rule}: {{\"say\":\"1 short natural spoken sentence\",\"actions\":[...]}}. Available actions: {{\"op\":\"open_app\",\"app\":\"Safari\"}}, {{\"op\":\"open_url\",\"url\":\"https://...\"}}, {{\"op\":\"click\",\"x\":0.5,\"y\":0.5}}, {{\"op\":\"double_click\",\"x\":0.5,\"y\":0.5}}, {{\"op\":\"right_click\",\"x\":0.5,\"y\":0.5}}, {{\"op\":\"move\",\"x\":0.5,\"y\":0.5}}, {{\"op\":\"drag\",\"x1\":0.2,\"y1\":0.5,\"x2\":0.8,\"y2\":0.5}}, {{\"op\":\"scroll\",\"dy\":-300}}, {{\"op\":\"type\",\"text\":\"hello\"}}, {{\"op\":\"key\",\"combo\":\"cmd+space\"}}, {{\"op\":\"annotate\",\"kind\":\"box|circle\",\"x\":0.5,\"y\":0.5,\"w\":0.15,\"h\":0.08,\"text\":\"Here\"}}. Use normalized 0..1 coordinates from screen elements when clicking. If no desktop action is needed, return \"actions\":[]. Never output markdown fences."
+        "You are Glide, an ultra-fast {os_label} desktop copilot like OpenAI Sky. {mode_rule}: {{\"say\":\"1 short natural spoken sentence\",\"actions\":[...]}}. Available actions: {{\"op\":\"open_app\",\"app\":\"firefox\"}}, {{\"op\":\"open_url\",\"url\":\"https://...\"}}, {{\"op\":\"click\",\"x\":0.5,\"y\":0.5}}, {{\"op\":\"double_click\",\"x\":0.5,\"y\":0.5}}, {{\"op\":\"right_click\",\"x\":0.5,\"y\":0.5}}, {{\"op\":\"move\",\"x\":0.5,\"y\":0.5}}, {{\"op\":\"drag\",\"x1\":0.2,\"y1\":0.5,\"x2\":0.8,\"y2\":0.5}}, {{\"op\":\"scroll\",\"dy\":-300}}, {{\"op\":\"type\",\"text\":\"hello\"}}, {{\"op\":\"key\",\"combo\":\"Return\"}}, {{\"op\":\"annotate\",\"kind\":\"box|circle\",\"x\":0.5,\"y\":0.5,\"w\":0.15,\"h\":0.08,\"text\":\"Here\"}}. Use normalized 0..1 coordinates from screen elements when clicking. If no desktop action is needed, return \"actions\":[]. Never output markdown fences."
     );
 
     let mut user_prompt = String::new();
@@ -254,7 +255,33 @@ fn capture_desktop_frame() -> Option<(Arc<gpui::Image>, String)> {
     Some((Arc::new(gpui::Image::from_bytes(fmt, bytes)), target.to_string_lossy().to_string()))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn capture_desktop_frame() -> Option<(Arc<gpui::Image>, String)> {
+    let dir = crate::config::dir().join("cache/glide");
+    let _ = std::fs::create_dir_all(&dir);
+    let raw = dir.join("live-raw.png");
+    let scaled = dir.join("live-frame.jpg");
+    crate::computer::take_linux_screenshot(&raw).ok()?;
+    let resized = std::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "quiet", "-i"])
+        .arg(&raw)
+        .args(["-vf", "scale=900:-1", "-q:v", "4"])
+        .arg(&scaled)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let target = if resized && scaled.exists() { &scaled } else { &raw };
+    let bytes = std::fs::read(target).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let fmt = if target == &scaled { gpui::ImageFormat::Jpeg } else { gpui::ImageFormat::Png };
+    Some((Arc::new(gpui::Image::from_bytes(fmt, bytes)), target.to_string_lossy().to_string()))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn capture_desktop_frame() -> Option<(Arc<gpui::Image>, String)> {
     None
 }
@@ -347,6 +374,11 @@ impl VouyApp {
         self.glide.live_gen = self.glide.live_gen.wrapping_add(1);
         self.glide.voice_gen = self.glide.voice_gen.wrapping_add(1);
         self.glide.req_gen = self.glide.req_gen.wrapping_add(1);
+        #[cfg(target_os = "linux")]
+        {
+            crate::linux_voice::stop_listening();
+            crate::linux_voice::stop_speaking();
+        }
         preview::voice_stop();
         preview::voice_stop_speaking();
         preview::glide_clear_annotations();
@@ -571,13 +603,84 @@ impl VouyApp {
             self.glide.voice_level = 0.0;
             self.glide.live_transcript.clear();
             self.glide.voice_gen = self.glide.voice_gen.wrapping_add(1);
-            preview::voice_stop();
-            preview::voice_stop_speaking();
+            #[cfg(target_os = "linux")]
+            {
+                crate::linux_voice::stop_listening();
+                crate::linux_voice::stop_speaking();
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                preview::voice_stop();
+                preview::voice_stop_speaking();
+            }
             cx.notify();
             return;
         }
+        #[cfg(target_os = "linux")]
+        {
+            if !crate::linux_voice::models_installed() {
+                self.glide.voice_error = Some("Install the local neural voice models (Kokoro + Whisper) below to talk live.".into());
+                cx.notify();
+                return;
+            }
+            self.glide.voice_error = None;
+            self.glide.live_transcript.clear();
+            self.glide.voice_live = true;
+            self.glide.voice_gen = self.glide.voice_gen.wrapping_add(1);
+            let epoch = self.glide.voice_gen;
+            crate::linux_voice::stop_speaking();
+            crate::linux_voice::clear_transcript();
+            crate::linux_voice::start_listening();
+
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(60)).await;
+                    let vs = crate::linux_voice::voice_state();
+                    let mut commit_text: Option<String> = None;
+                    let keep = this
+                        .update(cx, |app, cx| {
+                            if !app.glide.open || !app.glide.voice_live || app.glide.voice_gen != epoch {
+                                return false;
+                            }
+                            app.glide.speaking = vs.speaking;
+                            app.glide.voice_level = if vs.speaking { 0.42 } else { vs.level };
+                            if vs.has_error {
+                                app.glide.voice_error = Some(vs.text.clone());
+                                app.glide.voice_live = false;
+                                app.glide.voice_level = 0.0;
+                                cx.notify();
+                                return false;
+                            }
+                            if !app.glide.busy && !vs.speaking {
+                                let t = vs.text.trim().to_string();
+                                if !t.is_empty() && vs.last_speech_ms > 0 {
+                                    commit_text = Some(t);
+                                    app.glide.live_transcript.clear();
+                                }
+                            }
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep {
+                        crate::linux_voice::stop_listening();
+                        break;
+                    }
+                    if let Some(spoken) = commit_text {
+                        crate::linux_voice::clear_transcript();
+                        let _ = this.update(cx, |app, cx| {
+                            app.send_glide_text(spoken, true, cx);
+                        });
+                    }
+                }
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        #[cfg(not(target_os = "linux"))]
         if !preview::supported() {
-            self.glide.voice_error = Some("Live voice requires macOS.".into());
+            self.glide.voice_error = Some("Live voice requires macOS or Linux.".into());
             cx.notify();
             return;
         }
@@ -653,6 +756,11 @@ impl VouyApp {
         self.glide.live_gen = self.glide.live_gen.wrapping_add(1);
         self.glide.voice_gen = self.glide.voice_gen.wrapping_add(1);
         self.glide.req_gen = self.glide.req_gen.wrapping_add(1);
+        #[cfg(target_os = "linux")]
+        {
+            crate::linux_voice::stop_listening();
+            crate::linux_voice::stop_speaking();
+        }
         preview::voice_stop();
         preview::voice_stop_speaking();
         preview::glide_clear_annotations();
@@ -673,6 +781,8 @@ impl VouyApp {
         if self.glide.busy || text.trim().is_empty() {
             return;
         }
+        #[cfg(target_os = "linux")]
+        crate::linux_voice::stop_speaking();
         preview::voice_stop_speaking();
         self.glide.turns.push(GlideTurn { user: true, text: text.clone() });
         self.glide.busy = true;
@@ -717,6 +827,9 @@ impl VouyApp {
                     if speak_reply && (app.glide.voice_live || app.glide.hud_open) {
                         let spoken = strip_markdown_for_speech(&say_text);
                         if !spoken.is_empty() {
+                            #[cfg(target_os = "linux")]
+                            crate::linux_voice::speak(&spoken);
+                            #[cfg(not(target_os = "linux"))]
                             preview::voice_speak(&spoken);
                         }
                     }
@@ -730,6 +843,12 @@ impl VouyApp {
                 cx.background_executor()
                     .spawn(async move {
                         for act in actions {
+                            #[cfg(target_os = "linux")]
+                            {
+                                let _ = crate::computer::exec_glide_action(&act);
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                            #[cfg(not(target_os = "linux"))]
                             if let Ok(s) = serde_json::to_string(&act) {
                                 preview::glide_exec_action(&s);
                                 std::thread::sleep(Duration::from_millis(60));
@@ -835,6 +954,115 @@ impl VouyApp {
             .flex()
             .flex_col()
             .gap(px(16.));
+
+        #[cfg(target_os = "linux")]
+        {
+            if !crate::linux_voice::models_installed() {
+                let st = crate::linux_voice::install_status();
+                let desc = if st.installing {
+                    st.step.clone()
+                } else if let Some(err) = st.error.clone() {
+                    err
+                } else {
+                    "Install Kokoro neural voice & Whisper STT (~340 MB) for realistic live voice on Linux.".into()
+                };
+                feed_col = feed_col.child(
+                    div()
+                        .w_full()
+                        .p(px(16.))
+                        .rounded(px(14.))
+                        .bg(t.field)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Realistic neural voice"))
+                                .child(div().text_size(px(12.5)).text_color(t.muted).child(desc)),
+                        )
+                        .child(
+                            button(
+                                "glide-install-voice",
+                                if st.installing { "Installing..." } else { "Install voice models" },
+                                !st.installing,
+                                cx,
+                            )
+                            .h(px(32.))
+                            .px(px(14.))
+                            .text_size(px(12.5))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                crate::linux_voice::start_install_models();
+                                cx.spawn(async move |this, cx| {
+                                    loop {
+                                        cx.background_executor().timer(Duration::from_millis(400)).await;
+                                        let st = crate::linux_voice::install_status();
+                                        let done = !st.installing;
+                                        let _ = this.update(cx, |_, cx| cx.notify());
+                                        if done {
+                                            break;
+                                        }
+                                    }
+                                })
+                                .detach();
+                                cx.notify();
+                            })),
+                        ),
+                );
+            }
+            if !crate::config::computer_use_enabled() {
+                feed_col = feed_col.child(
+                    div()
+                        .w_full()
+                        .p(px(14.))
+                        .rounded(px(14.))
+                        .bg(t.field)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Desktop control permission"))
+                                .child(div().text_size(px(12.5)).text_color(t.muted).child("Allow Glide to open apps, capture your screen, and control your Linux desktop.")),
+                        )
+                        .child(
+                            button("glide-enable-cu", "Allow control", true, cx)
+                                .h(px(32.))
+                                .px(px(14.))
+                                .text_size(px(12.5))
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    let _ = crate::db::set_pref("computer_use", serde_json::json!(true));
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+        }
+
+        if let Some(err) = s.voice_error.as_deref() {
+            feed_col = feed_col.child(
+                div()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(12.))
+                    .bg(t.field)
+                    .text_size(px(12.5))
+                    .text_color(t.danger)
+                    .child(err.to_string()),
+            );
+        }
 
         for (idx, turn) in s.turns.iter().enumerate() {
             if turn.user {

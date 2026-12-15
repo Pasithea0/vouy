@@ -1613,6 +1613,9 @@ impl Render for VouyApp {
         let framed = rounded || see_through;
         let has_sidebar = sidebar.is_some();
         let round_window = cfg!(target_os = "linux") && !window.is_maximized() && !window.is_fullscreen();
+        if cfg!(target_os = "linux") {
+            window.set_client_corner_radii(gpui::Corners::all(if round_window { px(14.) } else { px(0.) }));
+        }
         div()
             .size_full()
             .flex()

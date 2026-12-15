@@ -333,12 +333,18 @@ fn team_ask_tool() -> Value {
 fn computer_use_tool() -> Value {
     json!({
         "name": "computer_use",
-        "description": "Interact with macOS when Computer use is enabled in Settings: list_apps, screenshot, open_app, or applescript.",
+        "description": "Interact with the desktop when Computer use is enabled in Settings or Glide: list_apps, screenshot, open_app, open_url, click, double_click, right_click, move, type, key, scroll, or applescript (macOS).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list_apps", "screenshot", "open_app", "applescript"]},
+                "action": {"type": "string", "enum": ["list_apps", "screenshot", "open_app", "open_url", "click", "double_click", "right_click", "move", "type", "key", "scroll", "applescript"]},
                 "app": {"type": "string"},
+                "url": {"type": "string"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "text": {"type": "string"},
+                "combo": {"type": "string"},
+                "dy": {"type": "integer"},
                 "script": {"type": "string"}
             },
             "required": ["action"]
