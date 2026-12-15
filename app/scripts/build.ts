@@ -133,7 +133,7 @@ async function buildLinux() {
   // The AppImage filename is `vouy.AppImage`, whose basename is `vouy`.
   // The app uses that name to detect CLI invocation, so explicitly select
   // the desktop UI when launching from the AppImage.
-  await Bun.write(join(appDirPath, "AppRun"), '#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nif [ "${1:-}" = "provider-key" ]; then\n  exec "$HERE/usr/bin/vouy" "$@"\nfi\nexec "$HERE/usr/bin/vouy" --gui "$@"\n');
+  await Bun.write(join(appDirPath, "AppRun"), '#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nif [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ -z "$1" ]; }; then\n  exec "$HERE/usr/bin/vouy" --gui\nfi\nexec "$HERE/usr/bin/vouy" "$@"\n');
   await chmod(join(appDirPath, "AppRun"), 0o755);
   const tool = join(outputDir, "appimagetool-x86_64.AppImage");
   if (archName !== "x86_64") throw new Error(`The local AppImage packaging tool is x86_64-only. The native ARM64 binary is in ${join(appDir, "target", "release", "vouy-app")}; use the GitHub Linux workflow for ARM64 packaging.`);

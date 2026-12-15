@@ -94,7 +94,7 @@ pub fn print_token() -> i32 {
 }
 
 pub fn settings_entry() -> Value {
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "vouy".into());
+    let exe = crate::config::auth_helper_executable();
     serde_json::json!({
         "protocol": "openai-chat-completions",
         "base_url": "https://api.githubcopilot.com",

@@ -61,11 +61,12 @@ actions!(vouy, [Quit, Hide, HideOthers, ShowAll, Minimize, Zoom, OpenHelp, OpenW
 
 fn main() {
     crash::install();
-    match std::env::args().nth(1).as_deref() {
+    let args = core_engine::normalize_args(std::env::args().collect());
+    match args.get(1).map(String::as_str) {
         Some("copilot-token") => std::process::exit(copilot::print_token()),
         Some("kimi-token") => std::process::exit(kimi::print_token()),
-        Some("provider-key") => std::process::exit(config::print_provider_key(&std::env::args().nth(2).unwrap_or_default())),
-        Some("login") if std::env::args().nth(2).as_deref() == Some("openrouter") => {
+        Some("provider-key") => std::process::exit(config::print_provider_key(args.get(2).map(String::as_str).unwrap_or_default())),
+        Some("login") if args.get(2).map(String::as_str) == Some("openrouter") => {
             let res = oauth::openrouter_login().and_then(|key| {
                 if !config::providers().1.iter().any(|p| p.name == oauth::OPENROUTER) {
                     config::add_preset(oauth::OPENROUTER)?;
@@ -85,7 +86,7 @@ fn main() {
         }
         Some("remote-serve") => {
             db::init();
-            let args: Vec<String> = std::env::args().skip(2).collect();
+            let args: Vec<String> = args.iter().skip(2).cloned().collect();
             let mut host = "127.0.0.1".to_string();
             let mut port = remote_server::server_port();
             let mut tunnel: Option<String> = None;
@@ -125,7 +126,7 @@ fn main() {
         }
         _ => {}
     }
-    core_engine::run_if_requested();
+    core_engine::run_if_requested_with(&args);
     let app = application().with_assets(assets::Assets);
     app.on_reopen(|cx| {
         if cx.windows().is_empty() {
@@ -137,7 +138,7 @@ fn main() {
         assets::load_fonts(cx);
         config::leave_apple_default();
         config::migrate_legacy_model();
-        std::thread::spawn(config::share_saved_keys);
+        config::share_saved_keys();
         i18n::init();
         apple_fm::start();
         db::init();
@@ -209,7 +210,13 @@ fn open_main(cx: &mut App) {
             window_min_size: Some(size(px(820.), px(540.))),
             window_decorations: if cfg!(target_os = "linux") { Some(gpui::WindowDecorations::Client) } else { None },
             app_id: Some("uy.vo.app".into()),
-            window_background: if theme::blur() { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Opaque },
+            window_background: if cfg!(target_os = "linux") {
+                WindowBackgroundAppearance::Transparent
+            } else if theme::blur() {
+                WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::Opaque
+            },
             ..Default::default()
         },
         |window, cx| {

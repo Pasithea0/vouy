@@ -125,7 +125,7 @@ build_linux() {
   cp "$APP/assets/icon/vouy-full.png" "$d/vouy.png"
   cp "$APP/assets/icon/vouy-full.png" "$d/usr/share/icons/hicolor/512x512/apps/vouy.png"
   printf '[Desktop Entry]\nType=Application\nName=Vouy\nExec=vouy\nIcon=vouy\nCategories=Development;\nTerminal=false\nStartupWMClass=uy.vo.app\n' > "$d/uy.vo.app.desktop"
-  printf '#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nexec "$HERE/usr/bin/vouy" --gui "$@"\n' > "$d/AppRun"
+  printf '#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nif [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ -z "$1" ]; }; then\n  exec "$HERE/usr/bin/vouy" --gui\nfi\nexec "$HERE/usr/bin/vouy" "$@"\n' > "$d/AppRun"
   chmod +x "$d/AppRun"
   local tool="$HOME/.local/bin/appimagetool"
   if [ ! -x "$tool" ]; then

@@ -28,7 +28,7 @@ jobs:
           cp app/assets/icon/vouy-full.png $D/vouy.png
           cp app/assets/icon/vouy-full.png $D/usr/share/icons/hicolor/512x512/apps/vouy.png
           printf '[Desktop Entry]\nType=Application\nName=Vouy\nExec=vouy\nIcon=vouy\nCategories=Development;\nTerminal=false\nStartupWMClass=uy.vo.app\n' > $D/uy.vo.app.desktop
-          printf '#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nexec "$HERE/usr/bin/vouy" --gui "$@"\n' > $D/AppRun
+          printf '#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nif [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ -z "$1" ]; }; then\n  exec "$HERE/usr/bin/vouy" --gui\nfi\nexec "$HERE/usr/bin/vouy" "$@"\n' > $D/AppRun
           chmod +x $D/AppRun
           curl -sSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool

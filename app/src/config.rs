@@ -189,7 +189,7 @@ pub fn shared_auth(name: &str) -> Value {
     json!({"type": "command", "command": [exe, "provider-key", name]})
 }
 
-fn auth_helper_executable() -> String {
+pub fn auth_helper_executable() -> String {
     std::env::var("APPIMAGE")
         .ok()
         .filter(|path| !path.is_empty())
@@ -212,6 +212,16 @@ pub fn share_saved_keys() {
                 p["auth"] = shared_auth(&name);
                 changed = true;
             }
+        }
+    }
+    for p in providers.values_mut() {
+        let helper = p["auth"]["command"].get(1).and_then(|v| v.as_str());
+        if p["auth"]["type"].as_str() == Some("command")
+            && matches!(helper, Some("copilot-token" | "kimi-token"))
+            && p["auth"]["command"][0].as_str() != Some(exe.as_str())
+        {
+            p["auth"]["command"][0] = json!(exe);
+            changed = true;
         }
     }
     if changed {

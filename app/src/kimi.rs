@@ -137,7 +137,7 @@ pub fn print_token() -> i32 {
 }
 
 pub fn settings_entry() -> Value {
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "vouy".into());
+    let exe = crate::config::auth_helper_executable();
     let headers: serde_json::Map<String, Value> = headers().into_iter().map(|(k, v)| (k, json!(v))).collect();
     json!({
         "protocol": "openai-chat-completions",

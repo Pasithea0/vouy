@@ -364,7 +364,11 @@ fn plist() -> String {
 }
 
 fn unit() -> String {
-    let bin = engine::binary().to_string_lossy().replace('"', "\\\"");
+    let bin = std::env::var("APPIMAGE")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| engine::binary().to_string_lossy().into_owned())
+        .replace('"', "\\\"");
     format!("[Unit]\nDescription=Vouy Tides\nAfter=network-online.target\n\n[Service]\nExecStart=\"{bin}\" tides serve\nRestart=always\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n")
 }
 

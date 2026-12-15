@@ -1612,9 +1612,11 @@ impl Render for VouyApp {
         let see_through = crate::theme::blur();
         let framed = rounded || see_through;
         let has_sidebar = sidebar.is_some();
+        let round_window = cfg!(target_os = "linux") && !window.is_maximized() && !window.is_fullscreen();
         div()
             .size_full()
             .flex()
+            .when(round_window, |d| d.rounded(px(14.)).overflow_hidden())
             .bg(t.sidebar)
             .text_color(t.text)
             .font_family("Geist")
