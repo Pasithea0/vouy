@@ -1,0 +1,18 @@
+{
+  "version": "0.1.2",
+  "notes": "",
+  "files": {
+    "linux-x86_64": {
+      "url": "https://agents.vo.uy/files/0.1.2/Vouy-linux-x86_64.AppImage",
+      "sha256": "e2442bbaa3a556e40d38fce589ed3cbf05d51f633c47d244a38d959b916ca6c0"
+    },
+    "windows-x86_64": {
+      "url": "https://agents.vo.uy/files/0.1.2/VouySetup-windows-x86_64.exe",
+      "sha256": "fec8bb0bfba0702196fefb432d281d7e4d0698bb4f2ff0e418642034738cd0b0"
+    },
+    "macos-aarch64-dmg": {
+      "url": "https://agents.vo.uy/files/0.1.2/Vouy-macos-aarch64.dmg",
+      "sha256": "00db12496ccbdc542133c19b10e6a955e565a7f962b50f46a29afcb10151a617"
+    }
+  }
+}
