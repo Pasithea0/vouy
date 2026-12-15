@@ -46,9 +46,18 @@ summary:hover{background:var(--hover)}
 summary span{color:var(--soft);font-size:14px;font-weight:500;letter-spacing:0}
 .body{display:flex;flex-direction:column;align-items:flex-start;gap:16px;padding:4px 24px 26px}
 .body p{margin:0;max-width:46ch;color:var(--soft)}
+.server{margin-top:72px;padding-top:48px;border-top:1px solid light-dark(#dcd8cb,#262522);display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1fr);gap:48px;align-items:start}
+.server h2{margin:0;font-size:clamp(28px,3vw,40px);font-weight:600;letter-spacing:-.05em;line-height:1.05}
+.server p{margin:12px 0 0;max-width:38ch;color:var(--soft);font-size:16px}
+.cmd-box{background:var(--field);padding:20px 22px;display:flex;flex-direction:column;gap:14px}
+.cmd-row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.cmd{margin:0;font:400 13px/1.5 GeistMono,monospace;word-break:break-all;color:var(--ink)}
+.copy{flex:none;border:0;background:var(--ink);color:var(--ground);padding:9px 14px;font:600 13px/1 Geist,system-ui,sans-serif;cursor:pointer;transition:opacity .15s var(--ease)}
+.copy:hover{opacity:.84}
+.cmd-note{margin:0;color:var(--soft);font-size:14px}
 footer{margin-top:72px;color:var(--soft);font-size:14px}
 footer a{margin-inline-end:20px}
-@media(max-width:860px){.grid{grid-template-columns:1fr;gap:32px}.best{position:static}}
+@media(max-width:860px){.grid,.server{grid-template-columns:1fr;gap:32px}.best{position:static}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
@@ -73,6 +82,19 @@ footer a{margin-inline-end:20px}
     </section>
     <section class="list" id="list" aria-label="All downloads"></section>
   </div>
+  <section class="server" aria-labelledby="server-title">
+    <div>
+      <h2 id="server-title">Run on a server</h2>
+      <p>Host Vouy on any Linux VPS or home machine, then connect from the desktop app with your password.</p>
+    </div>
+    <div class="cmd-box">
+      <div class="cmd-row">
+        <code class="cmd" id="server-cmd">curl -fsSL https://agents.vo.uy/install-server | sh</code>
+        <button class="copy" id="copy-server" type="button">Copy</button>
+      </div>
+      <p class="cmd-note">Starts an encrypted remote server on port 7331 with systemd. Open Vouy Settings, Remote Server to connect.</p>
+    </div>
+  </section>
   <footer><a href="https://vo.uy">vo.uy</a><a href="https://vo.uy/privacy">Privacy</a><a href="https://vo.uy/terms">Terms</a></footer>
 </main>
 <script>
@@ -116,6 +138,7 @@ function render(data){
 }
 render(fallback);
 fetch(`${base}/latest.json`).then(r=>r.ok?r.json():null).then(d=>{if(d&&d.version)render(d)}).catch(()=>{});
+document.querySelector("#copy-server").addEventListener("click",e=>{navigator.clipboard?.writeText(document.querySelector("#server-cmd").textContent);e.target.textContent="Copied";setTimeout(()=>e.target.textContent="Copy",1600)});
 </script>
 </body>
 </html>
