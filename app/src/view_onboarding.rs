@@ -181,7 +181,7 @@ impl VouyApp {
     fn theme_rows(&self, cx: &mut Context<Self>) -> AnyElement {
         let current = Theme::pref();
         let mut grid = div().w(px(WIDTH)).flex().gap(px(10.));
-        for (i, (key, label, sub)) in [("dark", "Dark", "Black and white, easy on the eyes"), ("light", "Light", "Bright and clean"), ("system", "System", "Follow your Mac")].into_iter().enumerate() {
+        for (i, (key, label, sub)) in [("dark", "Dark", "High contrast, easy on the eyes"), ("light", "Light", "Bright and clean"), ("system", "System", "Follow your system theme")].into_iter().enumerate() {
             let on = current == key;
             let (bg, fg): (u32, u32) = match key {
                 "dark" => (0x000000, 0xececec),
@@ -251,7 +251,15 @@ impl VouyApp {
                 grid.into_any_element()
             }
             3 => {
-                let providers: Vec<Provider> = self.prefs.providers.iter().filter(|p| p.builtin || p.name == "apple").cloned().collect();
+                let featured = ["codex", "anthropic", "gemini", "openrouter", "grok", "deepseek", "copilot", "kimi-code", "ollama-local", "apple"];
+                let providers: Vec<Provider> = self
+                    .prefs
+                    .providers
+                    .iter()
+                    .filter(|p| p.builtin || featured.contains(&p.name.as_str()))
+                    .take(8)
+                    .cloned()
+                    .collect();
                 let mut grid = div().w(px(WIDTH)).flex().flex_wrap().gap(px(8.));
                 for (i, p) in providers.into_iter().enumerate() {
                     let busy = self.prefs.signing_in.as_deref() == Some(p.name.as_str());
@@ -261,24 +269,37 @@ impl VouyApp {
                             .map(|b| icon(&crate::brand::icon_path(b), 18., if on { t.canvas } else { t.text }).into_any_element())
                             .unwrap_or_else(|| div().size(px(18.)).into_any_element()),
                     );
-                    let sub = Some(if on { tr("Connected") } else if p.name == "apple" { tr("On this Mac") } else { tr("Connect") });
+                    let sub = Some(if on {
+                        tr("Connected")
+                    } else if p.name == "apple" {
+                        tr("On-device")
+                    } else if p.builtin {
+                        tr("Sign in")
+                    } else {
+                        tr("Configure in Settings")
+                    });
                     let p2 = p.clone();
                     let row = self.option_row(SharedString::from(format!("ob-p-{}", p.name)), lead, p.label.clone(), sub, on, busy, cx).on_click(cx.listener(move |this, _, _, cx| {
                         if !p2.connected {
-                            this.sign_in(&p2, cx)
+                            if p2.builtin || p2.name == "openrouter" || p2.name == "copilot" || p2.name == "kimi-code" {
+                                this.sign_in(&p2, cx);
+                            } else {
+                                this.finish_onboarding(cx);
+                                this.show_settings(crate::view_settings::Section::Providers, cx);
+                            }
                         }
                     }));
-                    grid = grid.child(div().w(px((WIDTH - 9.) / 2.)).child(rise(format!("ob-pr-{}", p.name), div().child(row), 0.1 + i as f32 * 0.04)));
+                    grid = grid.child(div().w(px((WIDTH - 9.) / 2.)).child(rise(format!("ob-pr-{}", p.name), div().child(row), 0.1 + i as f32 * 0.03)));
                 }
                 grid.into_any_element()
             }
             4 => {
                 let role = crate::db::pref("profile_role").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
                 let roles = [
-                    ("developer", "Software developer", "Apps, APIs, debugging and tests"),
-                    ("designer", "Product designer", "UI craft, prototypes and web apps"),
-                    ("founder", "Founder or indie maker", "Shipping products end to end"),
-                    ("researcher", "Student or researcher", "Learning, writing and analysis"),
+                    ("developer", "Software developer", "Codebases, debugging, builds and CLI"),
+                    ("designer", "Product designer", "UI craft, interactive Folios and web apps"),
+                    ("founder", "Founder or indie maker", "Autonomous Crew agents shipping end to end"),
+                    ("researcher", "Student or researcher", "Deep analysis, docs, charts and memory"),
                 ];
                 let mut grid = div().w(px(WIDTH)).flex().flex_wrap().gap(px(8.));
                 for (i, (key, title, sub)) in roles.into_iter().enumerate() {
@@ -287,13 +308,7 @@ impl VouyApp {
                         .option_row(SharedString::from(format!("ob-role-{key}")), None, tr(title), Some(tr(sub)), on, false, cx)
                         .on_click(cx.listener(move |_, _, _, cx| {
                             let _ = crate::db::set_pref("profile_role", serde_json::json!(key));
-                            let path = crate::greet::memory_path();
-                            let existing = crate::greet::memory();
-                            let line = format!("- Role: {title}");
-                            if !existing.contains(&line) {
-                                let next = if existing.trim().is_empty() { format!("{line}\n") } else { format!("{}\n{line}\n", existing.trim_end()) };
-                                let _ = std::fs::write(path, next);
-                            }
+                            let _ = crate::memory::upsert_role(title);
                             cx.notify();
                         }));
                     grid = grid.child(div().w(px((WIDTH - 9.) / 2.)).child(rise(format!("ob-rl-{key}"), div().child(row), 0.1 + i as f32 * 0.04)));
@@ -322,7 +337,29 @@ impl VouyApp {
 
     fn sky_page(&self, step: usize, cx: &mut Context<Self>) -> AnyElement {
         let done = step == LAST;
-        let (title, sub) = if done { (tr("You're all set"), tr("Open a folder and ask for anything.")) } else { (tr("Welcome to Vouy"), tr("Ask for anything. Vouy writes the code.")) };
+        let (title, sub) = if done {
+            (tr("You're all set"), tr("Autonomous coding, 6-level Effort & Ultracode, Crew AI, Folios, Memory, and native CLI are ready."))
+        } else {
+            (tr("Welcome to Vouy"), tr("Autonomous AI engineering, Crew multi-agent workflows, interactive Folios, computer use, and native CLI."))
+        };
+        let caps_pills = div()
+            .pt(px(8.))
+            .max_w(px(540.))
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .gap(px(6.))
+            .children(["Autonomous Coding", "Effort & Ultracode", "Crew AI & Glide", "Interactive Folios", "Persistent Memory", "Native CLI"].into_iter().map(|cap| {
+                div()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded_full()
+                    .bg(rgba(0xffffffa8))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(INK))
+                    .child(tr(cap))
+            }));
         div()
             .relative()
             .size_full()
@@ -339,9 +376,10 @@ impl VouyApp {
                     .items_center()
                     .justify_center()
                     .gap(px(12.))
-                    .when(!done, |d| d.child(rise("ob-mark", div().pb(px(20.)).child(crate::ui::wordmark(52., rgb(INK).into())), 0.)))
+                    .when(!done, |d| d.child(rise("ob-mark", div().pb(px(16.)).child(crate::ui::wordmark(52., rgb(INK).into())), 0.)))
                     .child(rise(format!("ob-t-{step}"), div().text_size(px(44.)).font_weight(FontWeight::BOLD).text_color(rgb(INK)).child(title), 0.08))
-                    .child(rise(format!("ob-s-{step}"), div().text_size(px(17.)).text_color(rgb(INK_SOFT)).child(sub), 0.16))
+                    .child(rise(format!("ob-s-{step}"), div().max_w(px(560.)).text_center().text_size(px(16.)).text_color(rgb(INK_SOFT)).child(sub), 0.16))
+                    .child(rise(format!("ob-caps-{step}"), caps_pills, 0.2))
                     .child(rise(
                         format!("ob-b-{step}"),
                         div().pt(px(24.)).child(if done {
@@ -386,15 +424,18 @@ impl VouyApp {
             .child(glow_backdrop(&t))
             .child(
                 div()
+                    .id("ob-scroll")
                     .absolute()
-                    .top(px(64.))
+                    .top(px(56.))
                     .left_0()
                     .right_0()
-                    .bottom(px(110.))
+                    .bottom(px(108.))
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(30.))
+                    .gap(px(24.))
+                    .pb(px(16.))
                     .child(self.top_bar(step, cx))
                     .child(self.question(step, title, hint, cx))
                     .child(self.step_rows(step, cx)),
@@ -418,6 +459,7 @@ impl VouyApp {
         div()
             .relative()
             .size_full()
+            .when(cfg!(target_os = "linux"), |d| d.rounded(px(14.)).overflow_hidden())
             .font_family("Geist")
             .child(page)
             .child(div().absolute().top_0().left_0().right_0().h(px(44.)).map(crate::ui::window_drag))

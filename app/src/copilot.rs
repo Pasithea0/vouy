@@ -14,7 +14,7 @@ pub struct Device {
 }
 
 fn curl(args: &[&str], stdin: &str) -> Result<Value, String> {
-    let mut child = Command::new("curl")
+    let mut child = crate::engine::silent_cmd("curl")
         .args(["-sS", "--max-time", "30", "-H", "Accept: application/json", "-H", "User-Agent: Vouy"])
         .args(args)
         .stdin(Stdio::piped())

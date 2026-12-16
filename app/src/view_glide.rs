@@ -15,6 +15,7 @@ use crate::theme::Theme;
 use crate::ui::text_input::{InputEvent, TextInput};
 use crate::ui::{appear, button, icon, working_indicator};
 
+#[derive(Clone)]
 pub struct GlideTurn {
     pub user: bool,
     pub text: String,
@@ -137,7 +138,15 @@ fn extract_json_object(raw: &str) -> Option<Value> {
     serde_json::from_str::<Value>(&trimmed[start..=end]).ok().filter(|v| v.is_object())
 }
 
-fn fast_ollama_request(model_name: &str, system_prompt: &str, user_prompt: &str, thinking: bool) -> Option<String> {
+fn fast_ollama_request(model_name: &str, system_prompt: &str, user_prompt: &str, screen_path: Option<&str>, thinking: bool) -> Option<String> {
+    use base64::Engine as _;
+    let mut user_msg = json!({ "role": "user", "content": user_prompt });
+    if let Some(path) = screen_path
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        user_msg["images"] = json!([b64]);
+    }
     let body = json!({
         "model": model_name,
         "stream": false,
@@ -145,11 +154,11 @@ fn fast_ollama_request(model_name: &str, system_prompt: &str, user_prompt: &str,
         "options": { "num_predict": if thinking { 420 } else { 220 }, "temperature": 0.2 },
         "messages": [
             { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_prompt }
+            user_msg
         ]
     });
-    let out = std::process::Command::new("curl")
-        .args(["-sS", "--max-time", "12", "-X", "POST", "http://127.0.0.1:11434/api/chat", "-H", "Content-Type: application/json", "-d", &body.to_string()])
+    let out = crate::engine::silent_cmd("curl")
+        .args(["-sS", "--max-time", "18", "-X", "POST", "http://127.0.0.1:11434/api/chat", "-H", "Content-Type: application/json", "-d", &body.to_string()])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -160,33 +169,37 @@ fn fast_ollama_request(model_name: &str, system_prompt: &str, user_prompt: &str,
     if content.is_empty() { None } else { Some(content) }
 }
 
-fn run_glide_inference(model: &str, user_text: &str, screen_ctx: &str, screen_path: Option<&str>, thinking: bool) -> String {
+fn run_glide_inference(model: &str, history: &[GlideTurn], user_text: &str, screen_ctx: &str, screen_path: Option<&str>, thinking: bool) -> String {
     let mode_rule = if thinking {
         "Think carefully before acting, then reply with compact JSON"
     } else {
         "INSTANT MODE (zero thinking, respond immediately): reply ONLY with compact JSON"
     };
-    let os_label = if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
+    let os_label = if cfg!(target_os = "macos") { "macOS" } else if cfg!(target_os = "windows") { "Windows" } else { "Linux" };
     let system_prompt = format!(
-        "You are Glide, an ultra-fast {os_label} desktop copilot like OpenAI Sky. {mode_rule}: {{\"say\":\"1 short natural spoken sentence\",\"actions\":[...]}}. Available actions: {{\"op\":\"open_app\",\"app\":\"firefox\"}}, {{\"op\":\"open_url\",\"url\":\"https://...\"}}, {{\"op\":\"click\",\"x\":0.5,\"y\":0.5}}, {{\"op\":\"double_click\",\"x\":0.5,\"y\":0.5}}, {{\"op\":\"right_click\",\"x\":0.5,\"y\":0.5}}, {{\"op\":\"move\",\"x\":0.5,\"y\":0.5}}, {{\"op\":\"drag\",\"x1\":0.2,\"y1\":0.5,\"x2\":0.8,\"y2\":0.5}}, {{\"op\":\"scroll\",\"dy\":-300}}, {{\"op\":\"type\",\"text\":\"hello\"}}, {{\"op\":\"key\",\"combo\":\"Return\"}}, {{\"op\":\"annotate\",\"kind\":\"box|circle\",\"x\":0.5,\"y\":0.5,\"w\":0.15,\"h\":0.08,\"text\":\"Here\"}}. Use normalized 0..1 coordinates from screen elements when clicking. If no desktop action is needed, return \"actions\":[]. Never output markdown fences."
+        "You are Glide, an ultra-fast {os_label} desktop copilot. {mode_rule}: {{\"say\":\"1 short natural spoken sentence\",\"actions\":[...]}}. Available actions: {{\"op\":\"open_app\",\"app\":\"firefox\"}}, {{\"op\":\"open_url\",\"url\":\"https://...\"}}, {{\"op\":\"click\",\"x\":0.5,\"y\":0.5}}, {{\"op\":\"double_click\",\"x\":0.5,\"y\":0.5}}, {{\"op\":\"right_click\",\"x\":0.5,\"y\":0.5}}, {{\"op\":\"move\",\"x\":0.5,\"y\":0.5}}, {{\"op\":\"drag\",\"x\":0.2,\"y\":0.5,\"to_x\":0.8,\"to_y\":0.5}}, {{\"op\":\"scroll\",\"dy\":-300}}, {{\"op\":\"type\",\"text\":\"hello\"}}, {{\"op\":\"key\",\"combo\":\"Return\"}}, {{\"op\":\"annotate\",\"kind\":\"box|circle\",\"x\":0.5,\"y\":0.5,\"w\":0.15,\"h\":0.08,\"text\":\"Here\"}}. Use normalized 0..1 coordinates from the visible screen when clicking. If no desktop action is needed, return \"actions\":[]. Never output markdown fences."
     );
 
     let mut user_prompt = String::new();
-    if !screen_ctx.is_empty() {
-        user_prompt.push_str("Screen: ");
-        user_prompt.push_str(screen_ctx);
-        user_prompt.push('\n');
+    if !history.is_empty() {
+        user_prompt.push_str("Recent conversation:\n");
+        let start = history.len().saturating_sub(6);
+        for t in &history[start..] {
+            user_prompt.push_str(if t.user { "User: " } else { "Glide: " });
+            user_prompt.push_str(&t.text.chars().take(240).collect::<String>());
+            user_prompt.push('\n');
+        }
     }
-    if let Some(p) = screen_path {
-        user_prompt.push_str("Screen image: ");
-        user_prompt.push_str(p);
+    if !screen_ctx.is_empty() {
+        user_prompt.push_str("Screen elements: ");
+        user_prompt.push_str(screen_ctx);
         user_prompt.push('\n');
     }
     user_prompt.push_str("User: ");
     user_prompt.push_str(user_text);
 
-    if let Some(local) = model.strip_prefix("ollama/")
-        && let Some(fast) = fast_ollama_request(local, &system_prompt, &user_prompt, thinking)
+    if let Some(local) = model.strip_prefix("ollama/").or_else(|| model.strip_prefix("ollama-local/"))
+        && let Some(fast) = fast_ollama_request(local, &system_prompt, &user_prompt, screen_path, thinking)
     {
         return fast;
     }
@@ -194,8 +207,23 @@ fn run_glide_inference(model: &str, user_text: &str, screen_ctx: &str, screen_pa
     let internal_dir = crate::config::dir().join("internal/glide");
     let _ = std::fs::create_dir_all(&internal_dir);
     let combined = format!("{system_prompt}\n\n{user_prompt}");
-    let out = crate::engine::command()
-        .args(["ask", &combined])
+    let mut cmd = crate::engine::command();
+    cmd.args(["ask", "--no-save", "--effort", if thinking { "high" } else { "low" }]);
+    if !model.trim().is_empty() {
+        if let Some((prov, mid)) = model.split_once('/') {
+            cmd.args(["--provider", prov, "--model", mid]);
+        } else {
+            cmd.args(["--model", model]);
+        }
+    }
+    if let Some(p) = screen_path
+        && std::path::Path::new(p).is_file()
+    {
+        cmd.args(["--image", p]);
+    }
+    let out = cmd
+        .arg("--")
+        .arg(&combined)
         .current_dir(&internal_dir)
         .stdin(std::process::Stdio::null())
         .output();
@@ -262,7 +290,7 @@ fn capture_desktop_frame() -> Option<(Arc<gpui::Image>, String)> {
     let raw = dir.join("live-raw.png");
     let scaled = dir.join("live-frame.jpg");
     crate::computer::take_linux_screenshot(&raw).ok()?;
-    let resized = std::process::Command::new("ffmpeg")
+    let resized = crate::engine::silent_cmd("ffmpeg")
         .args(["-y", "-loglevel", "quiet", "-i"])
         .arg(&raw)
         .args(["-vf", "scale=900:-1", "-q:v", "4"])
@@ -784,12 +812,18 @@ impl VouyApp {
         #[cfg(target_os = "linux")]
         crate::linux_voice::stop_speaking();
         preview::voice_stop_speaking();
+        let prior_turns = self.glide.turns.clone();
         self.glide.turns.push(GlideTurn { user: true, text: text.clone() });
         self.glide.busy = true;
+        self.glide.voice_error = None;
         self.glide.req_gen = self.glide.req_gen.wrapping_add(1);
         let req_gen = self.glide.req_gen;
 
-        let model = self.glide.selected_model.clone();
+        let model = if self.glide.selected_model.trim().is_empty() {
+            self.config("model").map(|c| c.current.clone()).unwrap_or_default()
+        } else {
+            self.glide.selected_model.clone()
+        };
         let thinking = self.glide.thinking_mode;
         let screen_path = if self.glide.live { self.glide.screen_path.clone() } else { None };
 
@@ -798,7 +832,7 @@ impl VouyApp {
                 .background_executor()
                 .spawn(async move {
                     let ctx = preview::glide_screen_context();
-                    let raw = run_glide_inference(&model, &text, &ctx, screen_path.as_deref(), thinking);
+                    let raw = run_glide_inference(&model, &prior_turns, &text, &ctx, screen_path.as_deref(), thinking);
                     if let Some(obj) = extract_json_object(&raw) {
                         let say = obj
                             .get("say")
@@ -840,22 +874,41 @@ impl VouyApp {
                 .unwrap_or(false);
 
             if should_run && !actions.is_empty() {
-                cx.background_executor()
+                let action_err: Option<String> = cx
+                    .background_executor()
                     .spawn(async move {
+                        let mut first_err: Option<String> = None;
                         for act in actions {
                             #[cfg(target_os = "linux")]
                             {
-                                let _ = crate::computer::exec_glide_action(&act);
+                                if let Err(e) = crate::computer::exec_glide_action(&act) && first_err.is_none() {
+                                    first_err = Some(e);
+                                }
                                 std::thread::sleep(Duration::from_millis(50));
                             }
                             #[cfg(not(target_os = "linux"))]
-                            if let Ok(s) = serde_json::to_string(&act) {
-                                preview::glide_exec_action(&s);
-                                std::thread::sleep(Duration::from_millis(60));
+                            {
+                                if !crate::config::computer_use_enabled() {
+                                    first_err = Some("Computer use is disabled in Settings -> Agent & Runtime.".into());
+                                    break;
+                                }
+                                if let Ok(s) = serde_json::to_string(&act) {
+                                    if !preview::glide_exec_action(&s) && first_err.is_none() {
+                                        first_err = Some("Desktop action failed. Check Accessibility permissions.".into());
+                                    }
+                                    std::thread::sleep(Duration::from_millis(60));
+                                }
                             }
                         }
+                        first_err
                     })
                     .await;
+                if let Some(err) = action_err {
+                    let _ = this.update(cx, |app, cx| {
+                        app.glide.voice_error = Some(err);
+                        cx.notify();
+                    });
+                }
             }
         })
         .detach();
@@ -1050,6 +1103,65 @@ impl VouyApp {
             }
         }
 
+        if s.screen_denied {
+            feed_col = feed_col.child(
+                div()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(12.))
+                    .bg(t.field)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(div().text_size(px(12.5)).text_color(t.danger).child(tr("Screen recording permission is required for Watch screen.")))
+                    .child(button("glide-perm", tr("Open Settings"), false, cx).on_click(cx.listener(|this, _, _, cx| this.open_screen_recording_settings(cx)))),
+            );
+        }
+
+        if s.live
+            && let Some(frame) = s.screen_frame.clone()
+        {
+            feed_col = feed_col.child(
+                div()
+                    .w_full()
+                    .rounded(px(14.))
+                    .overflow_hidden()
+                    .bg(t.field)
+                    .border_1()
+                    .border_color(t.line_strong)
+                    .child(gpui::img(frame).w_full().max_h(px(220.)).object_fit(gpui::ObjectFit::Contain)),
+            );
+        }
+
+        if s.voice_live && (!s.live_transcript.is_empty() || s.voice_level > 0.01) {
+            let pct = (s.voice_level * 100.0).clamp(6.0, 100.0);
+            feed_col = feed_col.child(
+                div()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(12.))
+                    .bg(t.field)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(t.line_strong)
+                            .overflow_hidden()
+                            .child(div().h_full().w(gpui::relative(pct / 100.0)).bg(t.accent)),
+                    )
+                    .when(!s.live_transcript.is_empty(), |d| {
+                        d.child(div().text_size(px(12.5)).text_color(t.soft).child(s.live_transcript.clone()))
+                    }),
+            );
+        }
+
         if let Some(err) = s.voice_error.as_deref() {
             feed_col = feed_col.child(
                 div()
@@ -1131,6 +1243,25 @@ impl VouyApp {
                 }
             }));
 
+        let thinking_pill = div()
+            .id("glide-mode-toggle")
+            .h(px(28.))
+            .px(px(9.))
+            .rounded(px(9.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .cursor_pointer()
+            .bg(if s.thinking_mode { t.selected } else { t.hover })
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if s.thinking_mode { t.text } else { t.muted })
+            .child(if s.thinking_mode { tr("Thinking") } else { tr("Instant") })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.glide.thinking_mode = !this.glide.thinking_mode;
+                cx.notify();
+            }));
+
         let model_pick = self.model_selector(cx);
         let pill = div()
             .w_full()
@@ -1152,6 +1283,7 @@ impl VouyApp {
                     .text_size(px(14.))
                     .child(s.input.clone()),
             )
+            .child(thinking_pill)
             .children(model_pick)
             .child(send_btn);
 

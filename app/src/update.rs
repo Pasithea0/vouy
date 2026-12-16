@@ -76,7 +76,7 @@ pub fn auto() -> bool {
 }
 
 pub fn check() -> Result<Option<Release>, String> {
-    let out = Command::new("curl").args(["-fsSL", "--max-time", "20", &format!("{}/latest.json", site())]).stdin(Stdio::null()).stderr(Stdio::null()).output().map_err(|_| "Could not check for updates".to_string())?;
+    let out = crate::engine::silent_cmd("curl").args(["-fsSL", "--max-time", "20", &format!("{}/latest.json", site())]).stdin(Stdio::null()).stderr(Stdio::null()).output().map_err(|_| "Could not check for updates".to_string())?;
     if !out.status.success() {
         return Err("Could not check for updates".into());
     }
@@ -98,7 +98,7 @@ fn download(r: &Release) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let name = r.url.rsplit('/').next().filter(|n| !n.is_empty() && !n.contains("..")).unwrap_or("update");
     let file = dir.join(name);
-    let ok = Command::new("curl").args(["-fsSL", "--max-time", "900", "-o"]).arg(&file).arg(&r.url).stdin(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+    let ok = crate::engine::silent_cmd("curl").args(["-fsSL", "--max-time", "900", "-o"]).arg(&file).arg(&r.url).stdin(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
     if !ok {
         return Err("Could not download the update".into());
     }
@@ -153,7 +153,7 @@ pub fn install(r: &Release) -> Result<(), String> {
                 "$processId = [int]$args[0]\n$source = $args[1]\n$target = $args[2]\nwhile (Get-Process -Id $processId -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 200 }\n$new = \"$target.new\"\nCopy-Item -LiteralPath $source -Destination $new -Force\nMove-Item -LiteralPath $new -Destination $target -Force\nStart-Process -FilePath $target\n",
             )
             .map_err(|e| e.to_string())?;
-            Command::new("powershell.exe")
+            crate::engine::silent_cmd("powershell.exe")
                 .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
                 .arg(apply)
                 .arg(pid)

@@ -181,10 +181,10 @@ impl Rpc {
                 continue;
             }
             if msg["id"].as_u64() == Some(id) {
-                return if msg["error"].is_null() { Ok(msg["result"].clone()) } else { Err(msg["error"]["message"].as_str().unwrap_or("Engine error").to_string()) };
+                return if msg["error"].is_null() { Ok(msg["result"].clone()) } else { Err(msg["error"]["message"].as_str().unwrap_or("Request failed").to_string()) };
             }
         }
-        Err(tr("The engine stopped."))
+        Err(tr("Session ended unexpectedly."))
     }
 
     fn answer(&mut self, id: Value, method: &str, params: &Value) {
@@ -373,7 +373,7 @@ fn unit() -> String {
 }
 
 fn quiet(cmd: &str, args: &[&str]) -> bool {
-    std::process::Command::new(cmd).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    crate::engine::silent_cmd(cmd).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 fn launchctl(args: &[&str]) {

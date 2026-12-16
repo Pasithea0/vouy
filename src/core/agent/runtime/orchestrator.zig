@@ -94,6 +94,7 @@ const resend_strategy = @import("resend_strategy.zig");
 const output_limit = @import("output_limit.zig");
 const runtime_request_recovery = @import("request_recovery.zig");
 const response_language = @import("response_language.zig");
+const turn_router = @import("turn_router.zig");
 const tool_mcp_runtime = @import("../../tooling/tool_mcp_runtime.zig");
 
 const Allocator = std.mem.Allocator;
@@ -11076,6 +11077,17 @@ const ToolCallScope = struct {
     }
 };
 
+fn historyHasTools(history: []const types.HistoryTurn) bool {
+    for (history) |turn| {
+        switch (turn) {
+            .assistant => |entry| if (entry.execution.tool_steps.len > 0) return true,
+            .interrupted => |entry| if (entry.execution.tool_steps.len > 0) return true,
+            .compacted_summary => return true,
+        }
+    }
+    return false;
+}
+
 fn processQueuedPromptLoop(
     deps: *const AgentRuntimeDeps,
     semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
@@ -11339,13 +11351,27 @@ fn processQueuedPromptLoop(
         (try effort_anchor_state.sessionAnchor(arena, sentHistory(initial_job))) orelse asked
     else
         null;
+    const effort_tier = turn_router.EffortTier.parse(job.agent_settings.effort);
+    const effective_step_limit = effort_tier.effectiveStepLimit(config.agent_step_limit);
+    const trivial_turn_mode = !builtin.is_test and
+        job.agent_settings.first_call_tool_choice == .auto and
+        turn_router.classifyTurn(.{
+            .prompt = job.prompt,
+            .is_root_agent = config.origin == .root,
+            .history_has_tools = historyHasTools(job.history),
+            .has_images = job.images.len > 0,
+            .has_attached_files = !job.attached_files.isEmpty(),
+            .is_resumed = job.resumed.checkpoint != null,
+            .fast_path_enabled = turn_router.isTrivialFastPathEnvEnabled(),
+        }) == .trivial_chat;
+    var fixed_request_cache: turn_router.FixedRequestTokenCache = .{};
     var step: usize = 0;
     // Set when steering that came before the step's model replied joins the
     // step: the loop runs the step again with the steering, as a fresh first
     // attempt, and the step is not spent, nor does the host see a new one.
     // Steering after a reply starts the next step.
     var steering_joins_step = false;
-    agent_steps_loop: while (agent_steps.allowsStep(config.agent_step_limit, step)) : (step += @intFromBool(!steering_joins_step)) {
+    agent_steps_loop: while (agent_steps.allowsStep(effective_step_limit, step)) : (step += @intFromBool(!steering_joins_step)) {
         const joined_by_steering = steering_joins_step;
         steering_joins_step = false;
         // Each step is one reply, which the user's Stop hooks judge on its own. A steering or
@@ -11448,10 +11474,19 @@ fn processQueuedPromptLoop(
             };
         }
         var ephemeral_overlay: std.ArrayList(ChatMessage) = .empty;
-        try ephemeral_overlay.appendSlice(overlay_arena, runtime_context.messages());
+        if (!trivial_turn_mode) {
+            try ephemeral_overlay.appendSlice(overlay_arena, runtime_context.messages());
+            if (effort_tier.runtimeGuidance()) |guidance| {
+                try ephemeral_overlay.append(overlay_arena, .{ .role = .system, .content = guidance });
+            }
+        }
+        const active_stable_prefix: []const ChatMessage = if (trivial_turn_mode)
+            &.{.{ .role = .system, .content = turn_router.trivial_system_prompt }}
+        else
+            stable_prefix;
         var provider_prompt = try build_provider_prompt_with_response_language_control(
             overlay_arena,
-            stable_prefix,
+            active_stable_prefix,
             ephemeral_overlay.items,
             history_messages.items,
             current_user_effective,
@@ -11897,8 +11932,15 @@ fn processQueuedPromptLoop(
                 debug_trace.eventf("history", "assistant_tail_continued", step_ctx, "messages={d}", .{noted_messages.len});
             }
             last_gateway_message_count = gateway_instructions.items.len + request_messages.len;
-            var provider_opts = config.requestProviderOptions(try model_capabilities.resolveUltrafastProviderOptions(request_capabilities, job.provider, gateway_model, step_effort, attempt_fast_mode, job.agent_settings.ultrafast_mode), job.agent_settings.gatewayRouting(job.provider));
-            runtime_telemetry.traceGatewayProviderOptions(step_ctx, gateway_model, attempt_fast_mode, step_effort, provider_opts);
+            const effective_step_effort = if (trivial_turn_mode and effort_tier == .auto)
+                turn_router.lowestEffortForTrivial(request_capabilities)
+            else
+                step_effort;
+            var provider_opts = config.requestProviderOptions(try model_capabilities.resolveUltrafastProviderOptions(request_capabilities, job.provider, gateway_model, effective_step_effort, attempt_fast_mode, job.agent_settings.ultrafast_mode), job.agent_settings.gatewayRouting(job.provider));
+            if (!turn_router.isPromptCachingEnvEnabled() or trivial_turn_mode) {
+                provider_opts.prompt_caching = false;
+            }
+            runtime_telemetry.traceGatewayProviderOptions(step_ctx, gateway_model, attempt_fast_mode, effective_step_effort, provider_opts);
             // An effort the model does not list runs at the level it fits to
             // (`model_capabilities.effectiveEffort`), or names none when
             // nothing fits, and no turn prints a notice about it
@@ -11949,18 +11991,28 @@ fn processQueuedPromptLoop(
             var sent_effort_labels_buffer: [256]u8 = undefined;
             var sent_effort_labels: std.Io.Writer = .fixed(&sent_effort_labels_buffer);
             const sent_effort_updates = model_capabilities.sentEffortUpdates(provider_opts, request_messages, &sent_effort_labels);
-            const tool_choice: types.ToolChoice = if (recovery_strategy == .reconcile_tool)
+            const tool_choice: types.ToolChoice = if (trivial_turn_mode or recovery_strategy == .reconcile_tool)
                 .none
             else if (configured_first_tool_choice_pending and vision_mode != .required)
                 job.agent_settings.first_call_tool_choice
             else
                 .auto;
+            const base_output_tokens = stepOutputTokens(request_capabilities, cut_reply_output_tokens);
+            const request_max_output_tokens = if (trivial_turn_mode)
+                if (base_output_tokens) |limit| @min(limit, turn_router.trivial_max_output_tokens) else turn_router.trivial_max_output_tokens
+            else
+                base_output_tokens;
             var request_data = agent_stream_provider.RequestData{
                 .model = gateway_model,
                 .instructions = gateway_instructions.items,
                 .messages = request_messages,
                 .current_turn_messages = within_turn_suffix.items,
-                .tools = .{
+                .tools = if (trivial_turn_mode) .{
+                    .registry = deps.tool_registry,
+                    .advertised_names = &.{},
+                    .advertised_functions = &.{},
+                    .selected_dynamic = &.{},
+                } else .{
                     .registry = deps.tool_registry,
                     .advertised_names = config.advertised_tool_names,
                     .advertised_functions = config.advertised_functions,
@@ -11969,7 +12021,7 @@ fn processQueuedPromptLoop(
                 .tool_choice = tool_choice,
                 .vision_mode = vision_mode,
                 .provider_options = provider_opts,
-                .max_output_tokens = stepOutputTokens(request_capabilities, cut_reply_output_tokens),
+                .max_output_tokens = request_max_output_tokens,
                 .budget = .{ .cancel_flag = config.cancel_flag },
             };
             // What this conversation learned for this provider and model.
@@ -12040,17 +12092,27 @@ fn processQueuedPromptLoop(
                 const has_new_compactable_context = !just_rebuilt_request;
                 const overflow_pending = context_overflow_recovery == .pending;
                 // The same request without the conversation, measured the same
-                // way: the part compaction cannot shrink.
-                var fixed_request = request_data;
-                fixed_request.messages = &.{};
-                agent.storeRequestFixedTokens(attempt_route, if (deps.agent_stream_provider.buildRequest(overlay_arena, fixed_request) catch |err| {
-                    if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) continue;
-                    return err;
-                }) |fixed_body| fixed: {
-                    const measured = try runtime_prompt_context.measureProviderRequest(std.heap.c_allocator, fixed_body, fixed_request);
-                    const fixed = if (applicable_calibration) |calibration| runtime_prompt_context.calibrateProviderRequest(measured, calibration) else measured;
-                    break :fixed fixed.estimated_input_tokens;
-                } else null);
+                // way: the part compaction cannot shrink. Cached across steps
+                // when route, instructions, and advertised tool count match.
+                const fixed_tool_count = request_data.tools.advertised_names.len +
+                    request_data.tools.advertised_functions.len +
+                    request_data.tools.selected_dynamic.len;
+                if (fixed_request_cache.get(attempt_route, request_data.instructions, fixed_tool_count)) |cached_fixed| {
+                    agent.storeRequestFixedTokens(attempt_route, cached_fixed);
+                } else {
+                    var fixed_request = request_data;
+                    fixed_request.messages = &.{};
+                    const computed_fixed = if (deps.agent_stream_provider.buildRequest(overlay_arena, fixed_request) catch |err| {
+                        if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) continue;
+                        return err;
+                    }) |fixed_body| fixed: {
+                        const measured = try runtime_prompt_context.measureProviderRequest(std.heap.c_allocator, fixed_body, fixed_request);
+                        const fixed = if (applicable_calibration) |calibration| runtime_prompt_context.calibrateProviderRequest(measured, calibration) else measured;
+                        break :fixed fixed.estimated_input_tokens;
+                    } else null;
+                    fixed_request_cache.put(attempt_route, request_data.instructions, fixed_tool_count, computed_fixed);
+                    agent.storeRequestFixedTokens(attempt_route, computed_fixed);
+                }
                 var size = compactionSize(agent, request_capabilities, job.agent_settings.auto_compact_percent, job.provider, gateway_model);
                 size.request_tokens = request_cost.estimated_input_tokens;
                 size.overflow = overflow_pending;
@@ -12774,25 +12836,27 @@ fn processQueuedPromptLoop(
                 if (deps.record_usage) |record| record(deps.ctx, completion.usage) catch |err| {
                     debug_trace.logf("agent", "event=usage_not_saved err={s}", .{@errorName(err)});
                 };
-                armCacheWarming(deps, .{
-                    .candidate = .{
-                        .gateway_with_direct_credential = job.provider == .gateway and
-                            job.credential_source != .host_managed and active_api_key.len > 0,
-                        .model = gateway_model,
-                        .prompt_caching = request_data.provider_options.prompt_caching,
-                        .reasoning = request_data.provider_options.reasoning != null,
-                        .model_has_efforts = request_capabilities.reasoning_efforts.len > 0,
-                    },
-                    .provider = deps.agent_stream_provider,
-                    .body = prepared_request_body,
-                    .session_id = lifecycle.scope.session_id,
-                    .agent_trace = lifecycle.agentTrace(),
-                    .api_key = active_api_key,
-                    .credential_source = job.credential_source,
-                    .account_id = job.account_id,
-                    .gateway_team = job.gateway_team,
-                    .started_ms = request_started_ms,
-                });
+                if (!trivial_turn_mode and turn_router.isCacheWarmingEnvEnabled()) {
+                    armCacheWarming(deps, .{
+                        .candidate = .{
+                            .gateway_with_direct_credential = job.provider == .gateway and
+                                job.credential_source != .host_managed and active_api_key.len > 0,
+                            .model = gateway_model,
+                            .prompt_caching = request_data.provider_options.prompt_caching,
+                            .reasoning = request_data.provider_options.reasoning != null,
+                            .model_has_efforts = request_capabilities.reasoning_efforts.len > 0,
+                        },
+                        .provider = deps.agent_stream_provider,
+                        .body = prepared_request_body,
+                        .session_id = lifecycle.scope.session_id,
+                        .agent_trace = lifecycle.agentTrace(),
+                        .api_key = active_api_key,
+                        .credential_source = job.credential_source,
+                        .account_id = job.account_id,
+                        .gateway_team = job.gateway_team,
+                        .started_ms = request_started_ms,
+                    });
+                }
                 // The completion buffer is step-scoped, so no cross-step
                 // dedupe: each completion reports its serving provider once.
                 // The push_event callback takes ownership of the payload on

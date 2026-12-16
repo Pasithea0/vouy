@@ -660,7 +660,7 @@ fn import_skill(input: &str) -> Result<String, String> {
     if dest.exists() {
         return Err(crate::tf!("A skill named {name} is already installed", name = name));
     }
-    let out = std::process::Command::new("git").args(["clone", "--depth", "1", "--quiet", &url]).arg(&dest).output().map_err(|e| e.to_string())?;
+    let out = crate::engine::silent_cmd("git").args(["clone", "--depth", "1", "--quiet", &url]).arg(&dest).output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         let _ = std::fs::remove_dir_all(&dest);
         let err = String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or_default().to_string();

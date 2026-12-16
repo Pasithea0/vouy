@@ -31,10 +31,13 @@ mod crew;
 mod db;
 mod engine;
 mod i18n;
+mod import;
 mod imessage_bridge;
 #[cfg(target_os = "linux")]
 mod linux_voice;
 mod markdown;
+mod memory;
+mod multimodal;
 mod oauth;
 mod preview;
 mod remote_server;
@@ -83,6 +86,89 @@ fn main() {
                 Err(e) => {
                     eprintln!("{e}");
                     std::process::exit(1)
+                }
+            }
+        }
+        Some("import") => {
+            db::init();
+            let which = args.get(2).map(String::as_str).unwrap_or("scan");
+            match which {
+                "scan" | "list" => {
+                    let scans = import::scan_all();
+                    for s in scans {
+                        println!("{:<14} projects={:<3} sessions={}", s.label, s.projects, s.sessions);
+                    }
+                    std::process::exit(0);
+                }
+                "all" => match import::import_all() {
+                    Ok(r) => {
+                        println!("Imported {} session(s) and {} project(s) ({} already existed).", r.imported_sessions, r.imported_projects, r.skipped_existing);
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                },
+                other => {
+                    if let Some(src) = import::Source::parse(other) {
+                        match import::import_source(src) {
+                            Ok(r) => {
+                                println!("Imported from {}: {} session(s), {} project(s) ({} already existed).", src.label(), r.imported_sessions, r.imported_projects, r.skipped_existing);
+                                std::process::exit(0);
+                            }
+                            Err(e) => {
+                                eprintln!("{e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    } else {
+                        println!("Usage: vouy import <scan|all|claude|codex|opencode|antigravity|gemini|cursor|aider|continue>");
+                        std::process::exit(0);
+                    }
+                }
+            }
+        }
+        Some("memory") => {
+            db::init();
+            let sub = args.get(2).map(String::as_str).unwrap_or("list");
+            let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+            let payload = match sub {
+                "list" | "ls" => serde_json::json!({"action": "list", "scope": args.get(3).map(String::as_str).unwrap_or("all")}),
+                "search" => serde_json::json!({"action": "search", "query": args.iter().skip(3).cloned().collect::<Vec<_>>().join(" ")}),
+                "add" => {
+                    let mut scope = "global";
+                    let mut words = Vec::new();
+                    let mut i = 3;
+                    while i < args.len() {
+                        if args[i] == "--project" {
+                            scope = "project";
+                        } else if args[i] == "--global" {
+                            scope = "global";
+                        } else {
+                            words.push(args[i].clone());
+                        }
+                        i += 1;
+                    }
+                    serde_json::json!({"action": "add", "scope": scope, "content": words.join(" ")})
+                }
+                "rm" | "delete" => {
+                    let id = args.get(3).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+                    serde_json::json!({"action": "delete", "id": id})
+                }
+                _ => {
+                    println!("Usage: vouy memory <list|search <query>|add [--project|--global] <note>|rm <id>>");
+                    std::process::exit(0);
+                }
+            };
+            match memory::run_tool(&payload, &cwd) {
+                Ok(out) => {
+                    println!("{out}");
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
                 }
             }
         }

@@ -39,7 +39,8 @@ pub struct Summary {
 pub fn rate_per_m(provider: &str, model: &str) -> (f64, f64) {
     let p = provider.to_ascii_lowercase();
     let m = model.to_ascii_lowercase();
-    if matches!(p.as_str(), "ollama" | "lmstudio" | "apple" | "apple-intelligence" | "local")
+    if matches!(p.as_str(), "ollama" | "ollama-local" | "lmstudio" | "lm-studio" | "apple" | "apple-intelligence" | "local")
+        || p.starts_with("ollama")
         || m.ends_with(":free")
         || m.contains("apple")
     {
@@ -207,6 +208,7 @@ mod tests {
     #[test]
     fn estimates_and_formats_cost() {
         assert_eq!(estimate_cost("ollama", "qwen2.5-coder:32b", 100_000, 10_000), 0.0);
+        assert_eq!(estimate_cost("ollama-local", "qwen2.5-coder:32b", 100_000, 10_000), 0.0);
         assert_eq!(usd(0.0), "$0");
         assert_eq!(usd(0.002), "<$0.01");
         let c = estimate_cost("anthropic", "claude-sonnet-4", 1_000_000, 100_000);

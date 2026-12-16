@@ -113,7 +113,13 @@ impl<'a> Builder<'a> {
         let st = self.cur();
         let heading = self.heading.is_some();
         let t = self.t;
-        let weight = if heading { FontWeight::MEDIUM } else if st.bold { FontWeight::NORMAL } else { FontWeight::LIGHT };
+        let weight = if heading {
+            FontWeight::SEMIBOLD
+        } else if st.bold {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        };
         let color: Hsla = if st.link { t.link } else if st.muted { t.muted } else { t.text };
         let mapped;
         let s = if st.sup || st.sub {

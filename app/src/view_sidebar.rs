@@ -299,6 +299,7 @@ impl VouyApp {
             (Section::General, "s-general", "s-general", "General"),
             (Section::Appearance, "s-appearance", "s-appearance", "Appearance"),
             (Section::Memory, "s-memory", "book", "Memory"),
+            (Section::Import, "s-import", "download", "Import"),
             (Section::Shortcuts, "s-shortcuts", "s-shortcuts", "Shortcuts"),
         ];
         if prefs_items.iter().any(|(_, _, _, l)| matches(l)) {
@@ -662,6 +663,22 @@ impl VouyApp {
         let has_preview = self.session().and_then(|s| s.detect_preview_url()).is_some();
         let rounded = crate::theme::rounded_canvas();
         let top_h = if rounded { 38. } else { 50. };
+        let in_special_view = self.settings_open || self.tides.open || self.crew.open || self.glide.open;
+        let show_thread = !in_special_view && !self.is_empty_thread();
+        let task_running = show_thread && self.session().is_some_and(|s| s.running);
+        let mut solid = t.canvas;
+        solid.a = 0.96;
+        let mut clear = t.canvas;
+        clear.a = 0.0;
+        let active_shade = if task_running {
+            let mut tint = t.accent;
+            tint.a = if t.is_dark() { 0.08 } else { 0.055 };
+            Some(gpui::linear_gradient(180., gpui::linear_color_stop(tint, 0.), gpui::linear_color_stop(clear, 1.)))
+        } else if show_thread {
+            Some(gpui::linear_gradient(180., gpui::linear_color_stop(solid, 0.), gpui::linear_color_stop(clear, 1.)))
+        } else {
+            None
+        };
         div()
             .h(px(top_h))
             .flex_none()
@@ -669,6 +686,7 @@ impl VouyApp {
             .items_center()
             .gap(px(2.))
             .px(px(12.))
+            .when_some(active_shade, |d, bg| d.bg(bg))
             .map(crate::ui::window_drag)
             .when(!self.sidebar, |d| {
                 let left_pad = if cfg!(target_os = "macos") { if rounded { 88. } else { 94. } } else { 12. };
@@ -678,7 +696,7 @@ impl VouyApp {
                     .child(icon_button("new2", "compose", 17., cx, cx.listener(|this, _, _, cx| this.new_thread(cx))))
                     .child(self.nav_arrows(cx))
             })
-            .when(!self.settings_open && !self.is_empty_thread(), |d| {
+            .when(show_thread, |d| {
                 let title = self.title();
                 d.child(
                     div().flex_1().min_w_0().overflow_hidden().pr(px(8.)).child(crate::ui::appear(
@@ -690,6 +708,7 @@ impl VouyApp {
                             .flex()
                             .items_center()
                             .gap(px(7.))
+                            .when(task_running, |r| r.child(crate::ui::spinner("hdr-run-spin", 13., t.accent)))
                             .child({
                                 let cwd = self.cwd.clone();
                                 div()
@@ -711,12 +730,12 @@ impl VouyApp {
                     )),
                 )
             })
-            .when(self.settings_open || self.is_empty_thread(), |d| d.child(div().flex_1()))
-            .when(!self.settings_open && !self.is_empty_thread(), |d| {
+            .when(!show_thread, |d| d.child(div().flex_1()))
+            .when(show_thread, |d| {
                 let id = self.active.clone().unwrap_or_default();
                 d.child(icon_button("tb-fork", "fork", 16.5, cx, cx.listener(move |this, _, _, cx| this.fork_thread(id.clone(), cx))))
             })
-            .when(!self.settings_open && has_preview, |d| {
+            .when(!in_special_view && has_preview, |d| {
                 d.child(
                     div()
                         .id("tb-preview")

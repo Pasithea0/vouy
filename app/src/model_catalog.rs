@@ -20,7 +20,7 @@ fn is_local(url: &str) -> bool {
 }
 
 fn get(url: &str, key: Option<&str>) -> Option<Value> {
-    let mut child = Command::new("curl")
+    let mut child = crate::engine::silent_cmd("curl")
         .args(["-s", "-f", "-m", "6", "-H", "@-", url])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -86,7 +86,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-ctrl-right", SelectWordRight, Some("TextInput")),
         KeyBinding::new("cmd-left", Home, Some("TextInput")),
         KeyBinding::new("cmd-right", End, Some("TextInput")),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("ctrl-a", Home, Some("TextInput")),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("ctrl-e", End, Some("TextInput")),
         KeyBinding::new("up", Home, Some("TextInput")),
         KeyBinding::new("down", End, Some("TextInput")),
@@ -134,7 +136,6 @@ impl TextInput {
         let end = self.content.len();
         self.selected_range = end..end;
         self.marked_range = None;
-        cx.emit(InputEvent::Changed);
         cx.emit(InputEvent::Changed);
         cx.notify();
     }

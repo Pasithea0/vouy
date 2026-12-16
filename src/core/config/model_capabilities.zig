@@ -435,11 +435,16 @@ pub fn reasoningEffortSupported(capabilities: Capabilities, effort: types.Reason
 
 /// Effort names from least to most reasoning. They place a level a model
 /// does not list next to the ones it does; they are never sent on their own.
-const effort_ladder = [_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+const effort_ladder = [_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultracode" };
 
 fn ladderRank(effort: types.ReasoningEffort) ?usize {
+    const label = effort.label();
+    if (std.ascii.eqlIgnoreCase(label, "extra")) {
+        // Vouy's "extra" tier aligns with provider "xhigh".
+        return 5;
+    }
     for (effort_ladder, 0..) |name, rank| {
-        if (std.mem.eql(u8, name, effort.label())) return rank;
+        if (std.ascii.eqlIgnoreCase(name, label)) return rank;
     }
     return null;
 }

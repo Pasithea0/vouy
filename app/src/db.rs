@@ -7,7 +7,20 @@ use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
-const LATEST: i64 = 2;
+const LATEST: i64 = 3;
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct MemoryRow {
+    pub id: i64,
+    pub scope: String,
+    pub project_path: String,
+    pub category: String,
+    pub content: String,
+    pub tags: String,
+    pub enabled: bool,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct ThreadRow {
@@ -64,6 +77,20 @@ fn migrate(conn: &Connection, legacy: Option<&Path>) -> rusqlite::Result<()> {
                     import_legacy(&tx, path)?;
                 }
             }
+            3 => tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS memories(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope TEXT NOT NULL DEFAULT 'global',
+                    project_path TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT 'note',
+                    content TEXT NOT NULL,
+                    tags TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_ms INTEGER NOT NULL DEFAULT 0,
+                    updated_ms INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS memories_scope_project ON memories(scope, project_path);",
+            )?,
             _ => {}
         }
         tx.execute("DELETE FROM schema_version", [])?;
@@ -240,6 +267,94 @@ impl Store {
         }
         Ok(())
     }
+
+    pub fn list_memories(&self) -> Vec<MemoryRow> {
+        let conn = lock(&self.conn);
+        let Ok(mut st) = conn.prepare(
+            "SELECT id, scope, project_path, category, content, tags, enabled, created_ms, updated_ms FROM memories ORDER BY updated_ms DESC, id DESC",
+        ) else {
+            return vec![];
+        };
+        st.query_map([], |r| {
+            Ok(MemoryRow {
+                id: r.get(0)?,
+                scope: r.get(1)?,
+                project_path: r.get(2)?,
+                category: r.get(3)?,
+                content: r.get(4)?,
+                tags: r.get(5)?,
+                enabled: r.get::<_, i64>(6)? != 0,
+                created_ms: r.get::<_, i64>(7)? as u64,
+                updated_ms: r.get::<_, i64>(8)? as u64,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn add_memory(&self, scope: &str, project_path: &str, category: &str, content: &str, tags: &str) -> Result<MemoryRow, String> {
+        let now = now_ms();
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT INTO memories(scope, project_path, category, content, tags, enabled, created_ms, updated_ms) VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)",
+            params![scope, project_path, category, content, tags, now as i64, now as i64],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = conn.last_insert_rowid();
+        Ok(MemoryRow {
+            id,
+            scope: scope.to_string(),
+            project_path: project_path.to_string(),
+            category: category.to_string(),
+            content: content.to_string(),
+            tags: tags.to_string(),
+            enabled: true,
+            created_ms: now,
+            updated_ms: now,
+        })
+    }
+
+    pub fn update_memory(&self, id: i64, content: &str, category: Option<&str>, tags: Option<&str>) -> Result<(), String> {
+        let now = now_ms();
+        let conn = lock(&self.conn);
+        match (category, tags) {
+            (Some(c), Some(t)) => conn.execute(
+                "UPDATE memories SET content=?1, category=?2, tags=?3, updated_ms=?4 WHERE id=?5",
+                params![content, c, t, now as i64, id],
+            ),
+            (Some(c), None) => conn.execute(
+                "UPDATE memories SET content=?1, category=?2, updated_ms=?3 WHERE id=?4",
+                params![content, c, now as i64, id],
+            ),
+            (None, Some(t)) => conn.execute(
+                "UPDATE memories SET content=?1, tags=?2, updated_ms=?3 WHERE id=?4",
+                params![content, t, now as i64, id],
+            ),
+            (None, None) => conn.execute(
+                "UPDATE memories SET content=?1, updated_ms=?2 WHERE id=?3",
+                params![content, now as i64, id],
+            ),
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_memory_enabled(&self, id: i64, enabled: bool) -> Result<(), String> {
+        lock(&self.conn)
+            .execute(
+                "UPDATE memories SET enabled=?1, updated_ms=?2 WHERE id=?3",
+                params![enabled as i64, now_ms() as i64, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_memory(&self, id: i64) -> Result<(), String> {
+        lock(&self.conn)
+            .execute("DELETE FROM memories WHERE id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 static STORE: OnceLock<Store> = OnceLock::new();
@@ -293,6 +408,26 @@ pub fn draft(cwd: &str) -> Option<String> {
 
 pub fn set_draft(cwd: &str, text: &str) -> Result<(), String> {
     store().set_draft(cwd, text)
+}
+
+pub fn list_memories() -> Vec<MemoryRow> {
+    store().list_memories()
+}
+
+pub fn add_memory(scope: &str, project_path: &str, category: &str, content: &str, tags: &str) -> Result<MemoryRow, String> {
+    store().add_memory(scope, project_path, category, content, tags)
+}
+
+pub fn update_memory(id: i64, content: &str, category: Option<&str>, tags: Option<&str>) -> Result<(), String> {
+    store().update_memory(id, content, category, tags)
+}
+
+pub fn set_memory_enabled(id: i64, enabled: bool) -> Result<(), String> {
+    store().set_memory_enabled(id, enabled)
+}
+
+pub fn delete_memory(id: i64) -> Result<(), String> {
+    store().delete_memory(id)
 }
 
 #[cfg(test)]

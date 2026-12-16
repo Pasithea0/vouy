@@ -55,6 +55,14 @@ summary span{color:var(--soft);font-size:14px;font-weight:500;letter-spacing:0}
 .copy{flex:none;border:0;background:var(--ink);color:var(--ground);padding:9px 14px;font:600 13px/1 Geist,system-ui,sans-serif;cursor:pointer;transition:opacity .15s var(--ease)}
 .copy:hover{opacity:.84}
 .cmd-note{margin:0;color:var(--soft);font-size:14px}
+.cli-tabs{display:flex;gap:4px;margin-bottom:2px}
+.cli-tab{border:0;background:transparent;color:var(--soft);padding:7px 12px;font:600 13px/1 Geist,system-ui,sans-serif;cursor:pointer;transition:background-color .14s linear,color .14s linear}
+.cli-tab:hover{background:var(--hover);color:var(--ink)}
+.cli-tab[aria-selected=true]{background:var(--ink);color:var(--ground)}
+.cli-examples{display:grid;gap:8px;margin-top:8px;padding-top:14px;border-top:1px solid light-dark(#d4d0c4,#2b2a27)}
+.cli-ex{display:flex;align-items:baseline;justify-content:space-between;gap:12px;font-size:13px}
+.cli-ex code{font:400 12.5px/1.45 GeistMono,monospace;color:var(--ink)}
+.cli-ex span{color:var(--soft);text-align:right}
 footer{margin-top:72px;color:var(--soft);font-size:14px}
 footer a{margin-inline-end:20px}
 @media(max-width:860px){.grid,.server{grid-template-columns:1fr;gap:32px}.best{position:static}}
@@ -82,6 +90,31 @@ footer a{margin-inline-end:20px}
     </section>
     <section class="list" id="list" aria-label="All downloads"></section>
   </div>
+  <section class="server" id="cli" aria-labelledby="cli-title">
+    <div>
+      <h2 id="cli-title">Vouy CLI</h2>
+      <p>Run the full native Zig agent engine directly in your terminal across Linux, macOS, and Windows—with interactive sessions, 6-level Effort &amp; Ultracode, Crew workflows, persistent memory, and resumable tasks.</p>
+    </div>
+    <div class="cmd-box">
+      <div class="cli-tabs" role="tablist" aria-label="CLI platform">
+        <button class="cli-tab" type="button" role="tab" data-cli-os="unix" aria-selected="true">Linux / macOS</button>
+        <button class="cli-tab" type="button" role="tab" data-cli-os="win" aria-selected="false">Windows PowerShell</button>
+      </div>
+      <div class="cmd-row">
+        <code class="cmd" id="cli-cmd">curl -fsSL https://agents.vo.uy/install | sh -s -- --cli</code>
+        <button class="copy" id="copy-cli" type="button">Copy</button>
+      </div>
+      <p class="cmd-note" id="cli-note">Verifies SHA-256 checksums and installs <code>vouy</code> to <code>~/.local/bin/vouy</code>.</p>
+      <div class="cli-examples">
+        <div class="cli-ex"><code>vouy login</code><span>Authenticate with your provider</span></div>
+        <div class="cli-ex"><code>vouy --effort ultracode</code><span>Start an interactive autonomous session</span></div>
+        <div class="cli-ex"><code>vouy ask --effort high "Fix failing tests"</code><span>Stream a single engineering task</span></div>
+        <div class="cli-ex"><code>vouy crew list &amp;&amp; vouy crew send qa-mate "Audit API"</code><span>Collaborate with Crew agents</span></div>
+        <div class="cli-ex"><code>vouy session resume last</code><span>Recover &amp; continue a persistent session</span></div>
+        <div class="cli-ex"><code>vouy --version &amp;&amp; vouy upgrade</code><span>Check version or update in place</span></div>
+      </div>
+    </div>
+  </section>
   <section class="server" aria-labelledby="server-title">
     <div>
       <h2 id="server-title">Run on a server</h2>
@@ -139,6 +172,19 @@ function render(data){
 render(fallback);
 fetch(`${base}/latest.json`).then(r=>r.ok?r.json():null).then(d=>{if(d&&d.version)render(d)}).catch(()=>{});
 document.querySelector("#copy-server").addEventListener("click",e=>{navigator.clipboard?.writeText(document.querySelector("#server-cmd").textContent);e.target.textContent="Copied";setTimeout(()=>e.target.textContent="Copy",1600)});
+const cliSpecs={
+  unix:{cmd:"curl -fsSL https://agents.vo.uy/install | sh -s -- --cli",note:"Verifies SHA-256 checksums and installs <code>vouy</code> to <code>~/.local/bin/vouy</code>."},
+  win:{cmd:"irm https://agents.vo.uy/install.ps1 | iex",note:"Verifies SHA-256 checksums, installs <code>vouy.exe</code> to <code>%LOCALAPPDATA%\\Programs\\vouy\\bin</code>, and updates User PATH."}
+};
+function setCliOs(key){
+  const spec=cliSpecs[key]||cliSpecs.unix;
+  document.querySelector("#cli-cmd").textContent=spec.cmd;
+  document.querySelector("#cli-note").innerHTML=spec.note;
+  for(const b of document.querySelectorAll(".cli-tab"))b.setAttribute("aria-selected",b.dataset.cliOs===key?"true":"false");
+}
+setCliOs(detect()==="win"?"win":"unix");
+for(const b of document.querySelectorAll(".cli-tab"))b.addEventListener("click",()=>setCliOs(b.dataset.cliOs));
+document.querySelector("#copy-cli").addEventListener("click",e=>{navigator.clipboard?.writeText(document.querySelector("#cli-cmd").textContent);e.target.textContent="Copied";setTimeout(()=>e.target.textContent="Copy",1600)});
 </script>
 </body>
 </html>

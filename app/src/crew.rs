@@ -1,8 +1,11 @@
 #![allow(dead_code)]
 
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -37,6 +40,27 @@ pub struct CrewMessage {
 }
 
 static CREW_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static ACTIVE_DELEGATIONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn active_delegations() -> &'static Mutex<HashSet<String>> {
+    ACTIVE_DELEGATIONS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CrewStreamEvent {
+    Status(String),
+    TextDelta(String),
+    ThoughtDelta(String),
+    ToolStart { name: String, detail: String },
+    ToolDone { name: String, ok: bool },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BotTurnResult {
+    pub text: String,
+    pub tools_used: Vec<String>,
+    pub cancelled: bool,
+}
 
 fn file_lock() -> &'static Mutex<()> {
     CREW_LOCK.get_or_init(|| Mutex::new(()))
@@ -500,60 +524,431 @@ fn resolve_bot_cwd(bot: &BotProfile, default_cwd: &str) -> Result<PathBuf, Strin
     Ok(dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
 }
 
-fn build_bot_prompt(bot: &BotProfile, user_text: &str) -> String {
+fn checkpoint_path(bot_id: &str) -> PathBuf {
+    crate::config::dir().join("crew").join("checkpoints").join(format!("{}.json", safe_id(bot_id)))
+}
+
+pub fn save_checkpoint(bot_id: &str, task: &str, status: &str, partial: &str) {
+    let path = checkpoint_path(bot_id);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = json!({
+        "bot_id": bot_id,
+        "task": task,
+        "status": status,
+        "partial": partial,
+        "updated_ms": now_ms(),
+    });
+    let _ = std::fs::write(path, serde_json::to_string_pretty(&payload).unwrap_or_default());
+}
+
+pub fn clear_checkpoint(bot_id: &str) {
+    let _ = std::fs::remove_file(checkpoint_path(bot_id));
+}
+
+pub fn load_checkpoint(bot_id: &str) -> Option<Value> {
+    let raw = std::fs::read_to_string(checkpoint_path(bot_id)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn max_concurrent_agents() -> usize {
+    crate::db::pref("max_concurrent_agents")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(4)
+        .clamp(1, 12) as usize
+}
+
+fn format_recent_history(bot_id: &str, bots: &[BotProfile], max_turns: usize) -> String {
+    let msgs = load_messages(bot_id);
+    if msgs.is_empty() {
+        return String::new();
+    }
+    let start = msgs.len().saturating_sub(max_turns);
+    let mut out = String::from("Recent conversation context:\n");
+    for m in &msgs[start..] {
+        let speaker = match m.from_bot.as_deref() {
+            None => "User".to_string(),
+            Some(id) => bots.iter().find(|b| b.id == id).map(|b| b.name.clone()).unwrap_or_else(|| id.to_string()),
+        };
+        let snippet: String = m.text.trim().chars().take(600).collect();
+        out.push_str(&format!("- {speaker}: {snippet}\n"));
+    }
+    out
+}
+
+fn build_bot_prompt(bot: &BotProfile, user_text: &str, all_bots: &[BotProfile], attachments: &[String]) -> String {
     let scope = match bot.instance_id.as_deref().filter(|s| !s.is_empty()) {
-        Some(inst) => format!("You are running in hosted remote instance {inst}."),
-        None => "You are running locally in the user's Vouy workspace.".to_string(),
+        Some(inst) => format!("Assigned remote context: {inst}."),
+        None => "Running in local Vouy workspace.".to_string(),
     };
-    let instant_on = crate::db::pref("instant_mode").and_then(|v| v.as_bool()).unwrap_or(false);
-    let mode = if instant_on || !bot.thinking {
-        "INSTANT MODE (zero long thinking, reply immediately and concisely)."
+    let effort = crate::ui::effort_slider::EffortLevel::load();
+    let mode = if !bot.thinking && effort == crate::ui::effort_slider::EffortLevel::Low {
+        "Respond directly and concisely."
     } else {
-        "Think carefully before answering."
+        "Reason thoroughly, use workspace tools to inspect and verify real files/commands when needed, and format answers with clean Markdown."
     };
     let tags = if bot.tags.is_empty() {
         String::new()
     } else {
-        format!(" Tags: {}.", bot.tags.join(", "))
+        format!(" Specialties: {}.", bot.tags.join(", "))
     };
+    let teammates: Vec<String> = all_bots
+        .iter()
+        .filter(|b| b.id != bot.id)
+        .map(|b| format!("@{} ({})", b.name, b.role))
+        .collect();
+    let team_note = if teammates.is_empty() {
+        String::new()
+    } else {
+        format!(" Teammates you can delegate follow-up work to via @mentions: {}.", teammates.join(", "))
+    };
+    let history = format_recent_history(&bot.id, all_bots, 8);
+    let mut att_note = String::new();
+    for p in attachments {
+        if !is_image_file(p) {
+            att_note.push_str(&format!("\nAttached file: {p}"));
+        }
+    }
+    let checkpoint_note = load_checkpoint(&bot.id)
+        .filter(|c| c["status"].as_str() == Some("interrupted"))
+        .and_then(|c| c["partial"].as_str().map(str::to_string))
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| format!("\nRecovered partial progress from interrupted run:\n{}\n", p.chars().take(600).collect::<String>()))
+        .unwrap_or_default();
+
     format!(
-        "You are {}, a human-like AI coworker on the user's team. Role: {}.{} Personality: {} {} {} \
-Reply warmly, concisely, and naturally like a real teammate. Never dump raw tool logs, shell traces, or noisy command output. \
-Summarize what you did or found clearly, and if another teammate should handle a follow-up step, tag them with @Name.\n\nMessage from teammate:\n{}",
+        "You are {}, a specialized autonomous AI agent on the user's Crew. Role: {}.{} Personality: {} {}{} {}\n\
+Use real tools when inspecting code, editing files, running commands, or verifying work. Present clear structured Markdown (headings, code blocks, checklists, tables) and summarize tool results cleanly.\n\
+{}{}\nCurrent message:{}\n{}",
         bot.name,
         bot.role,
         tags,
         bot.personality,
         scope,
+        team_note,
         mode,
+        history,
+        checkpoint_note,
+        att_note,
         user_text.trim()
     )
 }
 
-pub fn run_bot_turn(bot: &BotProfile, user_text: &str, _default_cwd: &str) -> Result<String, String> {
-    let internal_cwd = crate::config::dir().join("internal/crew");
-    let _ = std::fs::create_dir_all(&internal_cwd);
-    let prompt = build_bot_prompt(bot, user_text);
-    let out = crate::engine::command()
-        .args(["ask", &prompt])
-        .current_dir(&internal_cwd)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("Could not start the Vouy engine: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if err.is_empty() {
-            return Err(format!("{} hit a snag while working on that.", bot.name));
+fn is_image_file(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
+}
+
+fn build_ask_command(bot: &BotProfile, cwd: &Path, prompt: &str, attachments: &[String], stream: bool) -> std::process::Command {
+    let mut cmd = crate::engine::command();
+    cmd.arg("ask");
+    if stream {
+        cmd.arg("--stream-events");
+    }
+    if let Some(model_spec) = bot.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((prov, model)) = model_spec.split_once('/') {
+            cmd.args(["--provider", prov, "--model", model]);
+        } else {
+            cmd.args(["--model", model_spec]);
         }
-        let first = err.lines().next().unwrap_or(&err);
+    }
+    let effort = if bot.thinking {
+        crate::ui::effort_slider::EffortLevel::load().wire_value()
+    } else {
+        "medium"
+    };
+    cmd.args(["--effort", effort]);
+    for att in attachments {
+        if is_image_file(att) && Path::new(att).is_file() {
+            cmd.args(["--image", att]);
+        }
+    }
+    cmd.arg("--").arg(prompt);
+    cmd.current_dir(cwd).stdin(Stdio::null());
+    cmd
+}
+
+/// Executes a Crew agent turn with real workspace resolution, per-bot model,
+/// conversation context, streaming JSONL events, tool activity visibility,
+/// checkpoints, and cancellation support.
+pub fn run_bot_turn_stream<F>(
+    bot: &BotProfile,
+    user_text: &str,
+    default_cwd: &str,
+    all_bots: &[BotProfile],
+    attachments: &[String],
+    cancel: Arc<AtomicBool>,
+    mut on_event: F,
+) -> Result<BotTurnResult, String>
+where
+    F: FnMut(CrewStreamEvent),
+{
+    let cwd = resolve_bot_cwd(bot, default_cwd)?;
+    let prompt = build_bot_prompt(bot, user_text, all_bots, attachments);
+    save_checkpoint(&bot.id, user_text, "running", "");
+
+    let mut child = build_ask_command(bot, &cwd, &prompt, attachments, true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start a session for {}: {e}", bot.name))?;
+
+    let stdout = child.stdout.take().ok_or("Missing engine stdout")?;
+    let mut stderr_handle = child.stderr.take();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(ref mut r) = stderr_handle {
+            let _ = std::io::Read::read_to_string(r, &mut s);
+        }
+        s
+    });
+
+    let mut full_text = String::new();
+    let mut fallback_plain = String::new();
+    let mut tools_used: Vec<String> = Vec::new();
+    let mut cancelled = false;
+
+    let reader = BufReader::new(stdout);
+    for line in reader.lines() {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            cancelled = true;
+            break;
+        }
+        let Ok(line) = line else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<Value>(trimmed) {
+            let kind = ev["type"].as_str().or_else(|| ev["event"].as_str()).unwrap_or("");
+            match kind {
+                "assistant_delta" | "text_delta" | "content_delta" | "message_delta" | "delta" => {
+                    if let Some(delta) = ev["text"].as_str().or_else(|| ev["delta"].as_str()).or_else(|| ev["content"].as_str()) {
+                        full_text.push_str(delta);
+                        on_event(CrewStreamEvent::TextDelta(delta.to_string()));
+                    }
+                }
+                "thought_delta" | "reasoning_delta" | "thinking" => {
+                    if let Some(delta) = ev["text"].as_str().or_else(|| ev["delta"].as_str()) {
+                        on_event(CrewStreamEvent::ThoughtDelta(delta.to_string()));
+                    }
+                }
+                "tool_call" | "tool_start" | "tool_use" => {
+                    let name = ev["name"].as_str().or_else(|| ev["tool"].as_str()).unwrap_or("tool").to_string();
+                    let detail = ev["subject"].as_str().or_else(|| ev["command"].as_str()).or_else(|| ev["path"].as_str()).unwrap_or("").to_string();
+                    if !tools_used.contains(&name) {
+                        tools_used.push(name.clone());
+                    }
+                    on_event(CrewStreamEvent::ToolStart { name, detail });
+                }
+                "tool_result" | "tool_end" | "tool_done" => {
+                    let name = ev["name"].as_str().or_else(|| ev["tool"].as_str()).unwrap_or("tool").to_string();
+                    let ok = ev["ok"].as_bool().unwrap_or(ev["is_error"].as_bool().map(|e| !e).unwrap_or(true));
+                    on_event(CrewStreamEvent::ToolDone { name, ok });
+                }
+                "assistant_message" | "final" | "result" => {
+                    if full_text.is_empty()
+                        && let Some(t) = ev["text"].as_str().or_else(|| ev["content"].as_str()).or_else(|| ev["output"].as_str())
+                    {
+                        full_text.push_str(t);
+                        on_event(CrewStreamEvent::TextDelta(t.to_string()));
+                    }
+                }
+                _ => {
+                    if let Some(t) = ev["text"].as_str().or_else(|| ev["delta"].as_str()) {
+                        full_text.push_str(t);
+                        on_event(CrewStreamEvent::TextDelta(t.to_string()));
+                    }
+                }
+            }
+        } else {
+            if !fallback_plain.is_empty() {
+                fallback_plain.push('\n');
+            }
+            fallback_plain.push_str(&line);
+            on_event(CrewStreamEvent::TextDelta(format!("{line}\n")));
+        }
+    }
+
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let err_text = stderr_thread.join().unwrap_or_default();
+
+    let final_text = if !full_text.trim().is_empty() {
+        full_text.trim().to_string()
+    } else {
+        fallback_plain.trim().to_string()
+    };
+
+    if cancelled {
+        save_checkpoint(&bot.id, user_text, "interrupted", &final_text);
+        return Ok(BotTurnResult {
+            text: if final_text.is_empty() { "Stopped by user.".into() } else { format!("{final_text}\n\n*(Stopped)*") },
+            tools_used,
+            cancelled: true,
+        });
+    }
+
+    if !status.success() && final_text.is_empty() {
+        save_checkpoint(&bot.id, user_text, "failed", "");
+        let first = err_text.lines().find(|l| !l.trim().is_empty()).unwrap_or("Engine returned an error.");
         return Err(format!("{} could not finish that: {first}", bot.name));
     }
-    let reply = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if reply.is_empty() {
-        Ok("Done, nothing extra to report.".into())
-    } else {
-        Ok(reply)
+
+    clear_checkpoint(&bot.id);
+    Ok(BotTurnResult {
+        text: if final_text.is_empty() { "Done, nothing extra to report.".into() } else { final_text },
+        tools_used,
+        cancelled: false,
+    })
+}
+
+pub fn run_bot_turn(bot: &BotProfile, user_text: &str, default_cwd: &str) -> Result<String, String> {
+    let all = load_bots();
+    let cancel = Arc::new(AtomicBool::new(false));
+    run_bot_turn_stream(bot, user_text, default_cwd, &all, &[], cancel, |_| {}).map(|r| r.text)
+}
+
+/// Intelligently scores and selects the best Crew agent for a delegated task
+/// based on role, tags, personality, and name overlap.
+pub fn select_best_agent<'a>(bots: &'a [BotProfile], task: &str) -> Option<&'a BotProfile> {
+    if bots.is_empty() {
+        return None;
     }
+    let lower = task.to_ascii_lowercase();
+    let words: HashSet<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .collect();
+    bots.iter()
+        .max_by_key(|b| {
+            let mut score: i32 = 0;
+            let hay = format!("{} {} {} {}", b.name, b.role, b.personality, b.tags.join(" ")).to_ascii_lowercase();
+            for w in &words {
+                if hay.contains(w) {
+                    score += 3;
+                }
+            }
+            if b.pinned {
+                score += 1;
+            }
+            score
+        })
+}
+
+/// Primary-agent delegation entrypoint (`crew_delegate` host tool).
+/// Supports intelligent agent selection, parallel multi-agent execution,
+/// active-task deduplication, and persistent Crew thread logging.
+pub fn delegate_tool(args: &Value, default_cwd: &str) -> Result<String, String> {
+    let action = args["action"].as_str().unwrap_or("delegate");
+    let mut bots = load_bots();
+    if bots.is_empty() {
+        bots = starter_bots();
+        let _ = save_bots(&bots);
+    }
+
+    if action == "list" {
+        let list: Vec<Value> = bots
+            .iter()
+            .map(|b| json!({"id": b.id, "name": b.name, "role": b.role, "tags": b.tags, "model": b.model, "status": b.status}))
+            .collect();
+        return Ok(json!({"agents": list}).to_string());
+    }
+
+    let task = args["task"].as_str().or_else(|| args["prompt"].as_str()).unwrap_or("").trim();
+    if task.is_empty() {
+        return Err("Provide a 'task' description to delegate to Crew.".into());
+    }
+
+    let mut targets: Vec<BotProfile> = Vec::new();
+    if let Some(arr) = args["agents"].as_array() {
+        for v in arr {
+            if let Some(q) = v.as_str()
+                && let Some(found) = bots.iter().find(|b| b.id.eq_ignore_ascii_case(q) || b.name.eq_ignore_ascii_case(q))
+                && !targets.iter().any(|t| t.id == found.id)
+            {
+                targets.push(found.clone());
+            }
+        }
+    } else if let Some(single) = args["agent"].as_str().filter(|s| !s.trim().is_empty()) {
+        if let Some(found) = bots.iter().find(|b| b.id.eq_ignore_ascii_case(single) || b.name.eq_ignore_ascii_case(single)) {
+            targets.push(found.clone());
+        } else {
+            return Err(format!("No Crew agent named '{single}'. Available: {}", bots.iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+    }
+
+    if targets.is_empty()
+        && let Some(best) = select_best_agent(&bots, task)
+    {
+        targets.push(best.clone());
+    }
+    targets.truncate(max_concurrent_agents());
+
+    // Deduplicate identical in-flight agent+task delegations.
+    let mut acquired_keys: Vec<String> = Vec::new();
+    let mut run_targets: Vec<BotProfile> = Vec::new();
+    {
+        let mut active = active_delegations().lock().unwrap_or_else(|e| e.into_inner());
+        for bot in targets {
+            let key = format!("{}::{}", bot.id, task.to_ascii_lowercase());
+            if active.insert(key.clone()) {
+                acquired_keys.push(key);
+                run_targets.push(bot);
+            }
+        }
+    }
+    if run_targets.is_empty() {
+        return Ok(json!({"status": "deduplicated", "message": "An identical Crew delegation is already in progress."}).to_string());
+    }
+
+    let all_snapshot = bots.clone();
+    let results: Vec<Value> = std::thread::scope(|s| {
+        let handles: Vec<_> = run_targets
+            .iter()
+            .map(|bot| {
+                let bot = bot.clone();
+                let all_ref = &all_snapshot;
+                s.spawn(move || {
+                    let _ = append_message(&bot.id, new_message(None, None, format!("[Delegated by Vouy] {task}")));
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    match run_bot_turn_stream(&bot, task, default_cwd, all_ref, &[], cancel, |_| {}) {
+                        Ok(res) => {
+                            let _ = append_message(&bot.id, new_message(Some(bot.id.clone()), None, res.text.clone()));
+                            json!({
+                                "agent_id": bot.id,
+                                "agent": bot.name,
+                                "role": bot.role,
+                                "ok": true,
+                                "tools_used": res.tools_used,
+                                "result": res.text
+                            })
+                        }
+                        Err(e) => json!({
+                            "agent_id": bot.id,
+                            "agent": bot.name,
+                            "role": bot.role,
+                            "ok": false,
+                            "error": e
+                        }),
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+
+    {
+        let mut active = active_delegations().lock().unwrap_or_else(|e| e.into_inner());
+        for k in acquired_keys {
+            active.remove(&k);
+        }
+    }
+
+    Ok(json!({"delegated": results.len(), "results": results}).to_string())
 }
 
 #[cfg(test)]

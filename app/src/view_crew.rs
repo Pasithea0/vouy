@@ -1,11 +1,15 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use gpui::{
     AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, SharedString,
     Styled, Subscription, div, prelude::*, px,
 };
 
 use crate::app::VouyApp;
-use crate::crew::{self, BotProfile, CrewMessage};
+use crate::crew::{self, BotProfile, CrewMessage, CrewStreamEvent};
 use crate::i18n::tr;
+use crate::markdown;
 use crate::theme::Theme;
 use crate::ui::text_input::{InputEvent, TextInput};
 use crate::ui::{appear, button, field, icon, icon_button, working_indicator};
@@ -28,6 +32,10 @@ pub struct CrewState {
     pub selected: Option<String>,
     pub messages: Vec<CrewMessage>,
     pub busy: bool,
+    pub stream_text: String,
+    pub stream_thought: String,
+    pub stream_tools: Vec<(String, String, bool)>,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
     pub creating: bool,
     pub pick_avatar: usize,
     pub pick_color: u32,
@@ -75,6 +83,10 @@ impl CrewState {
                 selected: None,
                 messages: vec![],
                 busy: false,
+                stream_text: String::new(),
+                stream_thought: String::new(),
+                stream_tools: vec![],
+                cancel_flag: None,
                 creating: false,
                 pick_avatar: 0,
                 pick_color: 0,
@@ -357,22 +369,50 @@ impl VouyApp {
         }
     }
 
+    pub fn cancel_crew(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.crew.cancel_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        cx.notify();
+    }
+
+    pub fn load_starter_crew(&mut self, cx: &mut Context<Self>) {
+        let bots = crew::starter_bots();
+        let _ = crew::save_bots(&bots);
+        self.crew.bots = bots;
+        self.crew.selected = self.crew.bots.first().map(|b| b.id.clone());
+        self.crew.messages = self.crew.selected.as_deref().map(crew::load_messages).unwrap_or_default();
+        cx.notify();
+    }
+
     pub fn send_crew_message(&mut self, cx: &mut Context<Self>) {
         if self.crew.busy {
+            self.cancel_crew(cx);
             return;
         }
         let text = self.crew.input.read(cx).text().trim().to_string();
-        if text.is_empty() {
+        let attachments = std::mem::take(&mut self.attachments);
+        if text.is_empty() && attachments.is_empty() {
             return;
         }
         let Some(bot) = self.crew.selected.as_deref().and_then(|id| self.crew.bots.iter().find(|b| b.id == id)).cloned() else {
             return;
         };
         self.crew.input.update(cx, |i, cx| i.clear(cx));
-        let user_msg = crew::new_message(None, None, text.clone());
+        let display_text = if text.is_empty() {
+            format!("Attached {} file(s).", attachments.len())
+        } else {
+            text.clone()
+        };
+        let user_msg = crew::new_message(None, None, display_text.clone());
         let _ = crew::append_message(&bot.id, user_msg.clone());
         self.crew.messages.push(user_msg);
         self.crew.busy = true;
+        self.crew.stream_text.clear();
+        self.crew.stream_thought.clear();
+        self.crew.stream_tools.clear();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.crew.cancel_flag = Some(cancel.clone());
         if let Some(b) = self.crew.bots.iter_mut().find(|b| b.id == bot.id) {
             b.status = if b.thinking { "Thinking...".into() } else { "Working...".into() };
             b.mood = if b.thinking { "thinking".into() } else { "working".into() };
@@ -381,23 +421,90 @@ impl VouyApp {
         let cwd = self.active_cwd();
         let all_bots = self.crew.bots.clone();
         let bid = bot.id.clone();
+        let (ev_tx, mut ev_rx) = futures::channel::mpsc::unbounded::<CrewStreamEvent>();
+
+        // Poll streaming events onto the GPUI foreground thread cleanly.
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            while let Some(ev) = ev_rx.next().await {
+                let _ = this.update(cx, |app, cx| {
+                    match ev {
+                        CrewStreamEvent::Status(s) => {
+                            if let Some(b) = app.crew.bots.iter_mut().find(|b| b.id == bid) {
+                                b.status = s;
+                            }
+                        }
+                        CrewStreamEvent::TextDelta(d) => app.crew.stream_text.push_str(&d),
+                        CrewStreamEvent::ThoughtDelta(d) => app.crew.stream_thought.push_str(&d),
+                        CrewStreamEvent::ToolStart { name, detail } => {
+                            app.crew.stream_tools.push((name, detail, false));
+                        }
+                        CrewStreamEvent::ToolDone { name, .. } => {
+                            if let Some(slot) = app.crew.stream_tools.iter_mut().rev().find(|(n, _, done)| *n == name && !*done) {
+                                slot.2 = true;
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
+        let bid = bot.id.clone();
         cx.spawn(async move |this, cx| {
             let reply = cx.background_executor().spawn(async move {
-                let res = crew::run_bot_turn(&bot, &text, &cwd);
+                let res = crew::run_bot_turn_stream(&bot, &display_text, &cwd, &all_bots, &attachments, cancel.clone(), |ev| {
+                    let _ = ev_tx.unbounded_send(ev);
+                });
                 let ok = res.is_ok();
-                let first = res.unwrap_or_else(|e| e);
-                let mentions = crew::extract_mentions(&first, &all_bots);
-                let mut handoffs: Vec<(String, String, String)> = vec![];
-                for mid in mentions {
-                    if mid == bot.id {
-                        continue;
-                    }
-                    if let Some(target) = all_bots.iter().find(|b| b.id == mid) {
-                        let prompt = format!("{} handed this off to you: {}", bot.name, first);
-                        let ans = crew::run_bot_turn(target, &prompt, &cwd).unwrap_or_else(|e| e);
-                        handoffs.push((target.id.clone(), target.name.clone(), ans));
+                let first = res.map(|r| r.text).unwrap_or_else(|e| e);
+                // Collect unique @mentions from BOTH user message and bot reply, run in parallel.
+                let mut mention_ids = crew::extract_mentions(&display_text, &all_bots);
+                for m in crew::extract_mentions(&first, &all_bots) {
+                    if !mention_ids.contains(&m) {
+                        mention_ids.push(m);
                     }
                 }
+                mention_ids.retain(|id| *id != bot.id);
+                mention_ids.truncate(crew::max_concurrent_agents());
+
+                let handoffs: Vec<(String, String, String)> = if !cancel.load(Ordering::Relaxed) && !mention_ids.is_empty() {
+                    let targets: Vec<BotProfile> = mention_ids
+                        .iter()
+                        .filter_map(|mid| all_bots.iter().find(|b| b.id == *mid).cloned())
+                        .collect();
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = targets
+                            .into_iter()
+                            .map(|target| {
+                                let all_ref = &all_bots;
+                                let cwd_ref = &cwd;
+                                let bot_id = bot.id.clone();
+                                let bot_name = bot.name.clone();
+                                let first_ref = &first;
+                                let user_ref = &display_text;
+                                let cancel_ref = cancel.clone();
+                                s.spawn(move || {
+                                    let handoff_prompt = format!(
+                                        "User asked @{}: {}\n\n{} replied:\n{}\n\nPlease handle your part cleanly.",
+                                        bot_name, user_ref, bot_name, first_ref
+                                    );
+                                    let _ = crew::append_message(&target.id, crew::new_message(Some(bot_id), Some(target.name.clone()), handoff_prompt.clone()));
+                                    let ans = crew::run_bot_turn_stream(&target, &handoff_prompt, cwd_ref, all_ref, &[], cancel_ref, |_| {})
+                                        .map(|r| r.text)
+                                        .unwrap_or_else(|e| e);
+                                    let _ = crew::append_message(&target.id, crew::new_message(Some(target.id.clone()), None, ans.clone()));
+                                    (target.id, target.name, ans)
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                    })
+                } else {
+                    vec![]
+                };
+                drop(ev_tx);
                 (ok, first, handoffs)
             }).await;
             let (ok, first, handoffs) = reply;
@@ -412,6 +519,10 @@ impl VouyApp {
             }
             let _ = this.update(cx, |app, cx| {
                 app.crew.busy = false;
+                app.crew.cancel_flag = None;
+                app.crew.stream_text.clear();
+                app.crew.stream_thought.clear();
+                app.crew.stream_tools.clear();
                 if let Some(b) = app.crew.bots.iter_mut().find(|b| b.id == bid) {
                     b.last_message = first.lines().next().unwrap_or("").chars().take(80).collect();
                     b.last_time = now;
@@ -906,10 +1017,18 @@ impl VouyApp {
                         .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(tr("Create your first crew")))
                         .child(div().text_center().text_size(px(13.5)).text_color(t.muted).child(tr("AI teammates with their own look, role, tags, and memory that work alongside you.")))
                         .child(
-                            div().pt(px(6.)).child(button("cr-first", tr("Create crew"), true, cx).h(px(36.)).px(px(20.)).on_click(cx.listener(|this, _, _, cx| {
-                                this.crew.creating = true;
-                                cx.notify();
-                            }))),
+                            div()
+                                .pt(px(6.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(button("cr-first", tr("Create crew"), true, cx).h(px(36.)).px(px(20.)).on_click(cx.listener(|this, _, _, cx| {
+                                    this.crew.creating = true;
+                                    cx.notify();
+                                })))
+                                .child(button("cr-starters", tr("Load starter crew"), false, cx).h(px(36.)).px(px(16.)).on_click(cx.listener(|this, _, _, cx| {
+                                    this.load_starter_crew(cx);
+                                }))),
                         ),
                     6.,
                 ))
@@ -940,15 +1059,15 @@ impl VouyApp {
                 let mut col = div().flex().flex_col().items_start().gap(px(4.));
                 col = col.child(
                     div()
-                        .max_w(px(520.))
+                        .max_w(px(640.))
                         .px(px(16.))
-                        .py(px(10.))
-                        .rounded(px(20.))
+                        .py(px(12.))
+                        .rounded(px(18.))
                         .bg(t.field)
                         .text_size(px(14.))
                         .line_height(px(21.))
                         .text_color(t.text)
-                        .child(msg.text.clone()),
+                        .child(markdown::render(&msg.text, &t, 14.)),
                 );
                 if is_handoff
                     && let Some(sb) = sender_bot
@@ -969,7 +1088,46 @@ impl VouyApp {
             }
         }
         if self.crew.busy {
-            feed = feed.child(div().pt(px(4.)).child(working_indicator("crew-work", tr("Working"), cx)));
+            let mut live_col = div().flex().flex_col().items_start().gap(px(8.));
+            if !self.crew.stream_tools.is_empty() {
+                live_col = live_col.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .children(self.crew.stream_tools.iter().enumerate().map(|(ti, (name, detail, done))| {
+                            div()
+                                .id(("cr-tool", ti))
+                                .px(px(9.))
+                                .py(px(4.))
+                                .rounded(px(8.))
+                                .bg(t.hover)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(12.))
+                                .text_color(if *done { t.muted } else { t.text })
+                                .child(icon(if *done { "check" } else { "terminal" }, 12., if *done { t.faint } else { t.accent }))
+                                .child(if detail.is_empty() { name.clone() } else { format!("{name}: {detail}") })
+                        })),
+                );
+            }
+            if !self.crew.stream_text.is_empty() {
+                live_col = live_col.child(
+                    div()
+                        .max_w(px(640.))
+                        .px(px(16.))
+                        .py(px(12.))
+                        .rounded(px(18.))
+                        .bg(t.field)
+                        .text_size(px(14.))
+                        .line_height(px(21.))
+                        .text_color(t.text)
+                        .child(markdown::render(&self.crew.stream_text, &t, 14.)),
+                );
+            }
+            live_col = live_col.child(working_indicator("crew-work", tr(&active.status), cx));
+            feed = feed.child(div().pt(px(4.)).child(live_col));
         }
 
         let mut solid = t.canvas;
@@ -1019,7 +1177,11 @@ impl VouyApp {
                                     .flex_none()
                                     .items_center()
                                     .justify_center()
-                                    .child(icon("send", 15., t.on_accent))
+                                    .child(if self.crew.busy {
+                                        div().size(px(11.)).rounded(px(3.)).bg(t.on_accent).into_any_element()
+                                    } else {
+                                        icon("send", 15., t.on_accent).into_any_element()
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| this.send_crew_message(cx))),
                             ),
                     ),

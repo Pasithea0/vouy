@@ -121,7 +121,7 @@ impl VouyApp {
             .flex()
             .flex_col()
             .items_end()
-            .child(div().max_w(px(520.)).px(px(14.)).py(px(8.)).rounded(px(20.)).bg(t.bubble).text_size(px(14.)).line_height(px(21.)).font_weight(gpui::FontWeight::LIGHT).text_color(t.text).child(markdown::render(text, &t, 14.)))
+            .child(div().max_w(px(520.)).px(px(14.)).py(px(8.)).rounded(px(20.)).bg(t.bubble).text_size(px(14.)).line_height(px(21.)).font_weight(gpui::FontWeight::NORMAL).text_color(t.text).child(markdown::render(text, &t, 14.)))
             .child(
                 div()
                     .flex()
@@ -712,27 +712,137 @@ impl VouyApp {
 
     fn context_ring(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = *Theme::get(cx);
-        let (used, size) = self.session().and_then(|s| s.usage).filter(|(u, s)| *u > 0 && *s > 0)?;
-        let f = used as f32 / size as f32;
+        let model_id = self.config("model").map(|m| m.current.clone()).unwrap_or_default();
+        let fallback_window = crate::multimodal::detect_capabilities(&model_id).context_window;
+        let (used, size) = match self.session().and_then(|s| s.usage).filter(|(_, s)| *s > 0) {
+            Some((u, s)) => (u, s),
+            None => (0, fallback_window),
+        };
+        if size == 0 {
+            return None;
+        }
+        let f = (used as f32 / size as f32).clamp(0.0, 1.0);
+        let pct = ((f * 100.).round() as u64).min(100);
         let color = if f > 0.85 { t.danger } else if f > 0.6 { t.soft } else { t.muted };
+        let window_label = crate::multimodal::format_context_window(size);
+        let summary = if used > 0 {
+            format!("{} / {}", short_tokens(used), window_label)
+        } else {
+            window_label.clone()
+        };
         Some(
             div()
                 .id("ctx-ring")
                 .group("ctx-ring")
                 .relative()
                 .h(px(28.))
-                .px(px(6.))
+                .px(px(7.))
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(5.))
                 .rounded(px(9.))
                 .hover(|s| s.bg(t.hover))
-                .child(div().absolute().bottom(px(34.)).right_0().whitespace_nowrap().px(px(10.)).py(px(6.)).rounded(px(9.)).bg(t.menu).shadow_lg().text_size(px(11.5)).text_color(t.soft).invisible().group_hover("ctx-ring", |s| s.visible()).child(crate::tf!("{u} of {s} tokens used", u = short_tokens(used), s = short_tokens(size))))
-                .child(crate::ui::ring::ring(f, 15., t.line_strong, color))
-                .child(div().text_size(px(11.5)).text_color(color).child(format!("{}%", ((f * 100.).round() as u64).min(100))))
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(34.))
+                        .right_0()
+                        .whitespace_nowrap()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(9.))
+                        .bg(t.menu)
+                        .shadow_lg()
+                        .text_size(px(11.5))
+                        .text_color(t.soft)
+                        .invisible()
+                        .group_hover("ctx-ring", |s| s.visible())
+                        .child(if used > 0 {
+                            crate::tf!("{u} of {s} context used ({pct}%)", u = short_tokens(used), s = window_label.clone(), pct = pct)
+                        } else {
+                            crate::tf!("Context window: {s} tokens", s = window_label.clone())
+                        }),
+                )
+                .child(crate::ui::ring::ring(f, 14., t.line_strong, color))
+                .child(div().text_size(px(11.5)).font_family("Geist Mono").text_color(color).child(summary))
                 .into_any_element(),
         )
+    }
+
+    fn effort_slider_control(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let open = self.menu.as_deref() == Some("effort");
+        let level = self.effort_level;
+        let reduced = crate::ui::effort_slider::reduced_motion_enabled();
+        let available: Vec<String> = self
+            .config("thought_level")
+            .map(|e| e.options.iter().map(|o| o.value.clone()).collect())
+            .unwrap_or_default();
+        let mapped_note = match level.resolve_provider_effort(&available) {
+            Some(native) => Some(format!("Provider reasoning: {native} · Vouy runtime: {}", level.label())),
+            None => Some(format!("Vouy runtime mode: {} (planning & verification)", level.label())),
+        };
+        let popover = if open {
+            let entity = cx.entity();
+            let panel = crate::ui::effort_slider::effort_slider_panel(
+                "composer-eff",
+                level,
+                mapped_note,
+                reduced,
+                cx,
+                move |next: crate::ui::effort_slider::EffortLevel, _, cx| {
+                    entity.update(cx, |this, cx| this.set_effort_level(next, cx));
+                },
+            );
+            Some(
+                deferred(
+                    anchored()
+                        .anchor(Anchor::BottomRight)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(
+                            div()
+                                .mb(px(34.))
+                                .child(crate::ui::appear(
+                                    "pop-effort",
+                                    div()
+                                        .id("effort-slider-pop")
+                                        .w(px(340.))
+                                        .p(px(12.))
+                                        .rounded(px(14.))
+                                        .bg(t.menu)
+                                        .border_1()
+                                        .border_color(t.line_strong)
+                                        .shadow_lg()
+                                        .occlude()
+                                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                            this.menu = None;
+                                            cx.notify();
+                                        }))
+                                        .child(panel),
+                                    4.,
+                                )),
+                        ),
+                )
+                .priority(1)
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        div()
+            .relative()
+            .child(
+                crate::ui::effort_slider::effort_chip("chip-effort", level, open, reduced, cx).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.menu = if this.menu.as_deref() == Some("effort") { None } else { Some("effort".into()) };
+                        cx.notify();
+                    }),
+                ),
+            )
+            .children(popover)
+            .into_any_element()
     }
 
     pub(crate) fn model_selector(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1191,8 +1301,9 @@ impl VouyApp {
     fn render_composer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *Theme::get(cx);
         let empty = self.input.read(cx).is_empty();
+        let has_attachments = !self.attachments.is_empty();
         let running = self.session().is_some_and(|s| s.running);
-        let send_on = !empty || running;
+        let send_on = !empty || has_attachments || running;
         let slash = self.slash_menu(cx).or_else(|| self.mention_menu(cx));
         let progress = self.render_progress(cx);
         let is_img = |p: &str| {
@@ -1310,8 +1421,29 @@ impl VouyApp {
                             .child(icon_button("attach", "plus", 17., cx, cx.listener(|this, _, _, cx| this.pick_files(cx))))
                             .children(self.config_chip("mode", cx))
                             .child(spacer())
-                            .children(self.model_selector(cx))
+                            .children(self.model_selector(cx).or_else(|| {
+                                (!crate::config::has_connected_provider()).then(|| {
+                                    div()
+                                        .id("connect-provider-pill")
+                                        .h(px(28.))
+                                        .px(px(10.))
+                                        .rounded(px(9.))
+                                        .bg(t.hover)
+                                        .hover(|s| s.bg(t.selected))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .text_size(px(12.5))
+                                        .text_color(t.text)
+                                        .child(icon("plug", 13., t.accent))
+                                        .child(tr("Connect a provider"))
+                                        .on_click(cx.listener(|this, _, _, cx| this.show_settings(Section::Providers, cx)))
+                                        .into_any_element()
+                                })
+                            }))
                             .children(self.context_ring(cx))
+                            .child(self.effort_slider_control(cx))
                             .child(
                                 div()
                                     .id("send")
@@ -1324,14 +1456,14 @@ impl VouyApp {
                                     .rounded_full()
                                     .bg(if send_on { t.accent } else { t.selected })
                                     .when(send_on, |d| d.cursor_pointer().hover(|s| s.opacity(0.88)))
-                                    .child(if running && empty {
+                                    .child(if running && empty && !has_attachments {
                                         div().size(px(11.)).rounded(px(3.)).bg(t.on_accent).into_any_element()
                                     } else {
                                         icon("send", 16., if send_on { t.on_accent } else { t.faint }).into_any_element()
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let text = this.input.read(cx).text().to_string();
-                                        if text.trim().is_empty() {
+                                        if text.trim().is_empty() && this.attachments.is_empty() {
                                             if this.session().is_some_and(|s| s.running) {
                                                 this.cancel(cx);
                                             }
@@ -1555,7 +1687,9 @@ impl Render for VouyApp {
             && self.right_tab == crate::app::RightTab::Browser
             && !self.preview_loaded.is_empty()
             && self.menu.is_none()
-            && !self.tides.open;
+            && !self.tides.open
+            && !self.crew.open
+            && !self.glide.open;
         if !preview_visible {
             self.sync_preview(window, None, false);
         }
@@ -1673,7 +1807,28 @@ impl Render for VouyApp {
                     })
                     .child(self.render_topbar(cx))
                     .child(main)
-                    .when(!empty && !self.settings_open && !self.tides.open && !self.crew.open && !self.glide.open, |d| d.child(div().w_full().max_w(px(WIDTH)).mx_auto().px(px(28.)).pb(px(14.)).child(self.render_composer(cx))))
+                    .when(!empty && !self.settings_open && !self.tides.open && !self.crew.open && !self.glide.open, |d| {
+                        let running_now = self.session().is_some_and(|s| s.running);
+                        let mut bot_solid = t.canvas;
+                        bot_solid.a = 0.96;
+                        let mut bot_clear = t.canvas;
+                        bot_clear.a = 0.0;
+                        let composer_shade = if running_now {
+                            let mut tint = t.accent;
+                            tint.a = if t.is_dark() { 0.075 } else { 0.05 };
+                            gpui::linear_gradient(180., gpui::linear_color_stop(bot_clear, 0.), gpui::linear_color_stop(tint, 0.72))
+                        } else {
+                            gpui::linear_gradient(180., gpui::linear_color_stop(bot_clear, 0.), gpui::linear_color_stop(bot_solid, 0.65))
+                        };
+                        d.child(
+                            div()
+                                .w_full()
+                                .pt(px(10.))
+                                .pb(px(14.))
+                                .bg(composer_shade)
+                                .child(div().w_full().max_w(px(WIDTH)).mx_auto().px(px(28.)).child(self.render_composer(cx))),
+                        )
+                    })
                     .children(err.map(|e| {
                         if self.err_timer.as_deref() != Some(e.as_str()) {
                             self.err_timer = Some(e.clone());

@@ -1,7 +1,7 @@
-# Vouy installer for Windows: irm https://vo.uy/agents/install.ps1 | iex
+# Vouy installer for Windows: irm https://agents.vo.uy/install.ps1 | iex
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
-$site = if ($env:VOUY_SITE) { $env:VOUY_SITE } else { "https://vo.uy/agents" }
+$site = if ($env:VOUY_SITE) { $env:VOUY_SITE } else { "https://agents.vo.uy" }
 
 if (-not [Environment]::Is64BitOperatingSystem) { throw "Vouy needs 64-bit Windows" }
 $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }

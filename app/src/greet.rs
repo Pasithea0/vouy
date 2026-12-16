@@ -22,30 +22,61 @@ pub fn memory_path() -> PathBuf {
 }
 
 pub fn short_title(prompt: &str) -> String {
-    let first = prompt.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    // Skip markdown code fences or blank lines and grab the first meaningful intent line.
+    let mut in_fence = false;
+    let first = prompt
+        .lines()
+        .map(str::trim)
+        .find(|l| {
+            if l.starts_with("```") {
+                in_fence = !in_fence;
+                return false;
+            }
+            !in_fence && !l.is_empty() && !l.starts_with("http://") && !l.starts_with("https://")
+        })
+        .unwrap_or("")
+        .trim_start_matches(['#', '-', '*', '>', '`', ' ']);
     if first.is_empty() {
         return crate::i18n::tr("New task");
     }
-    let lower = first.to_lowercase();
     let prefixes = [
-        "can you please ", "could you please ", "please ", "can you ", "could you ",
-        "go ahead and ", "help me ", "i want to ", "i need to ", "just ", "hey ", "hi ",
+        "can you please ", "could you please ", "would you please ", "please ", "can you ",
+        "could you ", "would you ", "go ahead and ", "help me ", "i want to ", "i need to ",
+        "i'd like to ", "let's ", "lets ", "just ", "hey vouy ", "hi vouy ", "hey ", "hi ",
+        "hello ", "alr ", "ok ", "okay ",
     ];
     let mut trimmed = first;
-    for p in prefixes {
-        if lower.starts_with(p) {
-            trimmed = first[p.len()..].trim();
+    for _ in 0..3 {
+        let lower = trimmed.to_lowercase();
+        let mut matched = false;
+        for p in prefixes {
+            if lower.starts_with(p) {
+                trimmed = trimmed[p.len()..].trim();
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
             break;
         }
     }
-    let mut words: Vec<&str> = trimmed.split_whitespace().take(5).collect();
-    while words.len() > 2 && matches!(words.last().map(|w| w.to_ascii_lowercase()).as_deref(), Some("with" | "for" | "the" | "a" | "an" | "to" | "in" | "on" | "of" | "and" | "or" | "from" | "that" | "this" | "at" | "by")) {
+    let mut words: Vec<&str> = trimmed
+        .split_whitespace()
+        .filter(|w| !w.starts_with("http://") && !w.starts_with("https://"))
+        .take(6)
+        .collect();
+    while words.len() > 2
+        && matches!(
+            words.last().map(|w| w.to_ascii_lowercase()).as_deref(),
+            Some("with" | "for" | "the" | "a" | "an" | "to" | "in" | "on" | "of" | "and" | "or" | "from" | "that" | "this" | "at" | "by" | "please")
+        )
+    {
         words.pop();
     }
-    let mut out = words.join(" ");
-    out = out.trim_end_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | '?' | '!')).to_string();
-    if out.chars().count() > 36 {
-        out = out.chars().take(36).collect::<String>().trim_end().to_string();
+    let mut out = words.join(" ").replace(['`', '*', '_'], "");
+    out = out.trim_end_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | '?' | '!')).trim().to_string();
+    if out.chars().count() > 42 {
+        out = out.chars().take(42).collect::<String>().trim_end().to_string();
     }
     let mut chars = out.chars();
     match chars.next() {
@@ -55,23 +86,29 @@ pub fn short_title(prompt: &str) -> String {
 }
 
 pub fn memory() -> String {
+    let rows = crate::memory::list_all();
+    if !rows.is_empty() {
+        let mut out = String::new();
+        for r in rows.into_iter().filter(|r| r.enabled).take(30) {
+            out.push_str("- ");
+            out.push_str(&r.content);
+            out.push('\n');
+        }
+        return out.trim().to_string();
+    }
     let text = std::fs::read_to_string(memory_path()).unwrap_or_default();
     let text = text.trim();
-    if text.len() > 6000 { text[text.len() - 6000..].to_string() } else { text.to_string() }
+    if text.len() > 6000 {
+        let start = text.len() - 6000;
+        let boundary = (start..text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(text.len());
+        text[boundary..].to_string()
+    } else {
+        text.to_string()
+    }
 }
 
 pub fn instructions() -> String {
-    let path = memory_path();
-    let mut s = format!(
-        " You have a memory file at {}. When the user shares a lasting preference, a fact about themselves, or a decision about a project, append one short dated line to it with your file tools (create it if missing). Never store secrets, keys or passwords there.",
-        path.display()
-    );
-    let m = memory();
-    if !m.is_empty() {
-        s.push_str(" What you remember about the user:\n");
-        s.push_str(&m);
-    }
-    s
+    crate::memory::host_instructions("")
 }
 
 fn readme(cwd: &Path) -> String {

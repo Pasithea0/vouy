@@ -1,3 +1,4 @@
+pub mod effort_slider;
 pub mod ring;
 pub mod text_input;
 

@@ -57,6 +57,7 @@ test {
     _ = @import("core/agent/runtime/credential_renewal.zig");
     _ = @import("core/agent/runtime/deps.zig");
     _ = @import("core/agent/runtime/effort_anchor.zig");
+    _ = @import("core/agent/runtime/turn_router.zig");
     _ = @import("core/agent/runtime/execution_memory.zig");
     _ = @import("core/agent/runtime/finalization.zig");
     _ = @import("core/agent/runtime/gateway_step.zig");

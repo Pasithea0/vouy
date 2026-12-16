@@ -14,6 +14,7 @@ pub enum Section {
     General,
     Appearance,
     Memory,
+    Import,
     Providers,
     Runtime,
     Skills,
@@ -59,7 +60,7 @@ impl Prefs {
     pub fn new(cx: &mut Context<VouyApp>) -> (Self, Vec<Subscription>) {
         let key = cx.new(|cx| TextInput::new("Paste API key", cx).translated().masked());
         let name = cx.new(|cx| TextInput::new("openrouter", cx));
-        let url = cx.new(|cx| TextInput::new("https://api.example.com/v1", cx));
+        let url = cx.new(|cx| TextInput::new("http(s)://api.example.com/v1", cx));
         let model = cx.new(|cx| TextInput::new("model-id", cx));
         let proxy = cx.new(|cx| TextInput::new("http://127.0.0.1:8080", cx));
         let no_proxy = cx.new(|cx| TextInput::new("localhost,127.0.0.1", cx));
@@ -86,11 +87,17 @@ impl Prefs {
         let hex = cx.new(|cx| TextInput::new("#4f8cff", cx));
         let search = cx.new(|cx| TextInput::new("Search settings...", cx).translated());
         let provider_search = cx.new(|cx| TextInput::new("Search providers...", cx).translated());
-        let mut subs = vec![cx.subscribe(&key, |this, _, ev: &InputEvent, cx| match ev {
-            InputEvent::Submit(_) => this.save_key(cx),
-            _ => cx.notify(),
-        })];
-        for e in [&name, &url, &model, &proxy, &no_proxy, &imessage, &email_to, &email_from, &memory_note, &remote_pw, &inst_name, &inst_url, &inst_token, &hex, &search, &provider_search] {
+        let mut subs = vec![
+            cx.subscribe(&key, |this, _, ev: &InputEvent, cx| match ev {
+                InputEvent::Submit(_) => this.save_key(cx),
+                _ => cx.notify(),
+            }),
+            cx.subscribe(&memory_note, |this, _, ev: &InputEvent, cx| match ev {
+                InputEvent::Submit(_) => this.add_memory_note("global", cx),
+                _ => cx.notify(),
+            }),
+        ];
+        for e in [&name, &url, &model, &proxy, &no_proxy, &imessage, &email_to, &email_from, &remote_pw, &inst_name, &inst_url, &inst_token, &hex, &search, &provider_search] {
             subs.push(cx.subscribe(e, |_, _, _: &InputEvent, cx| cx.notify()));
         }
         let (active, providers) = config::providers();
@@ -179,10 +186,23 @@ impl VouyApp {
         self.prefs.providers = providers;
     }
 
-    fn done(&mut self, res: Result<(), String>, _ok: &str, restart: bool, cx: &mut Context<Self>) {
+    fn add_memory_note(&mut self, scope: &str, cx: &mut Context<Self>) {
+        let text = self.prefs.memory_note.read(cx).text().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let cwd = self.active_cwd();
+        let res = crate::memory::add(scope, &cwd, "note", &text, "").map(|_| ());
+        if res.is_ok() {
+            self.prefs.memory_note.update(cx, |i, cx| i.set_text(String::new(), cx));
+        }
+        self.done(res, "Memory saved", false, cx);
+    }
+
+    fn done(&mut self, res: Result<(), String>, ok: &str, restart: bool, cx: &mut Context<Self>) {
         let succeeded = res.is_ok();
         self.prefs.status = match res {
-            Ok(()) => None,
+            Ok(()) => if ok.trim().is_empty() { None } else { Some((true, tr(ok))) },
             Err(e) => Some((false, tr(&e))),
         };
         self.reload_providers();
@@ -954,9 +974,20 @@ impl VouyApp {
                     .on_click(cx.listener(move |_, _, _, cx| crate::theme::Theme::apply(key, cx))),
             );
         }
+        let presets_grid = div()
+            .py(px(10.))
+            .flex()
+            .flex_wrap()
+            .gap(px(8.))
+            .children(crate::theme::PRESETS.iter().map(|p| {
+                self.theme_tile(p.key, tr(p.label), (p.dark, p.bg, p.text, p.accent), current == p.key, cx)
+            }));
         out.push(self.group(
             "Theme",
-            vec![self.row(tr("Color mode"), Some(tr("Choose light, dark, or match your system")), mode_seg.into_any_element(), cx).into_any_element()],
+            vec![
+                self.row(tr("Color mode"), Some(tr("Choose light, dark, or match your system")), mode_seg.into_any_element(), cx).into_any_element(),
+                presets_grid.into_any_element(),
+            ],
             cx,
         ));
         out.push(self.group(
@@ -1016,11 +1047,15 @@ impl VouyApp {
                 .gap(px(10.))
                 .child(button("appearance-reset", tr("Reset appearance"), false, cx).on_click(cx.listener(|this, _, window, cx| {
                     this.prefs.color_target = None;
-                    window.set_background_appearance(gpui::WindowBackgroundAppearance::Opaque);
+                    window.set_background_appearance(if cfg!(target_os = "linux") {
+                        gpui::WindowBackgroundAppearance::Transparent
+                    } else {
+                        gpui::WindowBackgroundAppearance::Opaque
+                    });
                     crate::theme::reset(cx);
                     cx.notify();
                 })))
-                .child(div().text_size(px(12.5)).text_color(t.faint).child(tr("Back to Graphite, no picture, see-through sidebar")))
+                .child(div().text_size(px(12.5)).text_color(t.faint).child(tr("Back to Graphite, no background picture, solid sidebar")))
                 .into_any_element(),
         );
         out
@@ -1224,9 +1259,21 @@ impl VouyApp {
             },
             {
                 let awake = crate::db::pref("keep_awake").and_then(|v| v.as_bool()).unwrap_or(true);
-                self.row(tr("Keep the Mac awake while a task runs"), Some(tr("Prevents idle sleep during active tasks")), toggle("awake", awake, cx).on_click(cx.listener(move |this, _, _, cx| {
+                let awake_label = if cfg!(target_os = "macos") {
+                    tr("Keep your Mac awake while a task runs")
+                } else {
+                    tr("Keep computer awake while a task runs")
+                };
+                self.row(awake_label, Some(tr("Prevents idle sleep during active tasks")), toggle("awake", awake, cx).on_click(cx.listener(move |this, _, _, cx| {
                     let _ = crate::db::set_pref("keep_awake", serde_json::json!(!awake));
                     this.sync_keep_awake();
+                    cx.notify();
+                })).into_any_element(), cx).into_any_element()
+            },
+            {
+                let rm = crate::config::reduced_motion_enabled();
+                self.row(tr("Reduced motion"), Some(tr("Disable Ultracode spectrum animations and motion effects")), toggle("reduced-motion", rm, cx).on_click(cx.listener(move |_, _, _, cx| {
+                    crate::config::set_reduced_motion_enabled(!rm);
                     cx.notify();
                 })).into_any_element(), cx).into_any_element()
             }],
@@ -1438,7 +1485,11 @@ impl VouyApp {
                 tr("Protect remote access with a salted server password.")
             };
             let voice_tools = crate::imessage_bridge::detect_local_voice_tools();
-            let kokoro_ready = voice_tools.iter().any(|tool| tool == "kokoro" || tool == "mlx_audio");
+            #[cfg(target_os = "linux")]
+            let linux_kokoro = crate::linux_voice::models_installed();
+            #[cfg(not(target_os = "linux"))]
+            let linux_kokoro = false;
+            let kokoro_ready = linux_kokoro || voice_tools.iter().any(|tool| tool == "kokoro" || tool == "mlx_audio");
             let kokoro_sub = if kokoro_ready {
                 tr("Kokoro voice ready for live calls and mobile audio.")
             } else if !voice_tools.is_empty() {
@@ -1976,12 +2027,195 @@ impl VouyApp {
             ],
             cx,
         ));
-        let mut caps = vec![self
-            .icon_row(
+        let fast_path = crate::config::trivial_fast_path_enabled();
+        let prompt_caching = crate::config::prompt_caching_enabled();
+        let cache_warming = crate::config::cache_warming_enabled();
+        let max_agents = crate::crew::max_concurrent_agents();
+        let mut conc_seg = div().flex().p(px(3.)).gap(px(2.)).rounded(px(10.)).bg(t.selected);
+        for n in [2usize, 4, 6, 8] {
+            let on = max_agents == n;
+            conc_seg = conc_seg.child(
+                div()
+                    .id(SharedString::from(format!("conc-{n}")))
+                    .h(px(26.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(if on { t.text } else { t.muted })
+                    .when(on, |d| d.bg(t.canvas))
+                    .hover(|s| s.text_color(t.text))
+                    .child(format!("{n}"))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = crate::db::set_pref("max_concurrent_agents", serde_json::json!(n));
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let eff_entity = cx.entity();
+        let effort_slider_block = div()
+            .py(px(12.))
+            .child(crate::ui::effort_slider::effort_slider_panel(
+                "settings-eff",
+                self.effort_level,
+                Some("Persisted across sessions · Default recommended: Medium".into()),
+                crate::config::reduced_motion_enabled(),
+                cx,
+                move |next: crate::ui::effort_slider::EffortLevel, _, cx| {
+                    eff_entity.update(cx, |this, cx| this.set_effort_level(next, cx));
+                },
+            ));
+        out.push(self.group("Reasoning & effort", vec![effort_slider_block.into_any_element()], cx));
+
+        let img_model = crate::multimodal::configured_image_model();
+        let mut img_seg = div().flex().flex_wrap().p(px(3.)).gap(px(2.)).rounded(px(10.)).bg(t.selected);
+        for (val, lbl) in [
+            ("openai/gpt-image-1", "GPT Image 1"),
+            ("openai/dall-e-3", "DALL-E 3"),
+            ("openrouter/black-forest-labs/flux.2-pro", "Flux 2 Pro"),
+        ] {
+            let on = img_model == val;
+            let v = val.to_string();
+            img_seg = img_seg.child(
+                div()
+                    .id(SharedString::from(format!("imgm-{val}")))
+                    .h(px(26.))
+                    .px(px(9.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(if on { t.text } else { t.muted })
+                    .when(on, |d| d.bg(t.canvas))
+                    .child(lbl)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = crate::db::set_pref("image_model", serde_json::json!(v));
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let aud_model = crate::multimodal::configured_audio_model();
+        let mut aud_seg = div().flex().p(px(3.)).gap(px(2.)).rounded(px(10.)).bg(t.selected);
+        for (val, lbl) in [("local/kokoro", "Local Neural"), ("openai/tts-1", "OpenAI TTS")] {
+            let on = aud_model == val;
+            let v = val.to_string();
+            aud_seg = aud_seg.child(
+                div()
+                    .id(SharedString::from(format!("audm-{val}")))
+                    .h(px(26.))
+                    .px(px(9.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(if on { t.text } else { t.muted })
+                    .when(on, |d| d.bg(t.canvas))
+                    .child(lbl)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = crate::db::set_pref("audio_model", serde_json::json!(v));
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let vid_model = crate::multimodal::configured_video_model();
+        let mut vid_seg = div().flex().p(px(3.)).gap(px(2.)).rounded(px(10.)).bg(t.selected);
+        for (val, lbl) in [("", "Off"), ("gemini/veo-2", "Veo"), ("openai/sora", "Sora")] {
+            let on = vid_model == val;
+            let v = val.to_string();
+            vid_seg = vid_seg.child(
+                div()
+                    .id(SharedString::from(format!("vidm-{lbl}")))
+                    .h(px(26.))
+                    .px(px(9.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(if on { t.text } else { t.muted })
+                    .when(on, |d| d.bg(t.canvas))
+                    .child(lbl)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = crate::db::set_pref("video_model", serde_json::json!(v));
+                        cx.notify();
+                    })),
+            );
+        }
+
+        out.push(self.group(
+            "Multimodal models",
+            vec![
+                self.icon_row("image", tr("Image generation"), Some(tr("Provider used when generating or editing images")), None, img_seg.into_any_element(), cx).into_any_element(),
+                self.icon_row("mic", tr("Audio & voice"), Some(tr("Local Kokoro/Whisper or cloud speech synthesis")), None, aud_seg.into_any_element(), cx).into_any_element(),
+                self.icon_row("cube", tr("Video generation"), Some(tr("Honest routing to configured video provider")), None, vid_seg.into_any_element(), cx).into_any_element(),
+            ],
+            cx,
+        ));
+
+        let caps = vec![
+            self.icon_row(
+                "bolt",
+                tr("Prompt caching"),
+                Some(tr("Reuse system prompt, skills, and conversation prefixes across turns to cut latency and input token cost")),
+                None,
+                toggle("cap-pcache", prompt_caching, cx)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        crate::config::set_prompt_caching_enabled(!prompt_caching);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.icon_row(
+                "clock",
+                tr("Keep Anthropic cache warm"),
+                Some(tr("Gently refreshes Claude's 5-minute prompt cache during short pauses in active coding sessions so follow-up turns avoid full cache writes")),
+                None,
+                toggle("cap-warmer", cache_warming, cx)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        crate::config::set_cache_warming_enabled(!cache_warming);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.icon_row(
+                "bolt",
+                tr("Compact greeting context"),
+                Some(tr("Trim heavy workspace dumps on simple greetings like 'hi' while keeping full skills, thinking, and tools active for real tasks")),
+                None,
+                toggle("cap-fastpath", fast_path, cx)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        crate::config::set_trivial_fast_path_enabled(!fast_path);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.icon_row(
+                "crew",
+                tr("Max parallel agents"),
+                Some(tr("Maximum concurrent Crew agents and parallel delegations")),
+                None,
+                conc_seg.into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.icon_row(
                 "agent",
                 tr("Currents"),
                 Some(tr("Consult multiple models in parallel and synthesize the strongest answer")),
-                Some("Beta"),
+                None,
                 toggle("cap-team", team, cx)
                     .on_click(cx.listener(move |_, _, _, cx| {
                         let _ = crate::db::set_pref("agent_team", serde_json::json!(!team));
@@ -1990,87 +2224,197 @@ impl VouyApp {
                     .into_any_element(),
                 cx,
             )
-            .into_any_element()];
-        if cfg!(target_os = "macos") {
-            caps.push(
-                self.icon_row(
-                    "laptop",
-                    tr("Computer use"),
-                    Some(tr("Allow Vouy to inspect open apps, capture the screen, and automate macOS")),
-                    Some("Beta"),
-                    toggle("cap-cu", comp, cx)
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            let _ = crate::db::set_pref("computer_use", serde_json::json!(!comp));
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                    cx,
-                )
-                .into_any_element(),
-            );
-        }
-        out.push(self.group("Capabilities", caps, cx));
+            .into_any_element(),
+            self.icon_row(
+                "laptop",
+                tr("Computer use"),
+                Some(tr("Allow Vouy and Glide to inspect open apps, capture the screen, and automate desktop actions across macOS, Linux, and Windows")),
+                None,
+                toggle("cap-cu", comp, cx)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = crate::db::set_pref("computer_use", serde_json::json!(!comp));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+        ];
+        out.push(self.group("Capabilities & limits", caps, cx));
         out
     }
 
     fn page_memory(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
-        let raw = crate::greet::memory();
-        let lines: Vec<String> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
-        let mut out = vec![self.heading("Memory", "Everything Vouy remembers about you, your preferences, and your projects. Saved locally on your machine.", cx)];
+        let mem_on = crate::memory::enabled();
+        let rows_data = crate::memory::list_all();
+        let mut out = vec![self.heading("Memory", "Persistent global and project-scoped memory stored in local SQLite. API keys and secrets are automatically blocked.", cx)];
+        out.push(self.group(
+            "Memory settings",
+            vec![self.row(
+                tr("Enable persistent memory"),
+                Some(tr("Retrieve relevant preferences and project decisions across sessions without bloating every prompt")),
+                toggle("mem-master", mem_on, cx)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        crate::memory::set_enabled(!mem_on);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element()],
+            cx,
+        ));
         let add_row = div()
             .py(px(10.))
             .flex()
             .items_center()
             .gap(px(8.))
             .child(div().flex_1().child(field(&self.prefs.memory_note, cx)))
-            .child(button("mem-add", tr("Add"), true, cx).on_click(cx.listener(|this, _, _, cx| {
-                let text = this.prefs.memory_note.read(cx).text().trim().to_string();
-                if !text.is_empty() {
-                    let path = crate::greet::memory_path();
-                    if let Some(p) = path.parent() {
-                        let _ = std::fs::create_dir_all(p);
-                    }
-                    let mut cur = std::fs::read_to_string(&path).unwrap_or_default();
-                    if !cur.is_empty() && !cur.ends_with('\n') {
-                        cur.push('\n');
-                    }
-                    cur.push_str("- ");
-                    cur.push_str(&text);
-                    cur.push('\n');
-                    let _ = std::fs::write(&path, cur);
-                    this.prefs.memory_note.update(cx, |i, cx| i.set_text(String::new(), cx));
-                    cx.notify();
-                }
-            })));
+            .child(button("mem-add-global", tr("Add Global"), true, cx).on_click(cx.listener(|this, _, _, cx| this.add_memory_note("global", cx))))
+            .child(button("mem-add-proj", tr("Add Project"), false, cx).on_click(cx.listener(|this, _, _, cx| this.add_memory_note("project", cx))));
         out.push(self.group("Add a memory", vec![add_row.into_any_element()], cx));
-        if lines.is_empty() {
+        if rows_data.is_empty() {
             out.push(div().pt(px(12.)).text_size(px(13.)).text_color(t.muted).child(tr("Nothing saved yet. Add a note above or tell Vouy to remember something in chat.")).into_any_element());
         } else {
-            let rows: Vec<AnyElement> = lines
-                .iter()
-                .enumerate()
-                .map(|(idx, line)| {
-                    let display = line.trim_start_matches("- ").trim_start_matches("* ").to_string();
+            let rows: Vec<AnyElement> = rows_data
+                .into_iter()
+                .map(|row| {
+                    let id = row.id;
+                    let enabled = row.enabled;
+                    let scope_label = if row.scope == "project" {
+                        let folder = std::path::Path::new(&row.project_path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "Project".into());
+                        format!("Project · {folder}")
+                    } else {
+                        "Global".into()
+                    };
                     div()
                         .py(px(10.))
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(10.))
-                        .child(div().flex_1().min_w_0().text_size(px(13.5)).text_color(t.text).child(display))
-                        .child(icon_button(SharedString::from(format!("mem-del-{idx}")), "close", 13., cx, cx.listener(move |_, _, _, cx| {
-                            let path = crate::greet::memory_path();
-                            let cur = std::fs::read_to_string(&path).unwrap_or_default();
-                            let next: Vec<&str> = cur.lines().map(str::trim).filter(|l| !l.is_empty()).enumerate().filter(|(i, _)| *i != idx).map(|(_, l)| l).collect();
-                            let _ = std::fs::write(&path, if next.is_empty() { String::new() } else { format!("{}\n", next.join("\n")) });
-                            cx.notify();
-                        })).size(px(24.)).rounded_full())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .text_color(if enabled { t.text } else { t.faint })
+                                        .child(row.content),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .text_size(px(11.5))
+                                        .text_color(t.faint)
+                                        .child(scope_label)
+                                        .child("·")
+                                        .child(row.category),
+                                ),
+                        )
+                        .child(
+                            toggle(SharedString::from(format!("mem-en-{id}")), enabled, cx).on_click(cx.listener(move |_, _, _, cx| {
+                                let _ = crate::memory::set_item_enabled(id, !enabled);
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            icon_button(SharedString::from(format!("mem-del-{id}")), "close", 13., cx, cx.listener(move |this, _, _, cx| {
+                                let res = crate::memory::remove(id);
+                                this.done(res, "Memory deleted", false, cx);
+                            }))
+                            .size(px(24.))
+                            .rounded_full(),
+                        )
                         .into_any_element()
                 })
                 .collect();
-            out.push(self.group("Saved notes", rows, cx));
+            out.push(self.group("Saved memories", rows, cx));
         }
+        out
+    }
+
+    fn page_import(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let scans = crate::import::scan_all();
+        let total_sessions: usize = scans.iter().map(|s| s.sessions).sum();
+        let total_projects: usize = scans.iter().map(|s| s.projects).sum();
+        let mut out = vec![self.heading(
+            "Import",
+            "Bring your existing projects, chats, and session history from Claude Code, Codex, OpenCode, Antigravity, Gemini CLI, Cursor, Aider, and Continue right into Vouy so you can keep going.",
+            cx,
+        )];
+        let summary = if total_sessions == 0 && total_projects == 0 {
+            tr("No external sessions detected on this machine yet.")
+        } else {
+            format!("Found {total_sessions} session(s) and {total_projects} project(s) ready to import.")
+        };
+        out.push(self.group(
+            "Import all",
+            vec![self
+                .row(
+                    tr("Import everything"),
+                    Some(summary),
+                    button("imp-all", tr("Import all"), total_sessions > 0 || total_projects > 0, cx)
+                        .on_click(cx.listener(|this, _, _, cx| match crate::import::import_all() {
+                            Ok(r) => {
+                                this.projects = crate::threads::load();
+                                let msg = format!("Imported {} session(s) and {} project(s).", r.imported_sessions, r.imported_projects);
+                                this.done(Ok(()), &msg, false, cx);
+                            }
+                            Err(e) => this.done(Err(e), "", false, cx),
+                        }))
+                        .into_any_element(),
+                    cx,
+                )
+                .into_any_element()],
+            cx,
+        ));
+        let rows: Vec<AnyElement> = scans
+            .into_iter()
+            .filter_map(|scan| {
+                let src = scan.source?;
+                let found = scan.sessions > 0 || scan.projects > 0;
+                let detail = if found {
+                    format!("{} session(s) · {} project(s)", scan.sessions, scan.projects)
+                } else {
+                    tr("Not detected")
+                };
+                Some(
+                    self.row(
+                        scan.label.clone(),
+                        Some(detail),
+                        button(SharedString::from(format!("imp-{}", scan.id)), tr("Import"), false, cx)
+                            .on_click(cx.listener(move |this, _, _, cx| match crate::import::import_source(src) {
+                                Ok(r) => {
+                                    this.projects = crate::threads::load();
+                                    let msg = format!(
+                                        "Imported from {}: {} session(s), {} project(s).",
+                                        src.label(),
+                                        r.imported_sessions,
+                                        r.imported_projects
+                                    );
+                                    this.done(Ok(()), &msg, false, cx);
+                                }
+                                Err(e) => this.done(Err(e), "", false, cx),
+                            }))
+                            .into_any_element(),
+                        cx,
+                    )
+                    .into_any_element(),
+                )
+            })
+            .collect();
+        out.push(self.group("Supported apps & CLIs", rows, cx));
         out
     }
 
@@ -2083,6 +2427,7 @@ impl VouyApp {
             Section::General => self.page_general(cx),
             Section::Appearance => self.page_appearance(cx),
             Section::Memory => self.page_memory(cx),
+            Section::Import => self.page_import(cx),
             Section::Providers => self.page_providers(cx),
             Section::Runtime => self.page_runtime(cx),
             Section::Skills => self.page_skills(cx),

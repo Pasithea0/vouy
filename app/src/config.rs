@@ -99,7 +99,8 @@ pub fn add_copilot(token: &str) -> Result<(), String> {
 
 fn settings() -> Value {
     let v = read(&dir().join("settings.json"));
-    if v.is_object() { v } else { json!({"provider": "grok", "models": {}, "providers": {}}) }
+    // Never force a specific vendor (such as Grok) when no provider is set up yet.
+    if v.is_object() { v } else { json!({"models": {}, "providers": {}}) }
 }
 
 fn save_settings(v: &Value) -> Result<(), String> {
@@ -357,10 +358,22 @@ pub fn remove_provider(name: &str) -> Result<(), String> {
     obj(&mut s, "providers").remove(name);
     obj(&mut s, "models").remove(name);
     if s["provider"].as_str() == Some(name) {
-        s["provider"] = json!("grok");
+        let next = s["providers"]
+            .as_object()
+            .and_then(|m| m.keys().next().cloned());
+        if let Some(alt) = next {
+            s["provider"] = json!(alt);
+        } else if let Some(root) = s.as_object_mut() {
+            root.remove("provider");
+        }
     }
     save_settings(&s)?;
     remove_key(name)
+}
+
+pub fn has_connected_provider() -> bool {
+    let (_, list) = providers();
+    list.iter().any(|p| p.connected)
 }
 
 pub fn login(login: &str) -> std::io::Result<std::process::Child> {
@@ -592,7 +605,7 @@ pub struct Preset {
 pub const PRESETS: [Preset; 31] = [
     Preset { name: "copilot", label: "GitHub Copilot", url: "https://api.githubcopilot.com", protocol: 0, model: "gpt-4.1", key: false },
     Preset { name: "openrouter", label: "OpenRouter", url: "https://openrouter.ai/api/v1", protocol: 0, model: "openrouter/auto", key: true },
-    Preset { name: "anthropic", label: "Anthropic (Claude Sonnet, Opus)", url: "https://api.anthropic.com/v1", protocol: 1, model: "claude-sonnet-5-5", key: true },
+    Preset { name: "anthropic", label: "Anthropic (Claude Sonnet, Opus)", url: "https://api.anthropic.com/v1", protocol: 1, model: "claude-sonnet-4-5", key: true },
     Preset { name: "deepseek", label: "DeepSeek", url: "https://api.deepseek.com/v1", protocol: 0, model: "deepseek-chat", key: true },
     Preset { name: "xai", label: "xAI", url: "https://api.x.ai/v1", protocol: 0, model: "", key: true },
     Preset { name: "gemini", label: "Google AI Studio", url: "https://generativelanguage.googleapis.com/v1beta/openai", protocol: 0, model: "gemini-2.5-flash", key: true },
@@ -817,7 +830,7 @@ pub fn persistent_mode_enabled() -> bool {
 }
 
 pub fn crew_beta_enabled() -> bool {
-    crate::db::pref("beta_crew").and_then(|v| v.as_bool()).unwrap_or(false)
+    crate::db::pref("beta_crew").and_then(|v| v.as_bool()).unwrap_or(true)
 }
 
 pub fn set_crew_beta_enabled(v: bool) {
@@ -825,11 +838,43 @@ pub fn set_crew_beta_enabled(v: bool) {
 }
 
 pub fn glide_beta_enabled() -> bool {
-    crate::db::pref("beta_glide").and_then(|v| v.as_bool()).unwrap_or(false)
+    crate::db::pref("beta_glide").and_then(|v| v.as_bool()).unwrap_or(true)
 }
 
 pub fn set_glide_beta_enabled(v: bool) {
     let _ = crate::db::set_pref("beta_glide", json!(v));
+}
+
+pub fn trivial_fast_path_enabled() -> bool {
+    crate::db::pref("trivial_fast_path").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
+pub fn set_trivial_fast_path_enabled(v: bool) {
+    let _ = crate::db::set_pref("trivial_fast_path", json!(v));
+}
+
+pub fn prompt_caching_enabled() -> bool {
+    crate::db::pref("prompt_caching").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
+pub fn set_prompt_caching_enabled(v: bool) {
+    let _ = crate::db::set_pref("prompt_caching", json!(v));
+}
+
+pub fn cache_warming_enabled() -> bool {
+    crate::db::pref("cache_warming").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
+pub fn set_cache_warming_enabled(v: bool) {
+    let _ = crate::db::set_pref("cache_warming", json!(v));
+}
+
+pub fn reduced_motion_enabled() -> bool {
+    crate::db::pref("reduced_motion").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub fn set_reduced_motion_enabled(v: bool) {
+    let _ = crate::db::set_pref("reduced_motion", json!(v));
 }
 
 pub fn play_done_sound() {

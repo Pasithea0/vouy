@@ -38,6 +38,7 @@ const mcp_contract = @import("../core/mcp/mcp_contract.zig");
 const sessions = @import("sessions.zig");
 const client_instructions = @import("client_instructions.zig");
 const agent_runtime = @import("../core/agent/agent_runtime.zig");
+const turn_router = @import("../core/agent/runtime/turn_router.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const diff_mod = @import("../core/output/diff.zig");
@@ -3028,6 +3029,16 @@ fn maybeStartAcpTitleTask(
     if (!state.session_titles or recovery) return;
     if (session.title_task != null) return;
     if (session.session_rt.agent.history.items.len != 0) return;
+    // Skip spending a secondary LLM call just to title a brief greeting ("hi").
+    if (turn_router.classifyTurn(.{
+        .prompt = prompt_text,
+        .is_root_agent = true,
+        .history_has_tools = false,
+        .has_images = false,
+        .has_attached_files = false,
+        .is_resumed = recovery,
+        .fast_path_enabled = turn_router.isTrivialFastPathEnvEnabled(),
+    }) == .trivial_chat) return;
     const session_id = session.sink.id() orelse return;
     const call = switch (acpTitleCall(state, session)) {
         .ready => |ready| ready,

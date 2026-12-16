@@ -173,7 +173,7 @@ fn read_capped(path: &str) -> Option<(String, bool)> {
 }
 
 fn git_text(cwd: &str, args: &[&str]) -> Option<String> {
-    let o = std::process::Command::new("git").arg("-C").arg(cwd).args(args).output().ok()?;
+    let o = crate::engine::silent_cmd("git").arg("-C").arg(cwd).args(args).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).to_string())
 }
 
@@ -622,7 +622,7 @@ impl VouyApp {
                                         let _ = cx
                                             .background_executor()
                                             .spawn(async move {
-                                                let _ = std::process::Command::new("git").args(["checkout", "--", "."]).current_dir(&dir).status();
+                                                let _ = crate::engine::silent_cmd("git").args(["checkout", "--", "."]).current_dir(&dir).status();
                                             })
                                             .await;
                                         let _ = this.update(cx, |app, cx| {
@@ -1501,10 +1501,24 @@ impl VouyApp {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(6.))
+                .gap(px(8.))
                 .px(px(24.))
-                .child(appear("fl-empty", div().text_size(px(13.)).text_color(t.muted).child(tr("No folios yet")), 4.))
-                .child(div().text_size(px(12.)).text_color(t.faint).child(tr("Ask Vouy to write a spec, guide, or diagram in a folio.")))
+                .child(appear("fl-empty", div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child(tr("No folios yet")), 4.))
+                .child(div().text_center().text_size(px(12.)).text_color(t.faint).child(tr("Ask Vouy to create a spec, interactive chart, table, slide deck, HTML preview, or diff in a folio.")))
+                .child(
+                    div().pt(px(4.)).child(
+                        crate::ui::button("fl-new-empty", tr("New folio"), false, cx).on_click(cx.listener(|this, _, _, cx| {
+                            let scope = this.folio_key();
+                            if let Ok(f) = crate::folios::upsert(&scope, None, "Notes", "markdown", "# Notes\n\nWrite specs, tables, or docs here.") {
+                                this.folio_scope = scope.clone();
+                                this.folios = crate::folios::load_all(&scope);
+                                this.active_folio = Some(f.id);
+                                this.folio_editing = false;
+                                cx.notify();
+                            }
+                        })),
+                    ),
+                )
                 .into_any_element();
         }
         let active = self
@@ -1523,28 +1537,310 @@ impl VouyApp {
                 .px(px(10.))
                 .flex()
                 .items_center()
+                .gap(px(5.))
                 .rounded(px(8.))
                 .cursor_pointer()
                 .text_size(px(12.))
                 .text_color(if on { t.text } else { t.muted })
-                .when(on, |d| d.bg(t.selected))
+                .when(on, |d| d.bg(t.selected).font_weight(FontWeight::MEDIUM))
                 .hover(|s| s.bg(t.hover).text_color(t.text))
                 .child(f.title.clone())
+                .child(div().text_size(px(10.)).text_color(t.faint).child(crate::folios::kind_badge(&f.kind)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.active_folio = Some(fid.clone());
+                    this.folio_editing = false;
+                    this.folio_slide = 0;
                     cx.notify();
                 }))
         });
         let copy_content = active.content.clone();
-        let save_content = active.content.clone();
-        let save_name = format!("{}.{}", active.id, if active.kind == "html" { "html" } else { "md" });
+        let save_folio = active.clone();
         let save_cwd = cwd.to_string();
         let del_id = active.id.clone();
-        let rendered = if active.kind == "markdown" || active.kind.is_empty() {
-            crate::markdown::render(&active.content, &t, 13.5)
+        let edit_seed = active.content.clone();
+        let edit_folio = active.clone();
+        let preview_folio = active.clone();
+        let is_html_previewable = matches!(active.kind.as_str(), "html" | "presentation" | "3d" | "diagram");
+
+        let rendered: AnyElement = if self.folio_editing {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.muted)
+                        .child(format!("Editing {} (v{})", active.title, active.version)),
+                )
+                .child(crate::ui::field(&self.folio_edit_input, cx))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(crate::ui::button("fl-save-edit", tr("Save changes"), true, cx).on_click(cx.listener(move |this, _, _, cx| {
+                            let updated = this.folio_edit_input.read(cx).text().to_string();
+                            let scope = this.folio_key();
+                            if let Ok(f) = crate::folios::upsert(&scope, Some(&edit_folio.id), &edit_folio.title, &edit_folio.kind, &updated) {
+                                this.folio_scope = scope.clone();
+                                this.folios = crate::folios::load_all(&scope);
+                                this.active_folio = Some(f.id);
+                                this.folio_editing = false;
+                                cx.notify();
+                            }
+                        })))
+                        .child(crate::ui::button("fl-cancel-edit", tr("Cancel"), false, cx).on_click(cx.listener(|this, _, _, cx| {
+                            this.folio_editing = false;
+                            cx.notify();
+                        }))),
+                )
+                .into_any_element()
+        } else if self.folio_source_view {
+            crate::markdown::code_block(&active.kind, &active.content, &t).into_any_element()
         } else {
-            crate::markdown::code_block(&active.kind, &active.content, &t)
+            match active.kind.as_str() {
+                "" | "markdown" | "mdx" => crate::markdown::render(&active.content, &t, 13.5).into_any_element(),
+                "table" | "spreadsheet" => {
+                    let (headers, rows) = crate::folios::parse_table(&active.content);
+                    if headers.is_empty() {
+                        crate::markdown::code_block("csv", &active.content, &t).into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.faint)
+                                    .child(format!("{} rows · {} columns", rows.len(), headers.len())),
+                            )
+                            .child(
+                                div()
+                                    .rounded(px(10.))
+                                    .border_1()
+                                    .border_color(t.line_strong)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .bg(t.field)
+                                            .border_b_1()
+                                            .border_color(t.line_strong)
+                                            .children(headers.iter().map(|h| {
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(72.))
+                                                    .px(px(10.))
+                                                    .py(px(7.))
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.text)
+                                                    .truncate()
+                                                    .child(h.clone())
+                                            })),
+                                    )
+                                    .children(rows.iter().take(120).enumerate().map(|(ri, row)| {
+                                        div()
+                                            .flex()
+                                            .when(ri % 2 == 1, |d| d.bg(t.hover.opacity(0.45)))
+                                            .border_b_1()
+                                            .border_color(t.line_strong.opacity(0.5))
+                                            .children(row.iter().map(|cell| {
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(72.))
+                                                    .px(px(10.))
+                                                    .py(px(6.))
+                                                    .text_size(px(12.))
+                                                    .text_color(t.soft)
+                                                    .truncate()
+                                                    .child(cell.clone())
+                                            }))
+                                    })),
+                            )
+                            .into_any_element()
+                    }
+                }
+                "chart" => {
+                    let series = crate::folios::parse_chart_series(&active.content);
+                    if series.is_empty() {
+                        crate::markdown::code_block("json", &active.content, &t).into_any_element()
+                    } else {
+                        let max_v = series.iter().map(|(_, v)| v.abs()).fold(1.0_f64, f64::max);
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .p(px(12.))
+                            .rounded(px(12.))
+                            .bg(t.field)
+                            .border_1()
+                            .border_color(t.line_strong)
+                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(active.title.clone()))
+                            .children(series.into_iter().map(|(label, val)| {
+                                let frac = ((val.abs() / max_v) as f32).clamp(0.03, 1.0);
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_between()
+                                            .text_size(px(12.))
+                                            .child(div().text_color(t.soft).child(label))
+                                            .child(div().font_family("Geist Mono").text_color(t.text).child(format!("{val:.1}"))),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(8.))
+                                            .rounded_full()
+                                            .bg(t.line_strong)
+                                            .overflow_hidden()
+                                            .child(div().h_full().w(gpui::relative(frac)).rounded_full().bg(t.accent)),
+                                    )
+                            }))
+                            .into_any_element()
+                    }
+                }
+                "presentation" => {
+                    let slides = crate::folios::parse_slides(&active.content);
+                    let total = slides.len().max(1);
+                    let idx = self.folio_slide.min(total - 1);
+                    let body = slides.get(idx).cloned().unwrap_or_default();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .p(px(20.))
+                                .min_h(px(240.))
+                                .rounded(px(14.))
+                                .bg(t.field)
+                                .border_1()
+                                .border_color(t.line_strong)
+                                .child(crate::markdown::render(&body, &t, 14.)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(crate::ui::button("fl-slide-prev", tr("Previous"), false, cx).on_click(cx.listener(|this, _, _, cx| {
+                                    this.folio_slide = this.folio_slide.saturating_sub(1);
+                                    cx.notify();
+                                })))
+                                .child(div().text_size(px(12.)).font_family("Geist Mono").text_color(t.muted).child(format!("{} / {}", idx + 1, total)))
+                                .child(crate::ui::button("fl-slide-next", tr("Next"), false, cx).on_click(cx.listener(move |this, _, _, cx| {
+                                    this.folio_slide = (this.folio_slide + 1).min(total.saturating_sub(1));
+                                    cx.notify();
+                                }))),
+                        )
+                        .into_any_element()
+                }
+                "diff" => {
+                    div()
+                        .rounded(px(10.))
+                        .bg(t.code_bg)
+                        .border_1()
+                        .border_color(t.line_strong)
+                        .p(px(10.))
+                        .font_family("Geist Mono")
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .flex()
+                        .flex_col()
+                        .children(active.content.lines().take(400).map(|line| {
+                            let (bg, fg) = if line.starts_with('+') && !line.starts_with("+++") {
+                                (Some(gpui::hsla(0.36, 0.55, 0.35, 0.16)), t.good)
+                            } else if line.starts_with('-') && !line.starts_with("---") {
+                                (Some(gpui::hsla(0.0, 0.65, 0.45, 0.16)), t.danger)
+                            } else if line.starts_with("@@") {
+                                (Some(t.hover), t.accent)
+                            } else {
+                                (None, t.soft)
+                            };
+                            div()
+                                .px(px(6.))
+                                .rounded(px(3.))
+                                .when_some(bg, |d, c| d.bg(c))
+                                .text_color(fg)
+                                .child(line.to_string())
+                        }))
+                        .into_any_element()
+                }
+                "terminal" => {
+                    div()
+                        .rounded(px(10.))
+                        .bg(t.code_bg)
+                        .border_1()
+                        .border_color(t.line_strong)
+                        .p(px(12.))
+                        .font_family("Geist Mono")
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(t.text)
+                        .child(active.content.clone())
+                        .into_any_element()
+                }
+                "media" => {
+                    let trimmed = active.content.trim();
+                    let p = std::path::PathBuf::from(trimmed);
+                    if p.is_file() {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(gpui::img(p.clone()).w_full().max_h(px(420.)).rounded(px(10.)).object_fit(gpui::ObjectFit::Contain))
+                            .child(div().text_size(px(11.5)).font_family("Geist Mono").text_color(t.muted).child(trimmed.to_string()))
+                            .into_any_element()
+                    } else {
+                        crate::markdown::render(&active.content, &t, 13.5).into_any_element()
+                    }
+                }
+                "html" | "3d" | "diagram" => {
+                    let pf = preview_folio.clone();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .p(px(12.))
+                                .rounded(px(12.))
+                                .bg(t.field)
+                                .border_1()
+                                .border_color(t.line_strong)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(format!("Sandboxed {} artifact", crate::folios::kind_badge(&active.kind))))
+                                        .child(div().text_size(px(11.5)).text_color(t.faint).child("Isolated with Content-Security-Policy")),
+                                )
+                                .child(crate::ui::button("fl-open-sandbox", tr("Open Preview"), true, cx).on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Ok(path) = crate::folios::write_sandbox_html(&pf) {
+                                        let url = format!("file://{}", path.display());
+                                        this.open_link(url, cx);
+                                    }
+                                }))),
+                        )
+                        .child(crate::markdown::code_block(&active.kind, &active.content, &t))
+                        .into_any_element()
+                }
+                _ => crate::markdown::code_block(&active.kind, &active.content, &t).into_any_element(),
+            }
         };
+
         div()
             .flex_1()
             .min_h_0()
@@ -1559,6 +1855,53 @@ impl VouyApp {
                     .gap(px(4.))
                     .child(div().flex_1().min_w_0().flex().items_center().gap(px(4.)).overflow_x_hidden().children(pills))
                     .child(
+                        icon_button("fl-new", "plus", 13., cx, cx.listener(|this, _, _, cx| {
+                            let scope = this.folio_key();
+                            let n = this.folios.len() + 1;
+                            if let Ok(f) = crate::folios::upsert(&scope, None, &format!("Folio {n}"), "markdown", &format!("# Folio {n}\n\n")) {
+                                this.folio_scope = scope.clone();
+                                this.folios = crate::folios::load_all(&scope);
+                                this.active_folio = Some(f.id);
+                                this.folio_editing = false;
+                                cx.notify();
+                            }
+                        }))
+                        .size(px(26.))
+                        .rounded(px(8.)),
+                    )
+                    .child(
+                        icon_button("fl-src", "code", 13., cx, cx.listener(|this, _, _, cx| {
+                            this.folio_source_view = !this.folio_source_view;
+                            this.folio_editing = false;
+                            cx.notify();
+                        }))
+                        .size(px(26.))
+                        .rounded(px(8.)),
+                    )
+                    .child(
+                        icon_button("fl-edit", "edit", 13., cx, cx.listener(move |this, _, _, cx| {
+                            this.folio_editing = !this.folio_editing;
+                            if this.folio_editing {
+                                this.folio_edit_input.update(cx, |i, cx| i.set_text(edit_seed.clone(), cx));
+                            }
+                            cx.notify();
+                        }))
+                        .size(px(26.))
+                        .rounded(px(8.)),
+                    )
+                    .when(is_html_previewable, |d| {
+                        let pf = active.clone();
+                        d.child(
+                            icon_button("fl-preview", "globe", 13., cx, cx.listener(move |this, _, _, cx| {
+                                if let Ok(path) = crate::folios::write_sandbox_html(&pf) {
+                                    this.open_link(format!("file://{}", path.display()), cx);
+                                }
+                            }))
+                            .size(px(26.))
+                            .rounded(px(8.)),
+                        )
+                    })
+                    .child(
                         icon_button("fl-copy", "copy", 13., cx, move |_, _, cx| {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_content.clone()));
                         })
@@ -1568,9 +1911,9 @@ impl VouyApp {
                     .when(!save_cwd.is_empty(), |d| {
                         d.child(
                             icon_button("fl-save", "download", 13., cx, cx.listener(move |this, _, _, cx| {
-                                let dest = std::path::Path::new(&save_cwd).join(&save_name);
-                                let _ = std::fs::write(&dest, &save_content);
-                                this.open_link(format!("vouy-file:{}", dest.to_string_lossy()), cx);
+                                if let Ok(dest) = crate::folios::export_safe(&save_folio, &save_cwd) {
+                                    this.open_link(format!("vouy-file:{}", dest.to_string_lossy()), cx);
+                                }
                             }))
                             .size(px(26.))
                             .rounded(px(8.)),
@@ -1581,6 +1924,7 @@ impl VouyApp {
                             let scope = this.folio_key();
                             crate::folios::remove(&scope, &del_id);
                             this.folio_scope.clear();
+                            this.folio_editing = false;
                             this.refresh_folios();
                             cx.notify();
                         }))

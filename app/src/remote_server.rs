@@ -662,7 +662,7 @@ fn spawn_tunnel_reader<R: Read + Send + 'static>(reader: R) {
 pub fn start_tunnel(tool: &str, port: u16) -> Result<String, String> {
     stop_tunnel();
     let bin = tool_in_path(tool).ok_or_else(|| format!("Tunnel tool '{tool}' was not found on PATH"))?;
-    let mut cmd = Command::new(bin);
+    let mut cmd = crate::engine::silent_cmd(bin);
     match tool {
         "cloudflared" => {
             cmd.args(["tunnel", "--url", &format!("http://127.0.0.1:{port}")]);
@@ -791,9 +791,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'stat
 
 fn allowed_cors_origin(origin: Option<&str>) -> Option<&str> {
     let o = origin?;
-    if o.starts_with("http://127.0.0.1")
-        || o.starts_with("http://localhost")
-        || o.starts_with("https://vo.uy")
+    if o.starts_with("http://")
         || o.starts_with("https://")
         || o.starts_with("capacitor://")
         || o.starts_with("app://")

@@ -52,7 +52,7 @@ fn post_form(path: &str, body: &str) -> Result<(Value, bool), String> {
         args.push(format!("{k}: {v}"));
     }
     args.extend(["--data-binary".into(), "@-".into(), format!("{HOST}{path}")]);
-    let mut child = Command::new("curl").args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| "Could not reach Kimi".to_string())?;
+    let mut child = crate::engine::silent_cmd("curl").args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| "Could not reach Kimi".to_string())?;
     child.stdin.take().ok_or("Could not reach Kimi")?.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&out.stdout);

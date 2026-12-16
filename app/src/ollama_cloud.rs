@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 pub const NAME: &str = "ollama-cloud";
 
 pub fn sign_in() -> Result<(), String> {
-    let out = Command::new("ollama").arg("signin").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let out = crate::engine::silent_cmd("ollama").arg("signin").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let child = match out {
         Ok(c) => c,
         Err(_) => return Err("Install Ollama first from ollama.com".into()),
@@ -35,7 +35,7 @@ pub fn settings_entry() -> Value {
 }
 
 pub fn models() -> Vec<String> {
-    let out = Command::new("curl").args(["-s", "-f", "-m", "8", "https://ollama.com/api/tags"]).stdout(Stdio::piped()).stderr(Stdio::null()).output();
+    let out = crate::engine::silent_cmd("curl").args(["-s", "-f", "-m", "8", "https://ollama.com/api/tags"]).stdout(Stdio::piped()).stderr(Stdio::null()).output();
     let Ok(out) = out else { return Vec::new() };
     let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     crate::model_catalog::parse_ids(&v).iter().map(|id| cloud_name(id)).collect()

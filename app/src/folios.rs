@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folio {
@@ -8,6 +8,7 @@ pub struct Folio {
     pub kind: String,
     pub content: String,
     pub updated_ms: u64,
+    pub version: u32,
 }
 
 fn dir(scope: &str) -> PathBuf {
@@ -40,7 +41,41 @@ fn from_value(v: Value) -> Option<Folio> {
         kind: v["kind"].as_str().unwrap_or("markdown").to_string(),
         content: v["content"].as_str().unwrap_or("").to_string(),
         updated_ms: v["updated_ms"].as_u64().unwrap_or(0),
+        version: v["version"].as_u64().unwrap_or(1) as u32,
     })
+}
+
+pub fn ext_for_kind(kind: &str) -> &'static str {
+    match kind.to_ascii_lowercase().as_str() {
+        "html" | "presentation" => "html",
+        "mdx" => "mdx",
+        "table" | "spreadsheet" => "csv",
+        "chart" => "json",
+        "diagram" => "mmd",
+        "diff" => "diff",
+        "3d" => "obj",
+        "terminal" => "log",
+        "code" => "txt",
+        _ => "md",
+    }
+}
+
+pub fn kind_badge(kind: &str) -> &'static str {
+    match kind.to_ascii_lowercase().as_str() {
+        "mdx" => "MDX",
+        "html" => "HTML",
+        "chart" => "Chart",
+        "table" => "Table",
+        "spreadsheet" => "Sheet",
+        "presentation" => "Slides",
+        "diagram" => "Diagram",
+        "diff" => "Diff",
+        "3d" => "3D",
+        "media" => "Media",
+        "terminal" => "Terminal",
+        "code" => "Code",
+        _ => "Doc",
+    }
 }
 
 pub fn load_all(scope: &str) -> Vec<Folio> {
@@ -61,12 +96,19 @@ pub fn upsert(scope: &str, id: Option<&str>, title: &str, kind: &str, content: &
     let root = dir(scope);
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let fid = id.map(str::trim).filter(|s| !s.is_empty()).map(slug).unwrap_or_else(|| slug(title));
+    let file_path = root.join(format!("{fid}.json"));
+    let prev_version = std::fs::read_to_string(&file_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["version"].as_u64())
+        .unwrap_or(0) as u32;
     let folio = Folio {
         id: fid.clone(),
         title: if title.trim().is_empty() { fid.clone() } else { title.trim().to_string() },
-        kind: if kind.trim().is_empty() { "markdown".into() } else { kind.trim().to_string() },
+        kind: if kind.trim().is_empty() { "markdown".into() } else { kind.trim().to_ascii_lowercase() },
         content: content.to_string(),
         updated_ms: now_ms(),
+        version: prev_version.saturating_add(1),
     };
     let val = json!({
         "id": folio.id,
@@ -74,9 +116,10 @@ pub fn upsert(scope: &str, id: Option<&str>, title: &str, kind: &str, content: &
         "kind": folio.kind,
         "content": folio.content,
         "updated_ms": folio.updated_ms,
+        "version": folio.version,
     });
     let text = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
-    std::fs::write(root.join(format!("{fid}.json")), text).map_err(|e| e.to_string())?;
+    std::fs::write(&file_path, text).map_err(|e| e.to_string())?;
     Ok(folio)
 }
 
@@ -85,22 +128,167 @@ pub fn remove(scope: &str, id: &str) {
     let _ = std::fs::remove_file(dir(scope).join(format!("{fid}.json")));
 }
 
+/// Safely exports a Folio into `<cwd>/.vouy-folios/` so it never overwrites
+/// unrelated project files.
+pub fn export_safe(folio: &Folio, cwd: &str) -> Result<PathBuf, String> {
+    let base = if cwd.trim().is_empty() {
+        crate::config::dir().join("exports")
+    } else {
+        Path::new(cwd).join(".vouy-folios")
+    };
+    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    let dest = base.join(format!("{}.{}", folio.id, ext_for_kind(&folio.kind)));
+    std::fs::write(&dest, &folio.content).map_err(|e| e.to_string())?;
+    Ok(dest)
+}
+
+/// Writes an isolated sandboxed HTML preview file with a strict CSP header so
+/// generated HTML/3D/Presentation folios can be safely previewed in the
+/// browser without access to the host app.
+pub fn write_sandbox_html(folio: &Folio) -> Result<PathBuf, String> {
+    let dir = crate::config::dir().join("cache/folio-preview");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{}.html", folio.id));
+    let csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' data: blob: 'unsafe-inline'; connect-src 'none';\">";
+    let html = if folio.content.to_ascii_lowercase().contains("<html") {
+        if folio.content.to_ascii_lowercase().contains("<head>") {
+            folio.content.replacen("<head>", &format!("<head>{csp}"), 1)
+        } else {
+            format!("{csp}\n{}", folio.content)
+        }
+    } else {
+        format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\">{csp}<title>{}</title>\
+             <style>body{{margin:24px;font-family:system-ui,-apple-system,sans-serif;background:#111216;color:#f4f4f5}}</style>\
+             </head><body>{}</body></html>",
+            folio.title, folio.content
+        )
+    };
+    std::fs::write(&path, html).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// Parses CSV/TSV or JSON array-of-objects into `(headers, rows)` for table
+/// and spreadsheet Folios.
+pub fn parse_table(content: &str) -> (Vec<String>, Vec<Vec<String>>) {
+    let trimmed = content.trim();
+    if trimmed.starts_with('[')
+        && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed)
+    {
+        let mut headers: Vec<String> = Vec::new();
+        for item in &arr {
+            if let Some(obj) = item.as_object() {
+                for k in obj.keys() {
+                    if !headers.contains(k) {
+                        headers.push(k.clone());
+                    }
+                }
+            }
+        }
+        let rows: Vec<Vec<String>> = arr
+            .iter()
+            .filter_map(|item| item.as_object())
+            .map(|obj| {
+                headers
+                    .iter()
+                    .map(|h| match obj.get(h) {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Null) | None => String::new(),
+                        Some(other) => other.to_string(),
+                    })
+                    .collect()
+            })
+            .collect();
+        return (headers, rows);
+    }
+
+    let delim = if trimmed.lines().next().is_some_and(|l| l.contains('\t')) { '\t' } else { ',' };
+    let mut lines = trimmed.lines().filter(|l| !l.trim().is_empty());
+    let Some(head_line) = lines.next() else { return (vec![], vec![]) };
+    let split = |line: &str| -> Vec<String> {
+        line.split(delim)
+            .map(|cell| cell.trim().trim_matches('"').to_string())
+            .collect()
+    };
+    let headers = split(head_line);
+    let rows = lines.map(split).collect();
+    (headers, rows)
+}
+
+/// Parses JSON `[{"label":..., "value":...}]` or `label,value` CSV rows for
+/// native chart Folios.
+pub fn parse_chart_series(content: &str) -> Vec<(String, f64)> {
+    let trimmed = content.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        let arr = v.as_array().or_else(|| v["data"].as_array());
+        if let Some(items) = arr {
+            return items
+                .iter()
+                .filter_map(|it| {
+                    let label = it["label"].as_str().or_else(|| it["name"].as_str())?.to_string();
+                    let val = it["value"].as_f64().or_else(|| it["y"].as_f64())?;
+                    Some((label, val))
+                })
+                .collect();
+        }
+    }
+    trimmed
+        .lines()
+        .filter_map(|line| {
+            let (l, r) = line.split_once(',')?;
+            let val = r.trim().parse::<f64>().ok()?;
+            Some((l.trim().trim_matches('"').to_string(), val))
+        })
+        .collect()
+}
+
+/// Splits presentation content on `---` dividers into slides.
+pub fn parse_slides(content: &str) -> Vec<String> {
+    let slides: Vec<String> = content
+        .split("\n---")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if slides.is_empty() {
+        vec![content.trim().to_string()]
+    } else {
+        slides
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn slugs_and_roundtrips() {
+    fn slugs_versions_and_roundtrips() {
         assert_eq!(slug("API Design Spec!"), "api-design-spec");
         assert_eq!(slug("   "), "folio");
         let scope = format!("test-{}", now_ms());
-        let f = upsert(&scope, None, "Architecture", "markdown", "# Hello\nWorld").unwrap();
-        assert_eq!(f.id, "architecture");
+        let f1 = upsert(&scope, None, "Architecture", "markdown", "# Hello\nWorld").unwrap();
+        assert_eq!(f1.id, "architecture");
+        assert_eq!(f1.version, 1);
+        let f2 = upsert(&scope, Some(&f1.id), "Architecture", "markdown", "# Hello v2").unwrap();
+        assert_eq!(f2.version, 2);
         let list = load_all(&scope);
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].content, "# Hello\nWorld");
-        remove(&scope, &f.id);
+        assert_eq!(list[0].content, "# Hello v2");
+        remove(&scope, &f1.id);
         assert!(load_all(&scope).is_empty());
         let _ = std::fs::remove_dir_all(dir(&scope));
+    }
+
+    #[test]
+    fn parses_tables_charts_and_slides() {
+        let (h, r) = parse_table("Model,Tokens\nBefore,6500\nAfter,120");
+        assert_eq!(h, vec!["Model", "Tokens"]);
+        assert_eq!(r.len(), 2);
+
+        let series = parse_chart_series(r#"[{"label":"Before","value":6500},{"label":"After","value":120}]"#);
+        assert_eq!(series.len(), 2);
+        assert_eq!(series[0].0, "Before");
+
+        let slides = parse_slides("# Slide 1\nBody\n---\n# Slide 2\nDone");
+        assert_eq!(slides.len(), 2);
     }
 }

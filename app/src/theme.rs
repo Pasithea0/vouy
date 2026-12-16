@@ -26,6 +26,12 @@ pub struct Theme {
 
 impl Global for Theme {}
 
+impl Theme {
+    pub fn is_dark(&self) -> bool {
+        self.canvas.l < 0.5
+    }
+}
+
 pub struct Preset {
     pub key: &'static str,
     pub label: &'static str,

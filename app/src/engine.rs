@@ -32,14 +32,21 @@ pub fn binary() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vouy-app"))
 }
 
-pub fn command() -> Command {
-    let mut cmd = Command::new(binary());
-    cmd.envs(environment());
+/// Spawns an external helper command without popping up a flashing console
+/// window on Windows (`CREATE_NO_WINDOW`).
+pub fn silent_cmd<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
+    cmd
+}
+
+pub fn command() -> Command {
+    let mut cmd = silent_cmd(binary());
+    cmd.envs(environment());
     cmd
 }
 
@@ -60,8 +67,18 @@ fn environment() -> Vec<(String, String)> {
     if let Some(lang) = crate::i18n::engine_lang() {
         env.push(("VOUY_LANG".into(), lang));
     }
-    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
-    env.push(("PATH".into(), format!("/opt/homebrew/bin:/usr/local/bin:{}:{path}", home.join(".local/bin").display())));
+    #[cfg(not(windows))]
+    {
+        let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+        env.push(("PATH".into(), format!("/opt/homebrew/bin:/usr/local/bin:{}:{path}", home.join(".local/bin").display())));
+    }
+    #[cfg(windows)]
+    {
+        let path = std::env::var("PATH").unwrap_or_default();
+        let local_bin = home.join(".local").join("bin");
+        let prog_bin = dirs::data_local_dir().unwrap_or_else(|| home.clone()).join("Programs").join("vouy").join("bin");
+        env.push(("PATH".into(), format!("{};{};{path}", prog_bin.display(), local_bin.display())));
+    }
     let settings = read_json(dir.join("settings.json"));
     let keys = read_json(dir.join("keys.json"));
     if let Some(providers) = settings["providers"].as_object() {
@@ -81,6 +98,22 @@ fn environment() -> Vec<(String, String)> {
         env.push(("no_proxy".into(), np.into()));
         env.push(("NO_PROXY".into(), np.into()));
     }
+    env.push((
+        "VOUY_TRIVIAL_FAST_PATH".into(),
+        if crate::config::trivial_fast_path_enabled() { "1".into() } else { "0".into() },
+    ));
+    env.push((
+        "VOUY_PROMPT_CACHING".into(),
+        if crate::config::prompt_caching_enabled() { "1".into() } else { "0".into() },
+    ));
+    env.push((
+        "VOUY_CACHE_WARMING".into(),
+        if crate::config::cache_warming_enabled() { "1".into() } else { "0".into() },
+    ));
+    env.push((
+        "VOUY_AUTO_COMPACT_PERCENT".into(),
+        crate::config::auto_compact_percent().to_string(),
+    ));
     env
 }
 
@@ -93,7 +126,7 @@ impl Engine {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("Couldn't start the Vouy engine: {e}"))?;
+            .map_err(|e| format!("Couldn't start a session: {e}"))?;
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let mut err = child.stderr.take().ok_or("no stderr")?;
@@ -143,7 +176,7 @@ impl Engine {
                             let res = if msg["error"].is_null() {
                                 Ok(msg["result"].clone())
                             } else {
-                                Err(msg["error"]["message"].as_str().unwrap_or("Engine error").to_string())
+                                Err(msg["error"]["message"].as_str().unwrap_or("Request failed").to_string())
                             };
                             let _ = done.send(res);
                         }
@@ -152,7 +185,7 @@ impl Engine {
                 }
             }
             for (_, done) in pending.lock().unwrap().drain() {
-                let _ = done.send(Err("The engine stopped.".into()));
+                let _ = done.send(Err("Session disconnected. Send again to reconnect.".into()));
             }
             let tail = stderr_tail.lock().unwrap().lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("").to_string();
             let _ = tx.unbounded_send((key, Incoming::Exited(tail)));
@@ -177,7 +210,7 @@ impl Engine {
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
-        self.call(method, params).await.unwrap_or_else(|_| Err("The engine stopped.".into()))
+        self.call(method, params).await.unwrap_or_else(|_| Err("Session disconnected. Send again to reconnect.".into()))
     }
 
     pub fn request_detached(&self, method: &str, params: Value) {
@@ -200,7 +233,19 @@ impl Engine {
     }
 
     pub async fn initialize(&self) -> Result<Value, String> {
-        let mut tools = vec![todo_tool(), bg_task_tool(), browser_inspect_tool(), browser_screenshot_tool(), folio_tool(), team_ask_tool(), computer_use_tool()];
+        let mut tools = vec![
+            todo_tool(),
+            bg_task_tool(),
+            browser_inspect_tool(),
+            browser_screenshot_tool(),
+            folio_tool(),
+            team_ask_tool(),
+            crew_delegate_tool(),
+            memory_manage_tool(),
+            media_generate_tool(),
+            document_create_tool(),
+            computer_use_tool(),
+        ];
         if crate::ios_sim::available() {
             tools.push(ios_simulator_tool());
         }
@@ -300,17 +345,93 @@ fn browser_screenshot_tool() -> Value {
 fn folio_tool() -> Value {
     json!({
         "name": "folio",
-        "description": "Create, update, list, or delete a Folio (a persistent side-panel document, spec, diagram, or page) beside the chat.",
+        "description": "Create, update, list, or delete a Folio (a rich interactive side-panel document, MDX page, HTML app, chart, table/spreadsheet, presentation deck, diagram, code diff, 3D model, media preview, or terminal output) beside the chat.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["create", "update", "list", "delete"]},
                 "id": {"type": "string"},
                 "title": {"type": "string"},
-                "kind": {"type": "string", "enum": ["markdown", "code", "html"]},
+                "kind": {"type": "string", "enum": ["markdown", "mdx", "code", "html", "chart", "table", "spreadsheet", "presentation", "diagram", "diff", "3d", "media", "terminal"]},
                 "content": {"type": "string"}
             },
             "required": ["action"]
+        }
+    })
+}
+
+fn crew_delegate_tool() -> Value {
+    json!({
+        "name": "crew_delegate",
+        "description": "Delegate a focused subtask to one or more specialized Crew AI agents in parallel (or automatically select the best-matching Crew agent by role and specialty). Actions: list, delegate.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "delegate"]},
+                "agent": {"type": "string", "description": "Optional specific Crew agent name or id."},
+                "agents": {"type": "array", "items": {"type": "string"}, "description": "Optional list of Crew agents to run concurrently in parallel."},
+                "task": {"type": "string", "description": "Clear, self-contained subtask prompt with expected deliverable."}
+            },
+            "required": ["action"]
+        }
+    })
+}
+
+fn memory_manage_tool() -> Value {
+    json!({
+        "name": "memory_manage",
+        "description": "Inspect, search, store, update, enable/disable, or delete persistent global and project-scoped memories across sessions. Never store API keys, tokens, or secrets.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "search", "add", "update", "toggle", "delete"]},
+                "scope": {"type": "string", "enum": ["global", "project", "all"]},
+                "category": {"type": "string"},
+                "content": {"type": "string"},
+                "tags": {"type": "string"},
+                "query": {"type": "string"},
+                "id": {"type": "integer"},
+                "enabled": {"type": "boolean"},
+                "limit": {"type": "integer"}
+            },
+            "required": ["action"]
+        }
+    })
+}
+
+fn media_generate_tool() -> Value {
+    json!({
+        "name": "media_generate",
+        "description": "Generate images, audio/speech, or video via configured multimodal providers (routes automatically when the active chat model lacks native support; reports honestly if unconfigured).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "modality": {"type": "string", "enum": ["image", "audio", "video"]},
+                "prompt": {"type": "string"},
+                "model": {"type": "string"},
+                "size": {"type": "string"},
+                "voice": {"type": "string"}
+            },
+            "required": ["modality", "prompt"]
+        }
+    })
+}
+
+fn document_create_tool() -> Value {
+    json!({
+        "name": "document_create",
+        "description": "Create real structured documents, interactive HTML presentations/slides, CSV spreadsheets, SVG charts, or 3D OBJ models on disk.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "format": {"type": "string", "enum": ["markdown", "html", "presentation", "spreadsheet", "csv", "chart", "svg", "3d", "obj", "json"]},
+                "title": {"type": "string"},
+                "content": {"type": "string"},
+                "output_path": {"type": "string"},
+                "slides": {"type": "array", "items": {"type": "object"}},
+                "data": {"type": "array", "items": {"type": "object"}}
+            },
+            "required": ["format", "title"]
         }
     })
 }
@@ -337,11 +458,13 @@ fn computer_use_tool() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list_apps", "screenshot", "open_app", "open_url", "click", "double_click", "right_click", "move", "type", "key", "scroll", "applescript"]},
+                "action": {"type": "string", "enum": ["list_apps", "screenshot", "open_app", "open_url", "click", "double_click", "right_click", "move", "drag", "type", "key", "scroll", "applescript"]},
                 "app": {"type": "string"},
                 "url": {"type": "string"},
                 "x": {"type": "number"},
                 "y": {"type": "number"},
+                "to_x": {"type": "number"},
+                "to_y": {"type": "number"},
                 "text": {"type": "string"},
                 "combo": {"type": "string"},
                 "dy": {"type": "integer"},

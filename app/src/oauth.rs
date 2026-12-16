@@ -116,7 +116,7 @@ fn open_browser(url: &str) -> Result<(), String> {
         c.arg(url);
         c
     } else if cfg!(target_os = "windows") {
-        let mut c = Command::new("rundll32");
+        let mut c = crate::engine::silent_cmd("rundll32");
         c.args(["url.dll,FileProtocolHandler", url]);
         c
     } else {
@@ -168,7 +168,7 @@ fn handle(stream: &mut TcpStream, state: &str) -> Option<Result<String, String>>
 }
 
 fn post_json(url: &str, body: &str) -> Result<String, String> {
-    let mut child = Command::new("curl")
+    let mut child = crate::engine::silent_cmd("curl")
         .args(["-sS", "--max-time", "30", "-X", "POST", "-H", "Content-Type: application/json", "--data-binary", "@-", url])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

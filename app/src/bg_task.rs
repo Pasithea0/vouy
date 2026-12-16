@@ -81,7 +81,7 @@ pub fn run_tool(action: &str, input: &Value, default_cwd: &str) -> String {
             }
             let cwd = input["cwd"].as_str().filter(|s| !s.is_empty()).unwrap_or(default_cwd);
             let mut cmd = if cfg!(target_os = "windows") {
-                let mut c = Command::new("cmd");
+                let mut c = crate::engine::silent_cmd("cmd");
                 c.args(["/C", command]);
                 c
             } else {

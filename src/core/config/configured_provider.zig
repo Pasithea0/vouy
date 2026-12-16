@@ -913,9 +913,8 @@ fn validate_url(url: []const u8) ParseError![]const u8 {
             for (label) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '-') return error.InvalidBaseUrl;
         }
     }
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https")) {
-        if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return error.InsecureBaseUrl;
-        if (!std.mem.eql(u8, host, "127.0.0.1") and !std.mem.eql(u8, host, "[::1]") and !std.ascii.eqlIgnoreCase(host, "localhost")) return error.InsecureBaseUrl;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") and !std.ascii.eqlIgnoreCase(uri.scheme, "http")) {
+        return error.InsecureBaseUrl;
     }
     // Preserve encoded path bytes but reject malformed escapes and encoded
     // controls so later HTTP construction cannot reinterpret unsafe bytes.
@@ -1001,6 +1000,8 @@ test "configured provider URL policy and prefix normalization" {
         .{ "http://localhost", "http://localhost" },
         .{ "http://127.0.0.1:80/v1", "http://127.0.0.1:80/v1" },
         .{ "http://[::1]:65535/v1", "http://[::1]:65535/v1" },
+        .{ "http://192.168.1.20:11434/v1", "http://192.168.1.20:11434/v1" },
+        .{ "http://example.com/v1/", "http://example.com/v1" },
         .{ "HTTPS://Example.com/API/V1", "HTTPS://Example.com/API/V1" },
         .{ "https://[2001:db8::1]/v1", "https://[2001:db8::1]/v1" },
     };
@@ -1013,7 +1014,7 @@ test "configured provider URL policy and prefix normalization" {
         "https://bad_host",
     };
     for (invalid) |url| try std.testing.expectError(error.InvalidBaseUrl, validate_url(url));
-    const insecure = [_][]const u8{ "http://example.com", "ftp://example.com", "http://127.0.0.2", "http://127.1", "http://2130706433", "http://localhost.evil", "http://[::ffff:127.0.0.1]", "http://[0:0:0:0:0:0:0:1]" };
+    const insecure = [_][]const u8{ "ftp://example.com", "ws://example.com" };
     for (insecure) |url| try std.testing.expectError(error.InsecureBaseUrl, validate_url(url));
 }
 

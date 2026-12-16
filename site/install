@@ -1,9 +1,9 @@
 #!/bin/sh
-# Vouy installer for macOS and Linux: curl -fsSL https://vo.uy/agents/install | sh
+# Vouy installer for macOS and Linux: curl -fsSL https://agents.vo.uy/install | sh
 # Options (after "sh -s --"): --cli only the vouy command, --app also the desktop app on Linux.
 set -eu
 
-SITE="${VOUY_SITE:-https://vo.uy/agents}"
+SITE="${VOUY_SITE:-https://agents.vo.uy}"
 BIN="${VOUY_BIN:-$HOME/.local/bin}"
 MODE=auto
 for a in "$@"; do
