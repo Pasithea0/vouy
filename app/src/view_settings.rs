@@ -2063,7 +2063,7 @@ impl VouyApp {
                     .max_w_full()
                     .rounded(px(12.))
                     .border_1()
-                    .border_color(t.line)
+                    .border_color(t.line_strong)
                     .bg(t.menu)
                     .child(self.effort_slider.clone()),
             );

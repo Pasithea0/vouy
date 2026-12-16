@@ -842,7 +842,7 @@ impl VouyApp {
                 .rounded(px(14.))
                 .bg(t.menu)
                 .border_1()
-                .border_color(t.line)
+                .border_color(t.line_strong)
                 .shadow_lg()
                 .occlude()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -858,7 +858,7 @@ impl VouyApp {
                         .p(px(5.))
                         .children(left),
                 )
-                .child(div().h(px(1.)).mx(px(8.)).bg(t.line))
+                .child(div().h(px(1.)).mx(px(8.)).bg(t.line_strong))
                 .child(div().px(px(2.)).py(px(2.)).child(self.effort_slider.clone()));
             Some(deferred(anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(div().mb(px(34.)).child(crate::ui::appear("pop-model", panel, 4.)))).priority(1).into_any_element())
         } else {
@@ -1655,8 +1655,10 @@ impl Render for VouyApp {
             .when(round_window, |d| d.rounded(px(14.)).overflow_hidden())
             .bg(t.sidebar)
             .text_color(t.text)
-            .font_family("Geist")
-            .font_fallbacks(crate::assets::emoji_fallbacks())
+            .font(gpui::Font {
+                fallbacks: Some(crate::assets::emoji_fallbacks()),
+                ..gpui::font("Geist")
+            })
             .when(self.right_resizing, |d| {
                 d.on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
                     this.right_width = (win_w - f32::from(e.position.x)).clamp(320., 760.);
