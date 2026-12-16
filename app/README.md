@@ -31,6 +31,12 @@ Needs stable Rust and Zig 0.17.1 or newer. `build.rs` runs `zig build app-lib` i
 
 `./bundle.sh` creates a macOS app bundle on macOS and a binary folder on Linux or Windows. The Bun commands above are preferred because they also prepare dependencies and package platform outputs.
 
+## Media in AI replies
+
+Markdown images and standalone links to image or video files can appear as previews in chat. Local image files render immediately; remote images and videos load only after a click. Local links can also use paths relative to the current project.
+
+Inline video playback on Linux uses Python with `PySide6.QtWebEngineWidgets` and the codecs available in that build. Use **Open externally** for unsupported codecs or platforms.
+
 ## Native window controls
 
 Linux uses server-side window decorations, leaving the close, minimize, and maximize controls to the desktop environment/window manager. Windows uses the native system title bar and its standard right-side controls. macOS keeps native traffic-light controls. Vouy does not draw fake window buttons.
@@ -52,6 +58,7 @@ To run a task, the app starts its own binary again with `acp` and talks to that 
 | `src/session.rs` | Applies `session/update` to a transcript |
 | `src/threads.rs` | Reads the thread list from `~/.vouy/sessions` |
 | `src/markdown.rs` | Markdown rendering |
+| `src/chat_media.rs` | Image and video previews in AI replies |
 | `src/view_chat.rs` | Transcript, composer, slash menu, model menu |
 | `src/view_sidebar.rs` | Projects and threads |
 | `src/view_settings.rs` | General, Providers, Skills, Shortcuts, About |

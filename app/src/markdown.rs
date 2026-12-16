@@ -25,11 +25,11 @@ pub struct LinkRequest(pub Option<String>, pub u64);
 
 impl gpui::Global for LinkRequest {}
 
-fn link_color(t: &Theme) -> Hsla {
+pub(crate) fn link_color(t: &Theme) -> Hsla {
     gpui::rgb(if t.is_dark() { 0x8cbaff } else { 0x1758b7 }).into()
 }
 
-fn local_file_path(url: &str) -> Option<String> {
+pub(crate) fn local_file_path(url: &str) -> Option<String> {
     let path = url.strip_prefix("file://")?;
     let path = path.strip_prefix("localhost/").map_or_else(|| path.to_string(), |p| format!("/{p}"));
     let path = decode_file_uri_path(&path)?;
@@ -65,6 +65,8 @@ struct Builder<'a> {
     row: Vec<Inline>,
     link_url: Option<String>,
     image: Option<(String, String)>,
+    media_root: Option<&'a std::path::Path>,
+    media_index: usize,
 }
 
 pub const REPLY_FONTS: [(&str, &str); 3] = [("geist", "Geist"), ("system", "System"), ("mono", "Mono")];
@@ -202,6 +204,13 @@ impl<'a> Builder<'a> {
         div().text_size(px(size)).line_height(px(line)).child(text).into_any_element()
     }
 
+    fn media(&mut self, url: &str, label: &str, explicit_image: bool) -> Option<AnyElement> {
+        let root = self.media_root?;
+        let media = crate::chat_media::preview(url, label, explicit_image, root, self.media_index, *self.t)?;
+        self.media_index += 1;
+        Some(media)
+    }
+
     fn flush(&mut self) {
         if self.inline.text.is_empty() {
             return;
@@ -213,12 +222,22 @@ impl<'a> Builder<'a> {
             && inline.links[0].0.end >= inline.text.trim_end().len()
         {
             let url = inline.links[0].1.clone();
-            self.stack.last_mut().unwrap().1.push(link_chip(&url, Some(inline.text.trim()), self.t));
+            let label = inline.text.trim();
+            let item = self.media(&url, label, false).unwrap_or_else(|| link_chip(&url, Some(label), self.t));
+            self.stack.last_mut().unwrap().1.push(item);
             return;
         }
         if self.heading.is_none() && inline.links.is_empty() && inline.runs.len() == 1 && inline.runs[0].background_color.is_some() && looks_like_path(inline.text.trim()) {
-            self.stack.last_mut().unwrap().1.push(file_chip(inline.text.trim(), self.t));
+            let path = inline.text.trim();
+            let item = self.media(path, "", false).unwrap_or_else(|| file_chip(path, self.t));
+            self.stack.last_mut().unwrap().1.push(item);
             return;
+        }
+        if self.heading.is_none() && inline.links.is_empty() && inline.text.len() < 512 && !inline.text.contains('\n') {
+            if let Some(item) = self.media(inline.text.trim(), "", false) {
+                self.stack.last_mut().unwrap().1.push(item);
+                return;
+            }
         }
         let (size, line) = match self.heading {
             Some(HeadingLevel::H1) => (self.size + 7., self.size + 15.),
@@ -286,7 +305,15 @@ impl<'a> Builder<'a> {
 }
 
 pub fn render(src: &str, t: &Theme, size: f32) -> AnyElement {
-    let mut b = Builder { t, size, stack: vec![(Container::Root, vec![])], inline: Inline::default(), style: vec![], heading: None, code: None, cell: None, row: vec![], link_url: None, image: None };
+    render_inner(src, t, size, None)
+}
+
+pub fn render_reply(src: &str, t: &Theme, size: f32, cwd: &std::path::Path) -> AnyElement {
+    render_inner(src, t, size, Some(cwd))
+}
+
+fn render_inner(src: &str, t: &Theme, size: f32, media_root: Option<&std::path::Path>) -> AnyElement {
+    let mut b = Builder { t, size, stack: vec![(Container::Root, vec![])], inline: Inline::default(), style: vec![], heading: None, code: None, cell: None, row: vec![], link_url: None, image: None, media_root, media_index: 0 };
     let parser = Parser::new_ext(src, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_FOOTNOTES | Options::ENABLE_MATH | Options::ENABLE_GFM | Options::ENABLE_DEFINITION_LIST | Options::ENABLE_SUPERSCRIPT | Options::ENABLE_SUBSCRIPT);
     for ev in parser {
         match ev {
@@ -379,7 +406,8 @@ pub fn render(src: &str, t: &Theme, size: f32) -> AnyElement {
                 TagEnd::Image => {
                     if let Some((url, alt)) = b.image.take() {
                         b.flush();
-                        b.stack.last_mut().unwrap().1.push(image_block(&url, &alt, t));
+                        let item = b.media(&url, &alt, true).unwrap_or_else(|| image_block(&url, &alt, t));
+                        b.stack.last_mut().unwrap().1.push(item);
                     }
                 }
                 TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item | TagEnd::Table | TagEnd::FootnoteDefinition | TagEnd::DefinitionListDefinition => {
@@ -789,7 +817,7 @@ fn image_block(url: &str, alt: &str, t: &Theme) -> AnyElement {
     link_chip(url, Some(alt), t)
 }
 
-fn decode_file_uri_path(path: &str) -> Option<String> {
+pub(crate) fn decode_file_uri_path(path: &str) -> Option<String> {
     let bytes = path.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;

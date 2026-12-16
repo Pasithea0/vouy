@@ -204,7 +204,8 @@ impl VouyApp {
             .group(group.clone())
             .flex()
             .flex_col()
-            .child(markdown::render(text, &t, 14.))
+            .id(group.clone())
+            .child(markdown::render_reply(text, &t, 14., std::path::Path::new(&self.cwd)))
             .when(show_followups, |d| {
                 d.child(div().pt(px(10.)).flex().flex_wrap().gap(px(6.)).children(followups.into_iter().enumerate().map(|(i, f)| {
                     let send = f.clone();

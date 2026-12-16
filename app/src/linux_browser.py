@@ -9,7 +9,9 @@ Runs a full offscreen QWebEngineView controlled over stdin/stdout JSON-lines:
 - Element Inspector mode (click element -> returns CSS selector & text)
 - Live JS console log & error capture + DOM summary + PNG snapshots
 """
+import base64
 import hashlib
+import html
 import json
 import math
 import os
@@ -314,6 +316,40 @@ class LinuxBrowserHost(QtCore.QObject):
                 QtWidgets.QApplication.sendEvent(target, ev2)
         self._trigger_burst(3)
 
+    def _load_video(self, raw: str):
+        url = QtCore.QUrl(raw)
+        if not url.isValid() or url.scheme() not in ("file", "https", "http"):
+            return
+        local = url.isLocalFile()
+        if (local and url.host()) or (not local and not url.host()):
+            return
+        scope = "file:" if local else "https: http:"
+        settings = self.view.settings()
+        settings.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, local)
+        self.last_url = raw
+        self.idle_timer.setInterval(100)
+        source = html.escape(bytes(url.toEncoded()).decode("ascii"), quote=True)
+        # Only the video is loaded. A URL returning HTML never becomes a page.
+        script = """const video = document.querySelector('video');
+        function unavailable() {
+            video.hidden = true;
+            document.querySelector('p').hidden = false;
+        }
+        video.addEventListener('error', unavailable);
+        if (video.error) unavailable();"""
+        digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode("ascii")
+        document = f"""<!doctype html><meta charset=utf-8>
+          <meta http-equiv=Content-Security-Policy content="default-src 'none'; media-src {scope}; style-src 'unsafe-inline'; script-src 'sha256-{digest}'">
+          <style>html,body,video{{margin:0;width:100%;height:100%;background:#121212}}
+          p{{margin:0;padding:24px;color:#eee;font:16px sans-serif}}</style>
+          <video controls autoplay playsinline src="{source}"></video>
+          <p hidden>This video couldn’t play here. Try opening it externally.</p>
+          <script>{script}</script>"""
+        base = QtCore.QUrl.fromLocalFile(str(Path(url.toLocalFile()).parent) + "/") if local else QtCore.QUrl()
+        self.page.setHtml(document, base)
+        self._trigger_burst(6)
+
     @QtCore.Slot(dict)
     def _handle(self, cmd: dict):
         op = str(cmd.get("op", "")).lower()
@@ -327,6 +363,8 @@ class LinuxBrowserHost(QtCore.QObject):
                 self.last_url = url
                 self.view.setUrl(QtCore.QUrl(url))
                 self._trigger_burst(6)
+        elif op == "video":
+            self._load_video(str(cmd.get("url", "")))
         elif op == "reload":
             self.view.reload()
             self._trigger_burst(5)

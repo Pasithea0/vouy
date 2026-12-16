@@ -36,6 +36,7 @@ mod imessage_bridge;
 #[cfg(target_os = "linux")]
 mod linux_voice;
 mod markdown;
+mod chat_media;
 mod memory;
 mod multimodal;
 mod oauth;

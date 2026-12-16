@@ -191,7 +191,7 @@ fn normalize_attachment_image(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(png.into_inner())
 }
 
-fn local_file_uri(path: &std::path::Path) -> String {
+pub(crate) fn local_file_uri(path: &std::path::Path) -> String {
     let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
     let mut uri = String::from("file://");
     for byte in absolute.to_string_lossy().bytes() {

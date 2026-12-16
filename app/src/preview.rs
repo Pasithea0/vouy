@@ -400,13 +400,26 @@ mod imp {
     }
 
     pub fn create(_window: &Window) -> Option<i64> {
+        create_worker(false)
+    }
+
+    pub fn create_video() -> Option<i64> {
+        create_worker(true)
+    }
+
+    fn create_worker(video: bool) -> Option<i64> {
         if !supported() {
             return None;
         }
         let script = ensure_script()?;
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let mut child = Command::new("python3")
-            .arg(&script)
+        let id = (i64::from(std::process::id()) << 32) | NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let mut cmd = Command::new("python3");
+        if video {
+            let mut flags = std::env::var_os("QTWEBENGINE_CHROMIUM_FLAGS").unwrap_or_default();
+            flags.push(" --disable-gpu --disable-gpu-compositing --autoplay-policy=no-user-gesture-required");
+            cmd.env("QTWEBENGINE_CHROMIUM_FLAGS", flags);
+        }
+        let mut child = cmd.arg(&script)
             .arg(id.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -484,6 +497,10 @@ mod imp {
         if changed {
             send_cmd(id, json!({"op": "resize", "w": w, "h": h, "visible": visible}));
         }
+    }
+
+    pub fn load_video(id: i64, url: &str) {
+        send_cmd(id, json!({"op": "video", "url": url}));
     }
 
     pub fn load(id: i64, url: &str) {
@@ -688,3 +705,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(target_os = "linux", not(vouy_preview)))]
+pub use imp::{create_video, load_video};
