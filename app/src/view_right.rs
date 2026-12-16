@@ -739,6 +739,8 @@ impl VouyApp {
         if let Some((path, content)) = &self.viewing_file {
             let (name, dir) = split_rel(path, cwd);
             let open_path = path.clone();
+            let image = std::path::Path::new(path).extension().and_then(|ext| ext.to_str())
+                .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp"));
             let lines = file_lines(path, content, &t);
             let count = lines.len();
             let list = uniform_list("fv-list", count, move |range: Range<usize>, _, _| {
@@ -786,7 +788,11 @@ impl VouyApp {
                             crate::config::reveal(std::path::Path::new(&open_path));
                         }).size(px(28.)).rounded(px(9.))),
                 )
-                .child(appear("fv-body", div().flex_1().min_h_0().font_family("Geist Mono").text_size(px(11.5)).line_height(px(18.)).child(list), 4.))
+                .child(if image {
+                    div().flex_1().min_h_0().p(px(12.)).child(gpui::img(std::path::PathBuf::from(path)).size_full().object_fit(gpui::ObjectFit::Contain)).into_any_element()
+                } else {
+                    appear("fv-body", div().flex_1().min_h_0().font_family("Geist Mono").text_size(px(11.5)).line_height(px(18.)).child(list), 4.).into_any_element()
+                })
                 .into_any_element();
         }
 

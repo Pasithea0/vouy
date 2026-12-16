@@ -972,7 +972,7 @@ class LinuxComputerUse:
             return {"ok": ok, "via": why}
         return {"ok": False, "error": f"Unknown browser_action: {op}"}
 
-    def inspect_state(self, max_ui: int = 32) -> dict:
+    def inspect_state(self, max_ui: int = 16) -> dict:
         """Ultra-fast low-token desktop snapshot: active window, compact window list, and top clickable UI elements."""
         wins = self.list_windows()
         active = next((w for w in wins if w.get("active")), None)
@@ -990,7 +990,7 @@ class LinuxComputerUse:
         ]
         ui_elements = []
         active_app = (active or {}).get("app", "")
-        if active_app:
+        if active_app and max_ui > 0:
             ui = self.read_ui(active_app, max_items=max_ui)
             if ui.get("ok"):
                 ui_elements = ui.get("elements", [])[:max_ui]
@@ -1006,7 +1006,7 @@ class LinuxComputerUse:
     def handle(self, req: dict) -> dict:
         action = str(req.get("action") or req.get("op") or "").strip().lower()
         if action in ("inspect_state", "state", "desktop_state"):
-            return self.inspect_state(int(req.get("max_items") or 32))
+            return self.inspect_state(max(0, min(120, int(req.get("max_items", 16)))))
 
         if action in ("pill", "callout", "highlight", "point"):
             return {"ok": True, "shown": action}
@@ -1029,7 +1029,7 @@ class LinuxComputerUse:
             )
 
         if action in ("read_ui", "read_screen"):
-            return self.read_ui(str(req.get("app") or ""), int(req.get("max_items") or 80))
+            return self.read_ui(str(req.get("app") or ""), max(1, min(120, int(req.get("max_items", 40)))))
 
         if action == "click_text":
             needle = str(req.get("text") or "").strip().lower()

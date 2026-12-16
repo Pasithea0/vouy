@@ -25,7 +25,19 @@ pub struct LinkRequest(pub Option<String>, pub u64);
 
 impl gpui::Global for LinkRequest {}
 
+fn link_color(t: &Theme) -> Hsla {
+    gpui::rgb(if t.is_dark() { 0x8cbaff } else { 0x1758b7 }).into()
+}
+
+fn local_file_path(url: &str) -> Option<String> {
+    let path = url.strip_prefix("file://")?;
+    let path = path.strip_prefix("localhost/").map_or_else(|| path.to_string(), |p| format!("/{p}"));
+    let path = decode_file_uri_path(&path)?;
+    (path.starts_with('/') && !path.contains('\0')).then_some(path)
+}
+
 fn open_link(url: String, cx: &mut gpui::App) {
+    let url = local_file_path(&url).map_or(url, |path| format!("vouy-file:{path}"));
     let seq = cx.try_global::<LinkRequest>().map(|l| l.1).unwrap_or(0) + 1;
     cx.set_global(LinkRequest(Some(url), seq));
 }
@@ -122,7 +134,7 @@ impl<'a> Builder<'a> {
         } else {
             FontWeight::NORMAL
         };
-        let color: Hsla = if st.link { t.link } else if st.muted { t.muted } else { t.text };
+        let color: Hsla = if st.link { link_color(t) } else if st.muted { t.muted } else { t.text };
         let mapped;
         let s = if st.sup || st.sub {
             mapped = s.chars().map(|c| if st.sup { sup_char(c) } else { sub_char(c) }).collect::<String>();
@@ -133,9 +145,9 @@ impl<'a> Builder<'a> {
         let run = TextRun {
             len: s.len(),
             font: if code { mono() } else { sans(weight, st.italic) },
-            color: if code { t.soft } else { color },
+            color: if code && !st.link { t.soft } else { color },
             background_color: code.then_some(t.code_bg),
-            underline: st.link.then(|| gpui::UnderlineStyle { thickness: px(1.), color: Some(t.link.opacity(0.4)), wavy: false }),
+            underline: st.link.then(|| gpui::UnderlineStyle { thickness: px(1.), color: Some(color.opacity(0.65)), wavy: false }),
             strikethrough: st.strike.then(|| gpui::StrikethroughStyle { thickness: px(1.), color: Some(t.muted) }),
         };
         let url = if st.link { self.link_url.clone() } else { None };
@@ -201,7 +213,7 @@ impl<'a> Builder<'a> {
             && inline.links[0].0.end >= inline.text.trim_end().len()
         {
             let url = inline.links[0].1.clone();
-            self.stack.last_mut().unwrap().1.push(link_chip(&url, self.t));
+            self.stack.last_mut().unwrap().1.push(link_chip(&url, Some(inline.text.trim()), self.t));
             return;
         }
         if self.heading.is_none() && inline.links.is_empty() && inline.runs.len() == 1 && inline.runs[0].background_color.is_some() && looks_like_path(inline.text.trim()) {
@@ -569,10 +581,19 @@ mod short_url_tests {
     }
 }
 
-fn link_chip(url: &str, t: &Theme) -> AnyElement {
+fn link_chip(url: &str, label: Option<&str>, t: &Theme) -> AnyElement {
+    if let Some(path) = local_file_path(url) {
+        let label = label.filter(|label| *label != url && *label != path);
+        return file_chip_labeled(&path, label, t);
+    }
+    let blue = link_color(t);
     let rest = url.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
     let path = path.trim_end_matches('/');
+    let short = short_url(url);
+    let label = label.filter(|label| !label.is_empty() && *label != url && *label != short);
+    let primary = label.unwrap_or(host).to_string();
+    let detail = if label.is_some() { host.to_string() } else if path.is_empty() { String::new() } else { format!("/{path}") };
     let open = url.to_string();
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -589,15 +610,15 @@ fn link_chip(url: &str, t: &Theme) -> AnyElement {
                 .items_center()
                 .gap(px(8.))
                 .rounded(px(9.))
-                .bg(t.hover)
+                .bg(blue.opacity(0.08))
                 .cursor_pointer()
-                .hover(|s| s.bg(t.selected))
+                .hover(|s| s.bg(blue.opacity(0.15)))
                 .child(match favicon(host) {
                     Some(p) => gpui::img(p).size(px(14.)).flex_none().rounded(px(3.)).into_any_element(),
-                    None => crate::ui::icon("globe", 13., t.muted).into_any_element(),
+                    None => crate::ui::icon("globe", 13., blue).into_any_element(),
                 })
-                .child(div().flex_none().text_size(px(13.)).text_color(t.text).child(host.to_string()))
-                .when(!path.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.faint).child(format!("/{path}"))))
+                .child(div().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(blue).child(primary))
+                .when(!detail.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.muted).child(detail)))
                 .on_click(move |_, _, cx| open_link(open.clone(), cx)),
         )
         .into_any_element()
@@ -726,8 +747,14 @@ fn chip_id(kind: &str, s: &str) -> SharedString {
 }
 
 fn file_chip(path: &str, t: &Theme) -> AnyElement {
-    let name = path.rsplit('/').next().unwrap_or(path).to_string();
-    let dir = path.strip_suffix(&name).unwrap_or("").trim_end_matches('/').to_string();
+    file_chip_labeled(path, None, t)
+}
+
+fn file_chip_labeled(path: &str, label: Option<&str>, t: &Theme) -> AnyElement {
+    let blue = link_color(t);
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let title = label.unwrap_or(name).to_string();
+    let detail = if title == name { String::new() } else { name.to_string() };
     let open = format!("vouy-file:{path}");
     div()
         .flex()
@@ -741,12 +768,12 @@ fn file_chip(path: &str, t: &Theme) -> AnyElement {
                 .items_center()
                 .gap(px(8.))
                 .rounded(px(9.))
-                .bg(t.hover)
+                .bg(blue.opacity(0.08))
                 .cursor_pointer()
-                .hover(|s| s.bg(t.selected))
-                .child(crate::ui::icon("file", 13., t.muted))
-                .child(div().flex_none().font_family("Geist Mono").text_size(px(12.5)).text_color(t.text).child(name))
-                .when(!dir.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.faint).child(dir)))
+                .hover(|s| s.bg(blue.opacity(0.15)))
+                .child(crate::ui::icon("file", 13., blue))
+                .child(div().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(blue).child(title))
+                .when(!detail.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.muted).child(detail)))
                 .on_click(move |_, _, cx| open_link(open.clone(), cx)),
         )
         .into_any_element()
@@ -759,8 +786,7 @@ fn image_block(url: &str, alt: &str, t: &Theme) -> AnyElement {
     if path.is_absolute() && path.exists() {
         return div().max_w(px(300.)).max_h(px(220.)).rounded(px(14.)).overflow_hidden().child(gpui::img(path.to_path_buf()).max_w(px(300.)).max_h(px(220.))).into_any_element();
     }
-    let _ = alt;
-    link_chip(url, t)
+    link_chip(url, Some(alt), t)
 }
 
 fn decode_file_uri_path(path: &str) -> Option<String> {
@@ -818,6 +844,14 @@ fn favicon(host: &str) -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod rich_tests {
+    #[test]
+    fn parses_only_local_file_uris_and_decodes_names() {
+        assert_eq!(super::local_file_path("file:///tmp/Screen%20shot.png").as_deref(), Some("/tmp/Screen shot.png"));
+        assert_eq!(super::local_file_path("file://localhost/tmp/a").as_deref(), Some("/tmp/a"));
+        assert_eq!(super::local_file_path("file://example.com/tmp/a"), None);
+        assert_eq!(super::local_file_path("file:///tmp/%00"), None);
+    }
+
     #[test]
     fn writes_math_as_unicode() {
         assert_eq!(super::math_text(r"E = mc^2"), "E = mc²");

@@ -153,7 +153,7 @@ class VouyOverlay(QtWidgets.QWidget):
         self.command_received.connect(self._apply_command)
 
         self.timer = QtCore.QTimer(self)
-        self.timer.setInterval(16)  # ~60fps
+        self.timer.setInterval(24)  # Keep the glow smooth without repainting at 60 fps.
         self.timer.timeout.connect(self._tick)
 
     def _to_px(self, x, y):
@@ -398,72 +398,30 @@ class VouyOverlay(QtWidgets.QWidget):
         w = float(self.width())
         h = float(self.height())
         t = time.monotonic() - self.t0
-        breath = 0.5 + 0.5 * math.sin(t * 2.5)
         a = self.alpha
 
-        # 1. Pure Bright-Blue & Light-Sky-Blue Edge Fade Aura along all 4 screen borders
-        edge_depth = 44.0 + breath * 14.0 + self.edge_pulse * 18.0
-        edge_alpha = int((66.0 + breath * 26.0 + self.edge_pulse * 46.0) * a)
-        mid_alpha = int(edge_alpha * 0.44)
-        blue_outer = QtGui.QColor(*BLUE_BRIGHT, min(255, edge_alpha))
-        blue_mid = QtGui.QColor(*BLUE_ICE, min(255, mid_alpha))
-        blue_clear = QtGui.QColor(*BLUE_PALE, 0)
-
-        # Top edge fade
-        g_top = QtGui.QLinearGradient(0, 0, 0, edge_depth)
-        g_top.setColorAt(0.0, blue_outer)
-        g_top.setColorAt(0.45, blue_mid)
-        g_top.setColorAt(1.0, blue_clear)
-        p.fillRect(QtCore.QRectF(0, 0, w, edge_depth), g_top)
-
-        # Bottom edge fade
-        g_bot = QtGui.QLinearGradient(0, h, 0, h - edge_depth)
-        g_bot.setColorAt(0.0, blue_outer)
-        g_bot.setColorAt(0.45, blue_mid)
-        g_bot.setColorAt(1.0, blue_clear)
-        p.fillRect(QtCore.QRectF(0, h - edge_depth, w, edge_depth), g_bot)
-
-        # Left edge fade
-        g_left = QtGui.QLinearGradient(0, 0, edge_depth, 0)
-        g_left.setColorAt(0.0, blue_outer)
-        g_left.setColorAt(0.45, blue_mid)
-        g_left.setColorAt(1.0, blue_clear)
-        p.fillRect(QtCore.QRectF(0, 0, edge_depth, h), g_left)
-
-        # Right edge fade
-        g_right = QtGui.QLinearGradient(w, 0, w - edge_depth, 0)
-        g_right.setColorAt(0.0, blue_outer)
-        g_right.setColorAt(0.45, blue_mid)
-        g_right.setColorAt(1.0, blue_clear)
-        p.fillRect(QtCore.QRectF(w - edge_depth, 0, edge_depth, h), g_right)
-
-        # Smooth orbiting light-sky-blue luminous wave around the perimeter
-        perim = 2.0 * (w + h)
-        for offset in (0.0, 0.5):
-            pos = ((t * 0.17 + offset) % 1.0) * perim
-            if pos < w:
-                lx, ly = pos, 0.0
-            elif pos < w + h:
-                lx, ly = w, pos - w
-            elif pos < 2.0 * w + h:
-                lx, ly = w - (pos - (w + h)), h
+        # Phase-offset gradients make the shade travel around the edges without
+        # radial blobs spilling over the desktop.
+        for side in range(4):
+            wave = 0.5 + 0.5 * math.sin(t * 2.0 - side * math.pi / 2.0)
+            depth = 27.0 + wave * 13.0 + self.edge_pulse * 8.0
+            strength = (35.0 + wave * 17.0 + self.edge_pulse * 16.0) * a
+            if side == 0:
+                gradient = QtGui.QLinearGradient(0, 0, 0, depth)
+                band = QtCore.QRectF(0, 0, w, depth)
+            elif side == 1:
+                gradient = QtGui.QLinearGradient(w, 0, w - depth, 0)
+                band = QtCore.QRectF(w - depth, 0, depth, h)
+            elif side == 2:
+                gradient = QtGui.QLinearGradient(0, h, 0, h - depth)
+                band = QtCore.QRectF(0, h - depth, w, depth)
             else:
-                lx, ly = 0.0, h - (pos - (2.0 * w + h))
-            wave_r = 210.0 + self.edge_pulse * 65.0
-            wg = QtGui.QRadialGradient(lx, ly, wave_r)
-            wg.setColorAt(0.0, QtGui.QColor(*BLUE_ICE, int((92 + self.edge_pulse * 42) * a)))
-            wg.setColorAt(0.45, QtGui.QColor(*BLUE_PALE, int(36 * a)))
-            wg.setColorAt(1.0, QtGui.QColor(*BLUE_PALE, 0))
-            p.setPen(QtCore.Qt.PenStyle.NoPen)
-            p.setBrush(wg)
-            p.drawEllipse(QtCore.QPointF(lx, ly), wave_r, wave_r)
-
-        # Clean light-blue luminous hairline along the screen edge
-        pen = QtGui.QPen(QtGui.QColor(*BLUE_SKY, int((135 + breath * 55 + self.edge_pulse * 50) * a)))
-        pen.setWidthF(2.2)
-        p.setPen(pen)
-        p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-        p.drawRect(QtCore.QRectF(1.1, 1.1, w - 2.2, h - 2.2))
+                gradient = QtGui.QLinearGradient(0, 0, depth, 0)
+                band = QtCore.QRectF(0, 0, depth, h)
+            gradient.setColorAt(0.0, QtGui.QColor(*BLUE_BRIGHT, int(strength)))
+            gradient.setColorAt(0.45, QtGui.QColor(*BLUE_SKY, int(strength * 0.32)))
+            gradient.setColorAt(1.0, QtGui.QColor(*BLUE_ICE, 0))
+            p.fillRect(band, gradient)
 
         # 2. Optional drag selection highlight box
         if self.drag_box:
