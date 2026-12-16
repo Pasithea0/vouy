@@ -211,10 +211,21 @@ fn generate_image(prompt: &str, args: &Value, cwd: &str) -> Result<String, Strin
         }
     };
 
-    let out = crate::engine::silent_cmd("curl")
-        .args(["-sS", "--max-time", "90", "-H", "Content-Type: application/json", "-H", &format!("Authorization: Bearer {api_key}"), "-d", &body.to_string(), &url])
-        .output()
+    let mut child = crate::engine::silent_cmd("curl")
+        .args(["-sS", "--max-time", "90", "--config", "-", "-H", "Content-Type: application/json", "-d", &body.to_string(), &url])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| format!("Failed to invoke curl for image generation: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let escaped = api_key.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = writeln!(stdin, "header = \"Authorization: Bearer {escaped}\"");
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed to wait for image generation curl: {e}"))?;
 
     let raw = String::from_utf8_lossy(&out.stdout);
     let resp: Value = serde_json::from_str(&raw).map_err(|_| format!("Invalid image API response: {}", raw.chars().take(240).collect::<String>()))?;
@@ -267,17 +278,28 @@ fn generate_audio(prompt: &str, args: &Value, cwd: &str) -> Result<String, Strin
         };
         let path = media_out_dir(cwd).join(safe_filename(prompt, "mp3"));
         let body = json!({"model": model, "input": prompt, "voice": voice});
-        let status = crate::engine::silent_cmd("curl")
+        let mut child = crate::engine::silent_cmd("curl")
             .args([
                 "-sS", "--fail", "--max-time", "60",
+                "--config", "-",
                 "-H", "Content-Type: application/json",
-                "-H", &format!("Authorization: Bearer {api_key}"),
                 "-d", &body.to_string(),
                 "-o", &path.to_string_lossy(),
                 "https://api.openai.com/v1/audio/speech",
             ])
-            .status()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .map_err(|e| format!("Audio synthesis request failed: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let escaped = api_key.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(stdin, "header = \"Authorization: Bearer {escaped}\"");
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("Audio synthesis wait failed: {e}"))?;
         if !status.success() {
             let _ = std::fs::remove_file(&path);
             return Err("OpenAI TTS request returned an error status.".into());
@@ -289,7 +311,7 @@ fn generate_audio(prompt: &str, args: &Value, cwd: &str) -> Result<String, Strin
     {
         let path = media_out_dir(cwd).join(safe_filename(prompt, "aiff"));
         let status = Command::new("say")
-            .args(["-o", &path.to_string_lossy(), prompt])
+            .args(["-o", &path.to_string_lossy(), "--", prompt])
             .status()
             .map_err(|e| format!("macOS speech synthesis failed: {e}"))?;
         if status.success() {
@@ -306,7 +328,7 @@ fn generate_audio(prompt: &str, args: &Value, cwd: &str) -> Result<String, Strin
         if Command::new("espeak-ng").arg("--version").output().is_ok() {
             let path = media_out_dir(cwd).join(safe_filename(prompt, "wav"));
             let status = Command::new("espeak-ng")
-                .args(["-w", &path.to_string_lossy(), prompt])
+                .args(["-w", &path.to_string_lossy(), "--", prompt])
                 .status()
                 .map_err(|e| format!("espeak-ng failed: {e}"))?;
             if status.success() {
@@ -347,18 +369,36 @@ pub fn run_document_tool(args: &Value, cwd: &str) -> Result<String, String> {
     let format = args["format"].as_str().unwrap_or("markdown").to_ascii_lowercase();
     let title = args["title"].as_str().unwrap_or("Untitled").trim();
     let content = args["content"].as_str().unwrap_or("");
-    let out_dir = if let Some(p) = args["output_path"].as_str().filter(|s| !s.trim().is_empty()) {
-        let target = PathBuf::from(p);
-        if let Some(parent) = target.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        return write_formatted_document(&target, &format, title, content, args);
-    } else if !cwd.trim().is_empty() {
+    let base_dir = if !cwd.trim().is_empty() {
         PathBuf::from(cwd)
     } else {
         crate::config::dir().join("documents")
     };
-    let _ = std::fs::create_dir_all(&out_dir);
+    let _ = std::fs::create_dir_all(&base_dir);
+    let canon_base = std::fs::canonicalize(&base_dir).unwrap_or_else(|_| base_dir.clone());
+    if let Some(p) = args["output_path"].as_str().filter(|s| !s.trim().is_empty()) {
+        let raw = PathBuf::from(p.trim());
+        if raw.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return Err("output_path cannot contain parent directory ('..') traversal".into());
+        }
+        let candidate = if raw.is_absolute() { raw } else { canon_base.join(raw) };
+        let parent = candidate.parent().ok_or("Invalid output_path")?;
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            if !canon_parent.starts_with(&canon_base) {
+                return Err(format!("output_path must stay inside workspace '{}'", canon_base.display()));
+            }
+        } else if !candidate.starts_with(&canon_base) {
+            return Err(format!("output_path must stay inside workspace '{}'", canon_base.display()));
+        }
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let verified_parent = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
+        if !verified_parent.starts_with(&canon_base) {
+            return Err(format!("output_path escaped workspace '{}'", canon_base.display()));
+        }
+        let target = verified_parent.join(candidate.file_name().ok_or("Invalid output filename")?);
+        return write_formatted_document(&target, &format, title, content, args);
+    }
+    let out_dir = canon_base;
     let ext = match format.as_str() {
         "markdown" | "md" => "md",
         "html" | "presentation" | "slides" => "html",

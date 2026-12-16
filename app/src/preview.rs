@@ -19,7 +19,18 @@ pub struct VoiceState {
 }
 
 pub fn supported() -> bool {
-    cfg!(vouy_preview)
+    #[cfg(vouy_preview)]
+    {
+        true
+    }
+    #[cfg(all(target_os = "linux", not(vouy_preview)))]
+    {
+        imp::supported()
+    }
+    #[cfg(all(not(target_os = "linux"), not(vouy_preview)))]
+    {
+        false
+    }
 }
 
 pub fn normalize_url(raw: &str) -> Option<String> {
@@ -209,6 +220,12 @@ mod imp {
         String::from_utf8_lossy(&buf[..n.min(buf.len())]).to_string()
     }
 
+    pub fn live_frame(_id: i64) -> Option<std::path::PathBuf> { None }
+    pub fn frame_version(_id: i64) -> u64 { 0 }
+    pub fn send_click(_id: i64, _x: f32, _y: f32) {}
+    pub fn send_scroll(_id: i64, _x: f32, _y: f32, _dx: f32, _dy: f32) {}
+    pub fn send_key(_id: i64, _key: &str, _text: &str) {}
+
     pub fn screen_capture_allowed() -> bool {
         unsafe { vouy_screen_capture_allowed() != 0 }
     }
@@ -301,7 +318,309 @@ mod imp {
     }
 }
 
-#[cfg(not(vouy_preview))]
+/// Embedded Linux Chromium WebEngine browser backend (PySide6 QtWebEngineWidgets).
+/// Renders live interactive frames inside the GPUI Browser tab with zero Wayland
+/// floating-window clipping, full click/scroll/key support, console logs, DOM summary,
+/// element inspector, and PNG snapshots.
+#[cfg(all(target_os = "linux", not(vouy_preview)))]
+mod imp {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::path::PathBuf;
+    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    const LINUX_BROWSER_PY: &str = include_str!("linux_browser.py");
+
+    #[derive(Default)]
+    struct LiveData {
+        state: PreviewState,
+        frame: Option<PathBuf>,
+        frame_ver: u64,
+        console: Vec<String>,
+        errors: usize,
+        dom: String,
+        inspected: Option<String>,
+        last_w: i32,
+        last_h: i32,
+        last_vis: bool,
+    }
+
+    struct Instance {
+        child: Child,
+        stdin: ChildStdin,
+        data: Arc<Mutex<LiveData>>,
+    }
+
+    static NEXT_ID: AtomicI64 = AtomicI64::new(1);
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    static INSTANCES: OnceLock<Mutex<HashMap<i64, Instance>>> = OnceLock::new();
+
+    fn instances() -> &'static Mutex<HashMap<i64, Instance>> {
+        INSTANCES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn supported() -> bool {
+        *SUPPORTED.get_or_init(|| {
+            Command::new("python3")
+                .args(["-c", "import PySide6.QtWebEngineWidgets"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    }
+
+    fn ensure_script() -> Option<PathBuf> {
+        let dir = crate::config::dir().join("cache");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("linux_browser.py");
+        let needs_write = match std::fs::read_to_string(&path) {
+            Ok(existing) => existing != LINUX_BROWSER_PY,
+            Err(_) => true,
+        };
+        if needs_write && std::fs::write(&path, LINUX_BROWSER_PY).is_err() {
+            return None;
+        }
+        Some(path)
+    }
+
+    fn send_cmd(id: i64, cmd: Value) {
+        let Ok(mut map) = instances().lock() else { return };
+        let Some(inst) = map.get_mut(&id) else { return };
+        if let Ok(mut bytes) = serde_json::to_vec(&cmd) {
+            bytes.push(b'\n');
+            let _ = inst.stdin.write_all(&bytes);
+            let _ = inst.stdin.flush();
+        }
+    }
+
+    pub fn create(_window: &Window) -> Option<i64> {
+        if !supported() {
+            return None;
+        }
+        let script = ensure_script()?;
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let mut child = Command::new("python3")
+            .arg(&script)
+            .arg(id.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        let data = Arc::new(Mutex::new(LiveData::default()));
+        let reader_data = data.clone();
+
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else { continue };
+                if ev["event"].as_str() == Some("state")
+                    && let Ok(mut d) = reader_data.lock()
+                {
+                    if let Some(u) = ev["url"].as_str() {
+                        d.state.url = u.to_string();
+                    }
+                    d.state.can_back = ev["can_back"].as_bool().unwrap_or(false);
+                    d.state.can_forward = ev["can_forward"].as_bool().unwrap_or(false);
+                    d.state.loading = ev["loading"].as_bool().unwrap_or(false);
+                    if let Some(f) = ev["frame"].as_str().filter(|s| !s.is_empty()) {
+                        let pb = PathBuf::from(f);
+                        if d.frame.as_ref() != Some(&pb) {
+                            d.frame = Some(pb);
+                            d.frame_ver = d.frame_ver.wrapping_add(1);
+                        }
+                    }
+                    d.errors = ev["errors"].as_u64().unwrap_or(0) as usize;
+                    if let Some(arr) = ev["console"].as_array() {
+                        d.console = arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+                    }
+                    if let Some(dom) = ev["dom"].as_str().filter(|s| !s.is_empty()) {
+                        d.dom = dom.to_string();
+                    }
+                    if let Some(insp) = ev["inspected"].as_str().filter(|s| !s.is_empty()) {
+                        d.inspected = Some(insp.to_string());
+                    }
+                }
+            }
+            if let Ok(mut map) = instances().lock()
+                && let Some(mut inst) = map.remove(&id)
+            {
+                let _ = inst.child.wait();
+            }
+        });
+
+        if let Ok(mut map) = instances().lock() {
+            map.insert(id, Instance { child, stdin, data });
+        }
+        Some(id)
+    }
+
+    pub fn sync_frame(id: i64, _window: Option<&Window>, bounds: Option<Bounds<Pixels>>, visible: bool) {
+        let (w, h) = match bounds {
+            Some(b) => ((f32::from(b.size.width).round() as i32).max(240), (f32::from(b.size.height).round() as i32).max(200)),
+            None => (640, 520),
+        };
+        let changed = {
+            let Ok(map) = instances().lock() else { return };
+            let Some(inst) = map.get(&id) else { return };
+            let Ok(mut d) = inst.data.lock() else { return };
+            let c = (w - d.last_w).abs() >= 4 || (h - d.last_h).abs() >= 4 || visible != d.last_vis;
+            if c {
+                d.last_w = w;
+                d.last_h = h;
+                d.last_vis = visible;
+            }
+            c
+        };
+        if changed {
+            send_cmd(id, json!({"op": "resize", "w": w, "h": h, "visible": visible}));
+        }
+    }
+
+    pub fn load(id: i64, url: &str) {
+        send_cmd(id, json!({"op": "load", "url": url}));
+    }
+
+    pub fn reload(id: i64) {
+        send_cmd(id, json!({"op": "reload"}));
+    }
+
+    pub fn back(id: i64) {
+        send_cmd(id, json!({"op": "back"}));
+    }
+
+    pub fn forward(id: i64) {
+        send_cmd(id, json!({"op": "forward"}));
+    }
+
+    pub fn state(id: i64) -> PreviewState {
+        let Ok(map) = instances().lock() else { return PreviewState::default() };
+        let Some(inst) = map.get(&id) else { return PreviewState::default() };
+        inst.data.lock().map(|d| d.state.clone()).unwrap_or_default()
+    }
+
+    pub fn destroy(id: i64) {
+        if let Ok(mut map) = instances().lock()
+            && let Some(mut inst) = map.remove(&id)
+        {
+            let _ = inst.stdin.write_all(b"{\"op\":\"quit\"}\n");
+            let _ = inst.stdin.flush();
+            let _ = inst.child.kill();
+            let _ = inst.child.wait();
+        }
+        let dir = crate::config::dir().join("cache/preview");
+        let prefix = format!("live-{id}-");
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    pub fn console_logs(id: i64) -> Vec<String> {
+        let Ok(map) = instances().lock() else { return vec![] };
+        let Some(inst) = map.get(&id) else { return vec![] };
+        inst.data.lock().map(|d| d.console.clone()).unwrap_or_default()
+    }
+
+    pub fn console_clear(id: i64) {
+        send_cmd(id, json!({"op": "console_clear"}));
+    }
+
+    pub fn error_count(id: i64) -> usize {
+        let Ok(map) = instances().lock() else { return 0 };
+        let Some(inst) = map.get(&id) else { return 0 };
+        inst.data.lock().map(|d| d.errors).unwrap_or(0)
+    }
+
+    pub fn set_inspect(id: i64, enabled: bool) {
+        send_cmd(id, json!({"op": "set_inspect", "enabled": enabled}));
+    }
+
+    pub fn take_inspected(id: i64) -> Option<String> {
+        let Ok(map) = instances().lock() else { return None };
+        let Some(inst) = map.get(&id) else { return None };
+        inst.data.lock().ok().and_then(|mut d| d.inspected.take())
+    }
+
+    pub fn snapshot(id: i64, path: &std::path::Path) -> bool {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        send_cmd(id, json!({"op": "snapshot", "path": path.to_string_lossy()}));
+        for _ in 0..30 {
+            if path.is_file() && std::fs::metadata(path).map(|m| m.len() > 200).unwrap_or(false) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if let Some(frame) = live_frame(id) {
+            return std::fs::copy(frame, path).is_ok();
+        }
+        false
+    }
+
+    pub fn dom_summary(id: i64) -> String {
+        send_cmd(id, json!({"op": "refresh_dom"}));
+        let Ok(map) = instances().lock() else { return String::new() };
+        let Some(inst) = map.get(&id) else { return String::new() };
+        inst.data.lock().map(|d| d.dom.clone()).unwrap_or_default()
+    }
+
+    pub fn live_frame(id: i64) -> Option<PathBuf> {
+        let Ok(map) = instances().lock() else { return None };
+        let Some(inst) = map.get(&id) else { return None };
+        inst.data.lock().ok().and_then(|d| d.frame.clone()).filter(|p| p.is_file())
+    }
+
+    pub fn frame_version(id: i64) -> u64 {
+        let Ok(map) = instances().lock() else { return 0 };
+        let Some(inst) = map.get(&id) else { return 0 };
+        inst.data.lock().map(|d| d.frame_ver).unwrap_or(0)
+    }
+
+    pub fn send_click(id: i64, x: f32, y: f32) {
+        send_cmd(id, json!({"op": "click", "x": x, "y": y}));
+    }
+
+    pub fn send_scroll(id: i64, x: f32, y: f32, dx: f32, dy: f32) {
+        send_cmd(id, json!({"op": "scroll", "x": x, "y": y, "dx": dx, "dy": dy}));
+    }
+
+    pub fn send_key(id: i64, key: &str, text: &str) {
+        send_cmd(id, json!({"op": "key", "key": key, "text": text}));
+    }
+
+    pub fn screen_capture_allowed() -> bool { true }
+    pub fn request_screen_capture() -> bool { true }
+    pub fn voice_start() -> bool { false }
+    pub fn voice_stop() {}
+    pub fn voice_clear_transcript() {}
+    pub fn voice_speak(_text: &str) {}
+    pub fn voice_stop_speaking() {}
+    pub fn voice_state() -> VoiceState { VoiceState::default() }
+    pub fn glide_hud_show(_models_json: &str, _selected: &str) {}
+    pub fn glide_hud_hide() {}
+    pub fn glide_hud_is_open() -> bool { false }
+    pub fn glide_hud_set_state(_status: &str, _transcript: &str, _flags: i32, _level: f32) {}
+    pub fn glide_hud_poll_event() -> Option<String> { None }
+    pub fn glide_exec_action(_json: &str) -> bool { false }
+    pub fn glide_clear_annotations() {}
+    pub fn glide_screen_context() -> String { String::new() }
+}
+
+#[cfg(all(not(target_os = "linux"), not(vouy_preview)))]
 mod imp {
     use super::*;
 
@@ -320,6 +639,11 @@ mod imp {
     pub fn take_inspected(_id: i64) -> Option<String> { None }
     pub fn snapshot(_id: i64, _path: &std::path::Path) -> bool { false }
     pub fn dom_summary(_id: i64) -> String { String::new() }
+    pub fn live_frame(_id: i64) -> Option<std::path::PathBuf> { None }
+    pub fn frame_version(_id: i64) -> u64 { 0 }
+    pub fn send_click(_id: i64, _x: f32, _y: f32) {}
+    pub fn send_scroll(_id: i64, _x: f32, _y: f32, _dx: f32, _dy: f32) {}
+    pub fn send_key(_id: i64, _key: &str, _text: &str) {}
     pub fn screen_capture_allowed() -> bool { false }
     pub fn request_screen_capture() -> bool { false }
     pub fn voice_start() -> bool { false }
@@ -340,11 +664,11 @@ mod imp {
 
 pub use imp::{
     back, console_clear, console_logs, create, destroy, dom_summary, error_count, forward,
-    glide_clear_annotations, glide_exec_action, glide_hud_hide, glide_hud_is_open,
-    glide_hud_poll_event, glide_hud_set_state, glide_hud_show, glide_screen_context, load, reload,
-    request_screen_capture, screen_capture_allowed, set_inspect, snapshot, state, sync_frame,
-    take_inspected, voice_clear_transcript, voice_speak, voice_start, voice_state, voice_stop,
-    voice_stop_speaking,
+    frame_version, glide_clear_annotations, glide_exec_action, glide_hud_hide, glide_hud_is_open,
+    glide_hud_poll_event, glide_hud_set_state, glide_hud_show, glide_screen_context, live_frame,
+    load, reload, request_screen_capture, screen_capture_allowed, send_click, send_key,
+    send_scroll, set_inspect, snapshot, state, sync_frame, take_inspected, voice_clear_transcript,
+    voice_speak, voice_start, voice_state, voice_stop, voice_stop_speaking,
 };
 
 #[cfg(test)]

@@ -6052,7 +6052,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         });
     }
 
-    if (!during_turn) try refreshModelCatalogForOptions(state);
+    if (!during_turn and std.mem.eql(u8, config_id, "model")) try refreshModelCatalogForOptions(state);
     var options: std.Io.Writer.Allocating = .init(alloc);
     defer options.deinit();
     try sessions.writeConfigOptions(&options.writer, state, sessions.activeConfigChoice(state));

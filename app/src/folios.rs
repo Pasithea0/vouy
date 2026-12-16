@@ -150,9 +150,13 @@ pub fn write_sandbox_html(folio: &Folio) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{}.html", folio.id));
     let csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' data: blob: 'unsafe-inline'; connect-src 'none';\">";
-    let html = if folio.content.to_ascii_lowercase().contains("<html") {
-        if folio.content.to_ascii_lowercase().contains("<head>") {
-            folio.content.replacen("<head>", &format!("<head>{csp}"), 1)
+    let lower = folio.content.to_ascii_lowercase();
+    let html = if lower.contains("<html") {
+        if let Some(pos) = lower.find("<head")
+            && let Some(end_rel) = folio.content[pos..].find('>')
+        {
+            let insert_at = pos + end_rel + 1;
+            format!("{}{csp}{}", &folio.content[..insert_at], &folio.content[insert_at..])
         } else {
             format!("{csp}\n{}", folio.content)
         }

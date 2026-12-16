@@ -49,13 +49,14 @@ pub fn decode(
         }
         var items = try ctx.allocator.alloc(file_mutation_contract.EditReplacement, edits_val.array.items.len);
         var filled: usize = 0;
-        errdefer {
+        var committed = false;
+        defer if (!committed) {
             for (items[0..filled]) |item| {
                 ctx.allocator.free(item.old_string);
                 ctx.allocator.free(item.new_string);
             }
             ctx.allocator.free(items);
-        }
+        };
         for (edits_val.array.items, 0..) |entry, idx| {
             if (entry != .object) {
                 return .{ .failure = try ctx.allocator.dupe(u8, "edit_file each entry in \"edits\" must be an object") };
@@ -82,6 +83,7 @@ pub fn decode(
             .replace_all = false,
             .edits = items,
         };
+        committed = true;
         return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
     }
 

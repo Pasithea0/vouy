@@ -11,7 +11,38 @@ use crate::{FocusComposer, GoBack, GoForward, NewThread, OpenFolder, OpenSetting
 
 const WIDTH: f32 = 720.;
 
+fn desktop_title(c: &ToolCall) -> Option<String> {
+    if c.name != "computer_use" {
+        return None;
+    }
+    let arg = |key: &str| c.input[key].as_str().unwrap_or("");
+    let target = |verb: &str, value: &str| if value.is_empty() { tr(verb) } else { format!("{} · {value}", tr(verb)) };
+    Some(match arg("action") {
+        "inspect_state" => tr("Inspect desktop"),
+        "read_ui" | "read_screen" => target("Read on-screen controls", arg("app")),
+        "open_app" => target("Open app", arg("app")),
+        "focus_window" => target("Focus window", if arg("app").is_empty() { arg("title") } else { arg("app") }),
+        "key" => target("Press shortcut", arg("combo")),
+        "browser" if arg("browser_action") == "history" => tr("Open Firefox history"),
+        "browser" => target("Control browser", arg("browser_action").replace('_', " ").as_str()),
+        "batch" => {
+            let n = c.input["actions"].as_array().map_or(0, Vec::len);
+            crate::tf!("Desktop workflow · {n} steps", n = n)
+        }
+        "screenshot" => tr("Capture screenshot"),
+        "wait" => tr("Wait for desktop"),
+        "" => tr("Desktop action"),
+        action => target("Desktop", action.replace('_', " ").as_str()),
+    })
+}
+
 fn tool_icon(c: &ToolCall) -> &'static str {
+    if c.name == "computer_use" {
+        return "desktop-action";
+    }
+    if c.kind == "execute" {
+        return "terminal";
+    }
     if is_agent(c) {
         return "agent";
     }
@@ -19,7 +50,6 @@ fn tool_icon(c: &ToolCall) -> &'static str {
         return "task-run";
     }
     match c.kind.as_str() {
-        "execute" => "terminal",
         "edit" => "file-edit",
         "read" => "read",
         "search" => "search",
@@ -41,11 +71,16 @@ fn is_explore(c: &ToolCall) -> bool {
 }
 
 fn verb(c: &ToolCall) -> String {
+    if let Some(title) = desktop_title(c) {
+        return title;
+    }
     let live = c.running() && c.status != "failed";
     if is_agent(c) {
         return tr(if live { "Running agent" } else { "Agent finished" });
     }
     let v = match c.kind.as_str() {
+        "execute" if c.status == "failed" => "Command failed",
+        "execute" if c.subject().is_empty() => if live { "Running command" } else { "Command finished" },
         "execute" => if live { "Running" } else { "Ran" },
         "edit" => if live { "Editing" } else { "Edited" },
         "read" => if live { "Reading" } else { "Read" },
@@ -56,7 +91,7 @@ fn verb(c: &ToolCall) -> String {
         _ => {
             if !live {
                 if c.title == "Running" {
-                    return tr("Ran");
+                    return tr("Tool finished");
                 }
                 if let Some(rest) = c.title.strip_prefix("Running ") {
                     return format!("{} {rest}", tr("Ran"));
@@ -87,7 +122,7 @@ enum Block {
 }
 
 fn is_empty_run(c: &ToolCall) -> bool {
-    !c.running() && c.status != "failed" && c.subject().trim().is_empty() && c.output.trim().is_empty() && c.diffs.is_empty()
+    c.name != "computer_use" && !c.running() && c.status != "failed" && c.subject().trim().is_empty() && c.output.trim().is_empty() && c.diffs.is_empty()
 }
 
 fn is_groupable_run(c: &ToolCall) -> bool {
@@ -290,7 +325,7 @@ impl VouyApp {
         let t = *Theme::get(cx);
         let open = self.open_tools.contains(&call.id);
         let id = call.id.clone();
-        let subject = call.subject();
+        let subject = if call.name == "computer_use" { String::new() } else { call.subject() };
         let has_body = !call.output.trim().is_empty() || !call.diffs.is_empty();
         let lines: Vec<(char, String)> = call.diffs.iter().flat_map(diff_lines).collect();
         let adds = lines.iter().filter(|l| l.0 == '+').count();
@@ -472,7 +507,15 @@ impl VouyApp {
         let open = self.open_tools.contains(&key);
         let live = calls.iter().rev().find(|c| c.running() && c.status != "failed");
         let n = calls.len();
-        let summary = crate::tf!("Ran {n} commands", n = n);
+        let desktop = calls.iter().all(|c| c.name == "computer_use");
+        let summary = if desktop {
+            crate::tf!("Desktop activity · {n} actions", n = n)
+        } else if calls.iter().all(|c| c.kind == "execute" && c.name != "computer_use") {
+            crate::tf!("Command activity · {n} commands", n = n)
+        } else {
+            crate::tf!("Tool activity · {n} actions", n = n)
+        };
+        let failed = calls.iter().any(|c| c.status == "failed");
         let k2 = key.clone();
         let group = SharedString::from(format!("rng-{key}"));
         let header = div()
@@ -482,7 +525,7 @@ impl VouyApp {
             .items_center()
             .gap(px(6.))
             .cursor_pointer()
-            .child(icon("task-run", 14., if live.is_some() { t.text } else { t.faint }))
+            .child(icon(if desktop { "desktop-action" } else { "terminal" }, 14., if live.is_some() { t.text } else if failed { t.danger } else { t.faint }))
             .child(match live {
                 Some(c) => shimmer(SharedString::from(format!("rns-{key}")), format!("{} {}", verb(c), c.subject()), 13., cx).into_any_element(),
                 None => div().text_size(px(13.)).line_height(px(21.)).text_color(t.muted).group_hover(group.clone(), |s| s.text_color(t.soft)).child(summary).into_any_element(),
@@ -1753,8 +1796,9 @@ impl Render for VouyApp {
                 ..gpui::font("Geist")
             })
             .when(self.right_resizing, |d| {
+                let max_right = (win_w - 260.).clamp(760., 1600.);
                 d.on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
-                    this.right_width = (win_w - f32::from(e.position.x)).clamp(320., 760.);
+                    this.right_width = (win_w - f32::from(e.position.x)).clamp(300., max_right);
                     cx.notify();
                 }))
                 .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -2015,4 +2059,19 @@ fn merged_models(options: &[crate::session::Choice], live: &crate::model_catalog
         out.extend(ids.iter().map(|id| crate::session::Choice { value: format!("{prov}/{id}"), name: id.clone(), group: Some(prov.clone()), efforts: None }));
     }
     out
+}
+
+#[cfg(test)]
+mod activity_tests {
+    #[test]
+    fn desktop_shortcut_has_a_specific_title_and_icon() {
+        let call = super::ToolCall {
+            id: "1".into(), name: "computer_use".into(), title: "Running".into(), kind: "other".into(),
+            status: "completed".into(), input: serde_json::json!({"action": "key", "combo": "ctrl+h"}),
+            output: String::new(), diffs: vec![], locations: vec![],
+        };
+        assert_eq!(super::verb(&call), "Press shortcut · ctrl+h");
+        assert_eq!(super::tool_icon(&call), "desktop-action");
+        assert!(!super::is_empty_run(&call));
+    }
 }

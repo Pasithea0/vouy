@@ -266,7 +266,10 @@ impl Engine {
     }
 
     pub fn stop(&self) {
-        let _ = self.child.lock().unwrap().kill();
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -452,27 +455,73 @@ fn team_ask_tool() -> Value {
 }
 
 fn computer_use_tool() -> Value {
-    json!({
+    let mut tool = json!({
         "name": "computer_use",
-        "description": "Interact with the desktop when Computer use is enabled in Settings or Glide: list_apps, screenshot, open_app, open_url, click, double_click, right_click, move, type, key, scroll, or applescript (macOS).",
+        "description": "Lightning-fast full-computer control across Linux, Windows, and macOS (all desktop apps, windows, Firefox, Chrome, Chromium, Brave, Edge, Safari, terminals, editors). Shows a clean bright-blue & light-sky-blue screen-edge glow, rounded blue cursor, and optional Sky-style floating pill/callout overlay while active. Start with action='inspect_state' (ultra-fast, low-token desktop snapshot of active window, open windows, and clickable UI elements) before taking screenshots. Chain multi-step human workflows into ONE action='batch' call so execution runs at lightning speed. Actions: batch (actions[]), inspect_state (active window + windows + focused UI elements in <100ms, low tokens), list_windows, list_apps, focus_window, window_action (window_op: focus|maximize|minimize|close|move_resize), read_ui / read_screen, click_text (find & click visible button/link/label by text), screenshot (fast 1280px JPEG path — call read_file on path only when visual layout matters), open_app, open_url, browser (browser_action: open_url|new_tab|close_tab|next_tab|prev_tab|address_bar|navigate|back|forward|refresh|find|history (Firefox on Linux)|scroll_down|scroll_up|devtools|list_tabs), click, double_click, right_click, middle_click, move, drag, type, key (e.g. 'ctrl+l', 'alt+tab', 'return'), scroll (dy, optional dx), clipboard_get, clipboard_set, pill (show a clean Sky-style floating status pill on screen), callout / highlight / point (circle or box an area on screen with a floating pill label to show the user something), wait (ms), hide_overlay, applescript (macOS). Coordinates x/y/w/h accept normalized 0..1 or screen pixels.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list_apps", "screenshot", "open_app", "open_url", "click", "double_click", "right_click", "move", "drag", "type", "key", "scroll", "applescript"]},
-                "app": {"type": "string"},
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "batch", "inspect_state", "list_windows", "list_apps", "focus_window", "window_action",
+                        "read_ui", "read_screen", "click_text", "screenshot",
+                        "open_app", "open_url", "browser",
+                        "click", "double_click", "right_click", "middle_click",
+                        "move", "drag", "type", "key", "scroll",
+                        "clipboard_get", "clipboard_set", "pill", "callout", "highlight", "point",
+                        "wait", "hide_overlay", "applescript"
+                    ]
+                },
+                "continue_on_error": {"type": "boolean"},
+                "app": {"type": "string", "description": "App or window name/class (e.g. 'firefox', 'chrome', 'konsole', 'files')."},
+                "title": {"type": "string", "description": "Window title substring to match."},
+                "window_op": {"type": "string", "enum": ["focus", "activate", "maximize", "minimize", "close", "move_resize"]},
+                "bounds": {
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "integer"},
+                        "y": {"type": "integer"},
+                        "width": {"type": "integer"},
+                        "height": {"type": "integer"}
+                    }
+                },
+                "browser": {"type": "string", "description": "Target browser ('firefox', 'chrome', 'chromium', 'brave', 'edge', 'safari')."},
+                "browser_action": {
+                    "type": "string",
+                    "enum": ["open_url", "new_tab", "close_tab", "next_tab", "prev_tab", "address_bar", "navigate", "back", "forward", "refresh", "reload", "find", "history", "scroll_down", "scroll_up", "zoom_in", "zoom_out", "devtools", "list_tabs"]
+                },
                 "url": {"type": "string"},
-                "x": {"type": "number"},
-                "y": {"type": "number"},
+                "x": {"type": "number", "description": "Normalized 0..1 or screen pixel X coordinate."},
+                "y": {"type": "number", "description": "Normalized 0..1 or screen pixel Y coordinate."},
+                "w": {"type": "number", "description": "Optional highlight box width (0..1 or pixels) for callout/highlight."},
+                "h": {"type": "number", "description": "Optional highlight box height (0..1 or pixels) for callout/highlight."},
                 "to_x": {"type": "number"},
                 "to_y": {"type": "number"},
-                "text": {"type": "string"},
-                "combo": {"type": "string"},
+                "text": {"type": "string", "description": "Text to type, search, copy, match in click_text, or show in pill/callout."},
+                "combo": {"type": "string", "description": "Key or shortcut combo like 'return', 'ctrl+l', 'ctrl+t', 'alt+left', 'super'."},
+                "dx": {"type": "integer"},
                 "dy": {"type": "integer"},
+                "ms": {"type": "integer", "description": "Wait duration in milliseconds (10..10000)."},
+                "ttl": {"type": "number", "description": "Duration in seconds for pill/callout visibility (default 5.5)."},
+                "max_width": {"type": "integer", "description": "Optional max JPEG width for screenshot (default 1280)."},
+                "max_items": {"type": "integer", "description": "Optional max UI elements for inspect_state/read_ui."},
                 "script": {"type": "string"}
             },
             "required": ["action"]
         }
-    })
+    });
+    let mut step = tool["inputSchema"].clone();
+    let actions = step["properties"]["action"]["enum"].as_array_mut().unwrap();
+    actions.retain(|action| action != "batch");
+    step["properties"].as_object_mut().unwrap().remove("continue_on_error");
+    tool["inputSchema"]["properties"]["actions"] = json!({
+        "type": "array",
+        "description": "Ordered steps, each with an action and its arguments, e.g. [{\"action\":\"wait\",\"ms\":500}].",
+        "maxItems": 32,
+        "items": step
+    });
+    tool
 }
 
 fn imessage_send_tool() -> Value {
@@ -543,4 +592,4 @@ pub const FOLLOWUP_TAG: &str = "[[followups:";
 
 const PERSISTENT_INSTRUCTIONS: &str = " Persistent mode is ON: work autonomously end-to-end without stopping for routine check-ins, diagnose and fix build or test failures yourself, and only stop when the task is verified complete or truly blocked on user input.";
 
-const HOST_INSTRUCTIONS: &str = "Work fast and minimize token burn: keep internal reasoning brief and direct (never spend long thinking chains on simple tasks or shell commands), batch independent searches and file reads in parallel, inspect targeted line ranges instead of dumping entire files, never re-read files already in context, and verify edits with one focused build or test run. Use bg_task to start slow builds, servers, or tests in the background while doing other work concurrently, then call bg_task wait when you need their result. Lead with the direct answer, then concise structured details; never narrate obvious steps. Use folios for long specs, plans, or documents. Use browser_inspect and browser_screenshot when verifying web apps in the built-in browser. Use team_ask (Currents) when a second opinion from multiple models helps. When you finish a reply that ends your turn, add one final line exactly in the form [[followups: first | second | third]] with two or three short next messages the user is likely to send, each under eight words, written as the user. Leave that line out for greetings or one-line answers. To ask the user a question with choices, use ask_user_question. The app renders GitHub Markdown: headings, tables, task lists, footnotes, callouts (> [!NOTE], > [!TIP], > [!WARNING]), inline math ($...$), display math ($$...$$), link cards (URL alone on a line), and clickable file chips (path alone on a line in backticks).";
+const HOST_INSTRUCTIONS: &str = "Execute fast with minimum LLM round trips and minimal token burn: keep thinking short and decisive (1-3 sentences for routine steps), emit all independent file writes, edits, reads, and searches together in ONE turn rather than one file per turn, skip slow interactive scaffolders when writing minimal starter files directly in one batch is faster, never re-read files you just wrote, and verify once with one focused command. When operating the user's computer with computer_use (instant mode): work like a sharp, lightning-fast human operator with minimal tokens. Start with action='inspect_state' (fast low-token snapshot of active window, open windows, and clickable UI elements) before taking screenshots; only take screenshot + read_file when visual pixels or layout matter. Chain multi-step UI sequences into ONE action='batch' call (e.g. focus_window -> click_text/browser/type/key -> wait -> inspect_state) instead of burning separate turns. Use action='browser' for Firefox/Chrome/Chromium/Brave/Edge/Safari, action='pill' or action='callout' to visually highlight or explain something on screen to the user (Sky-style), and ask_user_question before sensitive or irreversible actions (payments, deleting data, sending external messages, account logins). Use bg_task to start slow builds, servers, or tests in the background while doing other work concurrently, then call bg_task wait when you need their result. Lead with the direct answer, then concise structured details; never narrate obvious steps. Use folios for long specs, plans, or documents. Use browser_inspect and browser_screenshot when verifying web apps in the built-in browser. Use team_ask (Currents) when a second opinion from multiple models helps. When you finish a reply that ends your turn, add one final line exactly in the form [[followups: first | second | third]] with two or three short next messages the user is likely to send, each under eight words, written as the user. Leave that line out for greetings or one-line answers. To ask the user a question with choices, use ask_user_question. The app renders GitHub Markdown: headings, tables, task lists, footnotes, callouts (> [!NOTE], > [!TIP], > [!WARNING]), inline math ($...$), display math ($$...$$), link cards (URL alone on a line), and clickable file chips (path alone on a line in backticks).";

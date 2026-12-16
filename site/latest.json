@@ -1,20 +1,25 @@
 {
-  "version": "0.1.3",
-  "notes": "Atomic multi-edit edit_file + replace_all, anti-slop system prompt, unlimited steps, Thinking collapsed by default with silky shimmer, effort slider gated by model capability, and clean long-run UI",
+  "version": "0.1.5",
+  "notes": "Linux: clearer desktop activity, Firefox History support, and a blue action marker on Wayland or temporary system pointer hiding on X11.",
   "files": {
     "linux-x86_64": {
-      "url": "https://agents.vo.uy/files/0.1.3/Vouy-linux-x86_64.AppImage",
-      "sha256": "c3c6a517f4012f417ab9403a42a4e619689cce359bc3d5b3671096b4f9588986"
-    },
+      "url": "https://agents.vo.uy/files/0.1.5/Vouy-linux-x86_64.AppImage",
+      "sha256": "72f4dd04bfed497bc0836eff66caeca5eceea7b86e3fa576a97c4434a49ea239"
+    }
+  },
+  "previousFiles": {
     "windows-x86_64-zip": {
+      "version": "0.1.3",
       "url": "https://agents.vo.uy/files/0.1.3/Vouy-windows-x86_64.zip",
       "sha256": "b2ceded4e8fc379567175018524a228478d4fc1ca1a27c3b2fd6d3c3439de63a"
     },
     "windows-x86_64": {
+      "version": "0.1.3",
       "url": "https://agents.vo.uy/files/0.1.3/VouySetup-windows-x86_64.exe",
       "sha256": "4cc55cf498fd634d0e94038ee749c18ba12466061b683e29d41486e07bd48989"
     },
     "macos-aarch64-dmg": {
+      "version": "0.1.3",
       "url": "https://agents.vo.uy/files/0.1.3/Vouy-macos-aarch64.dmg",
       "sha256": "8b468cae073bdee762c52af7b5a437dc09caadf777d68d02866b6fd5bd00903f"
     }

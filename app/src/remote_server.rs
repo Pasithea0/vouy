@@ -235,13 +235,25 @@ fn write_remote_json_unlocked(path: &Path, value: &Value) -> Result<(), String> 
     let mut nonce = [0u8; 6];
     let _ = getrandom::fill(&mut nonce);
     let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), URL_SAFE_NO_PAD.encode(nonce)));
-    std::fs::write(&tmp, serde_json::to_string_pretty(value).unwrap_or_default() + "\n").map_err(|e| e.to_string())?;
+    let payload = serde_json::to_string_pretty(value).unwrap_or_default() + "\n";
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+    if let Err(e) = f.write_all(payload.as_bytes()).and_then(|_| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 fn update_remote_json<T, F: FnOnce(&mut Value) -> Result<T, String>>(f: F) -> Result<T, String> {
@@ -791,16 +803,20 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'stat
 
 fn allowed_cors_origin(origin: Option<&str>) -> Option<&str> {
     let o = origin?;
-    if o.starts_with("http://")
-        || o.starts_with("https://")
-        || o.starts_with("capacitor://")
-        || o.starts_with("app://")
-    {
-        if !o.contains('\r') && !o.contains('\n') {
-            return Some(o);
-        }
+    if o.contains('\r') || o.contains('\n') {
+        return None;
     }
-    None
+    let allowed = o.starts_with("http://localhost:")
+        || o == "http://localhost"
+        || o.starts_with("http://127.0.0.1:")
+        || o == "http://127.0.0.1"
+        || o.starts_with("http://[::1]:")
+        || o.starts_with("https://localhost:")
+        || o == "https://agents.vo.uy"
+        || o == "https://vo.uy"
+        || o.starts_with("capacitor://")
+        || o.starts_with("app://");
+    allowed.then_some(o)
 }
 
 fn status_reason(code: u16) -> &'static str {
@@ -948,6 +964,10 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, rate_limiter: Arc<RateL
                 write_http_response(&mut stream, 200, origin, Some(&body));
             }
             ("POST", "/api/task") => {
+                if !remote_control_enabled() {
+                    write_http_response(&mut stream, 403, origin, Some(&json!({"ok": false, "error": "Remote control is disabled"})));
+                    return;
+                }
                 let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
                     write_http_response(&mut stream, 400, origin, Some(&json!({"ok": false, "error": "Invalid JSON body"})));
                     return;
@@ -957,38 +977,36 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, rate_limiter: Arc<RateL
                     write_http_response(&mut stream, 400, origin, Some(&json!({"ok": false, "error": "Prompt is required"})));
                     return;
                 }
+                let sb = sandbox_dir();
+                let _ = std::fs::create_dir_all(&sb);
+                let canon_sb = std::fs::canonicalize(&sb).unwrap_or_else(|_| sb.clone());
                 let cwd = match v["cwd"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(custom) => {
-                        let p = PathBuf::from(custom);
-                        if !p.is_dir() {
+                        let Ok(canon) = std::fs::canonicalize(custom) else {
                             write_http_response(&mut stream, 400, origin, Some(&json!({"ok": false, "error": "Working directory does not exist"})));
                             return;
+                        };
+                        let in_projects = crate::threads::load().iter().any(|p| {
+                            std::fs::canonicalize(&p.path).is_ok_and(|cp| canon.starts_with(&cp))
+                        });
+                        if !canon.starts_with(&canon_sb) && !in_projects {
+                            write_http_response(&mut stream, 403, origin, Some(&json!({"ok": false, "error": "Working directory must be inside sandbox or a registered project"})));
+                            return;
                         }
-                        p
+                        canon
                     }
-                    None => {
-                        let sb = sandbox_dir();
-                        let _ = std::fs::create_dir_all(&sb);
-                        sb
-                    }
+                    None => canon_sb,
                 };
-                let out = crate::engine::command().args(["--print", prompt]).current_dir(&cwd).output();
-                match out {
-                    Ok(res) if res.status.success() => {
-                        let reply = String::from_utf8_lossy(&res.stdout).trim().to_string();
-                        write_http_response(&mut stream, 200, origin, Some(&json!({"ok": true, "reply": reply})));
-                    }
-                    Ok(res) => {
-                        let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
-                        let msg = if err.is_empty() { format!("Engine exited with status {}", res.status) } else { err };
-                        write_http_response(&mut stream, 500, origin, Some(&json!({"ok": false, "error": msg})));
-                    }
-                    Err(e) => {
-                        write_http_response(&mut stream, 500, origin, Some(&json!({"ok": false, "error": format!("Failed to run task: {e}")})));
-                    }
+                match run_engine_print(prompt, &cwd) {
+                    Ok(reply) => write_http_response(&mut stream, 200, origin, Some(&json!({"ok": true, "reply": reply}))),
+                    Err(e) => write_http_response(&mut stream, 500, origin, Some(&json!({"ok": false, "error": e}))),
                 }
             }
             ("POST", "/api/tides/trigger") => {
+                if !remote_control_enabled() {
+                    write_http_response(&mut stream, 403, origin, Some(&json!({"ok": false, "error": "Remote control is disabled"})));
+                    return;
+                }
                 let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
                     write_http_response(&mut stream, 400, origin, Some(&json!({"ok": false, "error": "Invalid JSON body"})));
                     return;
@@ -1358,6 +1376,11 @@ mod tests {
             body.len(),
             body
         );
+        // Blocked with 403 while remote control is disabled
+        let (code, _, _) = http_request(addr, &auth_req);
+        assert_eq!(code, 403);
+
+        set_remote_control_enabled(true);
         let (code, _, res) = http_request(addr, &auth_req);
         assert_eq!(code, 200);
         assert_eq!(res["ok"], json!(true));

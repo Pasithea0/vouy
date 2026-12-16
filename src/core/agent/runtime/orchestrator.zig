@@ -11717,7 +11717,7 @@ fn processQueuedPromptLoop(
             }
             provider_prompt = try build_provider_prompt_with_response_language_control(
                 overlay_arena,
-                stable_prefix,
+                active_stable_prefix,
                 ephemeral_overlay.items,
                 history_messages.items,
                 current_user_effective,

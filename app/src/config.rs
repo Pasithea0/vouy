@@ -43,18 +43,37 @@ fn read(path: &Path) -> Value {
 }
 
 fn write(path: &Path, value: &Value, private: bool) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
     let parent = path.parent().ok_or("bad path")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string_pretty(value).unwrap_or_default() + "\n").map_err(|e| e.to_string())?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+    let payload = serde_json::to_string_pretty(value).unwrap_or_default() + "\n";
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(if private { 0o600 } else { 0o644 }));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(if private { 0o600 } else { 0o644 });
     }
     #[cfg(not(unix))]
     let _ = private;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+
+    let mut file = opts.open(&tmp).map_err(|e| e.to_string())?;
+    if let Err(e) = file.write_all(payload.as_bytes()).and_then(|_| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 pub fn write_private(path: &Path, value: &Value) -> Result<(), String> {
@@ -161,7 +180,10 @@ pub fn providers() -> (Option<String>, Vec<Provider>) {
                 builtin: false,
                 kind: if oauth { Kind::Account } else if auth == "none" { Kind::Local } else { Kind::Key },
                 connected: if oauth { key.is_some() } else { auth == "none" || key.is_some() || env_set },
-                key_hint: key.map(|k| format!("…{}", &k[k.len().saturating_sub(4)..])),
+                key_hint: key.map(|k| {
+                    let tail: String = k.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+                    format!("…{tail}")
+                }),
                 base_url: p["base_url"].as_str().map(str::to_string),
                 protocol: p["protocol"].as_str().map(str::to_string),
                 model: model(name),
@@ -818,7 +840,7 @@ pub fn set_auto_compact_percent(pct: u8) -> Result<(), String> {
 }
 
 pub fn computer_use_enabled() -> bool {
-    crate::db::pref("computer_use").and_then(|v| v.as_bool()).unwrap_or(false)
+    crate::db::pref("computer_use").and_then(|v| v.as_bool()).unwrap_or(true)
 }
 
 pub fn agent_team_enabled() -> bool {

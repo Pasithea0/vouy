@@ -402,6 +402,34 @@ impl VouyApp {
         app.start_draft(cx);
         app.refresh_git(cx);
         std::thread::spawn(crate::tides::ensure_runner);
+        #[cfg(target_os = "linux")]
+        cx.spawn(async move |this, cx| {
+            let mut last_ver: u64 = 0;
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(160)).await;
+                let cont = this.update(cx, |app, cx| {
+                    if app.right_panel
+                        && app.right_tab == RightTab::Browser
+                        && let Some(id) = app.preview_id
+                    {
+                        let ver = crate::preview::frame_version(id);
+                        if ver != last_ver {
+                            last_ver = ver;
+                            app.preview_state = crate::preview::state(id);
+                            app.preview_errors = crate::preview::error_count(id);
+                            if app.preview_console_open {
+                                app.preview_console = crate::preview::console_logs(id);
+                            }
+                            cx.notify();
+                        }
+                    }
+                });
+                if cont.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         app
     }
 
@@ -921,21 +949,18 @@ impl VouyApp {
 
     fn start_turn(&mut self, sid: String, prompt: serde_json::Value, cx: &mut Context<Self>) {
         let effort_wire = self.effort_level.wire_value().to_string();
-        let Some((engine, selected_model)) = self.sessions.get(&sid).map(|s| {
-            let model = s.config.iter()
-                .find(|option| option.category == "model")
-                .map(|option| (option.id.clone(), option.current.clone()));
-            (s.engine.clone(), model)
+        let Some((engine, needs_effort_sync)) = self.sessions.get(&sid).map(|s| {
+            let cur_effort = s.config.iter().find(|o| o.category == "thought_level").map(|o| o.current.as_str()).unwrap_or("");
+            let needs = !cur_effort.eq_ignore_ascii_case(&effort_wire);
+            (s.engine.clone(), needs)
         }) else { return };
         cx.spawn(async move |this, cx| {
-            // Reapply the model and Vouy's 6-tier effort level before every turn
-            // so backend reasoning budget, step limits, verification, and
-            // orchestration always reflect the Effort Slider.
+            // Only sync effort when it actually changed — avoids blocking every prompt
+            // with redundant config/catalog round trips before the model even starts.
             let res = async {
-                if let Some((config_id, value)) = selected_model {
-                    engine.request("session/set_config_option", json!({"sessionId": sid, "configId": config_id, "value": value})).await?;
+                if needs_effort_sync {
+                    let _ = engine.request("session/set_config_option", json!({"sessionId": sid, "configId": "vouy_effort", "value": effort_wire})).await;
                 }
-                let _ = engine.request("session/set_config_option", json!({"sessionId": sid, "configId": "vouy_effort", "value": effort_wire})).await;
                 engine.request("session/prompt", json!({"sessionId": sid, "prompt": prompt.clone()})).await
             }.await;
             let _ = this.update(cx, |app, cx| {
@@ -947,6 +972,7 @@ impl VouyApp {
                 if let Some(s) = app.sessions.get_mut(&sid) {
                     s.running = false;
                     s.recovery = None;
+                    crate::computer::hide_overlay();
                     if let Some(st) = s.started {
                         let u = s.turn_user;
                         s.turn_secs.insert(u, st.elapsed().as_secs());
@@ -1783,6 +1809,7 @@ impl VouyApp {
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        crate::computer::hide_overlay();
         if let Some(s) = self.session() {
             s.engine.notify("session/cancel", json!({"sessionId": s.id}));
         }
@@ -2040,6 +2067,7 @@ impl VouyApp {
                     let tc = &params["toolCall"];
                     let call = crate::session::ToolCall {
                         id: String::new(),
+                        name: tc["name"].as_str().unwrap_or_default().into(),
                         title: tc["title"].as_str().unwrap_or("Tool").into(),
                         kind: tc["kind"].as_str().unwrap_or("other").into(),
                         status: String::new(),
@@ -2224,7 +2252,7 @@ impl VouyApp {
                     cx.background_executor()
                         .spawn(async move {
                             let reply = crate::computer::run(&action, &input);
-                            engine.respond(id, json!({"content": reply}));
+                            engine.respond(id, json!({"content": reply.to_string(), "isError": reply["ok"] != true}));
                         })
                         .detach();
                 } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("bg_task") {
@@ -2291,6 +2319,7 @@ impl VouyApp {
                 {
                     s.running = false;
                     s.recovery = None;
+                    crate::computer::hide_overlay();
                     if let Some(st) = s.started {
                         let u = s.turn_user;
                         s.turn_secs.insert(u, st.elapsed().as_secs());
@@ -2308,6 +2337,13 @@ impl VouyApp {
 
 impl Drop for VouyApp {
     fn drop(&mut self) {
+        crate::computer::shutdown();
+        crate::remote_server::stop_tunnel();
+        crate::remote_server::stop_local_background();
+        if let Some(mut awake) = self.awake.take() {
+            let _ = awake.kill();
+            let _ = awake.wait();
+        }
         if let Some(id) = self.preview_id.take() {
             crate::preview::destroy(id);
         }

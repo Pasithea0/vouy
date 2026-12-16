@@ -94,6 +94,7 @@ pub fn diff_lines(d: &Diff) -> Vec<(char, String)> {
 #[derive(Clone)]
 pub struct ToolCall {
     pub id: String,
+    pub name: String,
     pub title: String,
     pub kind: String,
     pub status: String,
@@ -363,6 +364,7 @@ impl Session {
                 let id = u["toolCallId"].as_str().map(str::to_string).unwrap_or_else(|| format!("tool-{}", self.items.len()));
                 let call = ToolCall {
                     id: id.clone(),
+                    name: u["name"].as_str().unwrap_or_default().into(),
                     title: u["title"].as_str().or(u["name"].as_str()).unwrap_or("Tool").to_string(),
                     kind: u["kind"].as_str().unwrap_or("other").to_string(),
                     status: u["status"].as_str().unwrap_or("pending").to_string(),

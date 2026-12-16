@@ -44,8 +44,10 @@ try {
   if ($args -notcontains "--cli") {
     $manifest = $null
     try { $manifest = Invoke-RestMethod "$site/latest.json" } catch { $manifest = $null }
-    $zipEntry = if ($manifest -and $manifest.files -and $manifest.files."$plat-zip") { $manifest.files."$plat-zip" } else { $null }
-    $exeEntry = if ($manifest -and $manifest.files -and $manifest.files."$plat") { $manifest.files."$plat" } else { $null }
+    $files = if ($manifest) { $manifest.files } else { $null }
+    $previous = if ($manifest) { $manifest.previousFiles } else { $null }
+    $zipEntry = if ($files -and $files."$plat-zip") { $files."$plat-zip" } elseif ($previous) { $previous."$plat-zip" } else { $null }
+    $exeEntry = if ($files -and $files."$plat") { $files."$plat" } elseif ($previous) { $previous."$plat" } else { $null }
 
     if ($zipEntry) {
       $appZip = Get-CheckedUrl $zipEntry.url $zipEntry.sha256 "Vouy-$plat.zip"
@@ -65,7 +67,8 @@ try {
           $s.WorkingDirectory = $appDir
           $s.Save()
         }
-        Write-Host "Installed Vouy desktop app $($manifest.version) to $exePath"
+        $desktopVersion = if ($zipEntry.version) { $zipEntry.version } else { $manifest.version }
+        Write-Host "Installed Vouy desktop app $desktopVersion to $exePath"
       }
     } elseif ($exeEntry) {
       $setup = Get-CheckedUrl $exeEntry.url $exeEntry.sha256 "VouySetup-$plat.exe"

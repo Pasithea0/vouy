@@ -116,9 +116,9 @@ pub const EffortTier = enum {
     /// sprawling into 20-minute over-engineered rewrites.
     pub fn runtimeGuidance(self: EffortTier) ?[]const u8 {
         return switch (self) {
-            .low => "[Effort: Low] Be fast, minimal, and direct. Write clean, compact code without unnecessary probe scripts or extra files, and finish immediately once it works.",
-            .medium, .auto => "[Execution] Match your scope to the request — keep simple apps concise and fast to build instead of over-engineering thousands of lines or running redundant probe scripts. Keep thinking brief, batch independent tool calls, write each file cleanly once, and verify once.",
-            .high => "[Effort: High] Stay focused and avoid over-engineering or circular thinking. Batch reads/searches in parallel, write clean targeted edits without endless re-edits, and verify with a single focused build or test run.",
+            .low => "[Effort: Low] Execute at top speed with minimal thinking and minimum turns: emit all independent file writes/edits/reads in one turn, skip slow interactive wizards, never re-read files you just wrote, and finish immediately once working.",
+            .medium, .auto => "[Execution] Execute fast with minimum round trips: batch all independent reads, writes, and edits in one turn, keep thinking short on routine steps, avoid slow interactive scaffolders and redundant re-reads, match scope cleanly to the request, and verify once.",
+            .high => "[Effort: High] Execute decisively with minimal round trips: batch reads/writes/edits together, avoid circular thinking or redundant re-reads, and verify with one focused build or test run.",
             .extra => "[Effort: Extra] Plan once into clean phases proportional to task size, parallelize independent reads/searches, write clean edits without churning the same files repeatedly, and verify with builds/tests before finishing.",
             .max => "[Effort: Max] Plan cleanly once, execute end-to-end with high momentum, avoid redundant probe scripts or re-reading unchanged files, recover automatically from errors, and verify before finishing.",
             .ultracode => "[Effort: Ultracode] Autonomous engineering mode: decompose large work once, parallelize independent exploration and implementation via subagents or crew_delegate without duplicating work, keep reasoning tight and action-focused, avoid unnecessary boilerplate, and verify builds and tests before completing.",
@@ -401,12 +401,7 @@ pub const ReadOnlyToolCache = struct {
     }
 
     pub fn isMutatingTool(name: []const u8) bool {
-        return std.mem.eql(u8, name, "edit_file") or
-            std.mem.eql(u8, name, "write_file") or
-            std.mem.eql(u8, name, "shell") or
-            std.mem.eql(u8, name, "bg_task") or
-            std.mem.eql(u8, name, "computer_use") or
-            std.mem.eql(u8, name, "crew_delegate");
+        return !isReadOnlyTool(name);
     }
 
     fn hashKey(name: []const u8, args: []const u8) u64 {

@@ -86,7 +86,8 @@ if [ "$app" = 1 ] && [ "$os" = macos ]; then
 fi
 
 if [ "$app" = 1 ] && [ "$os" = linux ]; then
-  fetch "Vouy-$plat.AppImage" "$app_version"
+  linux_app_version=$(curl -fsSL "$SITE/files/app-latest-$plat.txt" 2>/dev/null | tr -d ' \r\n')
+  fetch "Vouy-$plat.AppImage" "${linux_app_version:-$app_version}"
   dest="$HOME/Applications"
   mkdir -p "$dest" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/256x256/apps"
   chmod +x "$tmp/Vouy-$plat.AppImage"

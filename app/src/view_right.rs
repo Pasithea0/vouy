@@ -1063,19 +1063,76 @@ impl VouyApp {
                 .px(px(12.))
                 .pb(px(12.))
                 .gap(px(8.))
-                .child(
-                    div().flex_1().min_h_0().overflow_hidden().child(
-                        canvas(
-                            move |bounds: Bounds<Pixels>, window: &mut Window, cx| {
-                                entity.update(cx, |app, _| {
-                                    app.sync_preview(window, Some(bounds), true);
-                                });
-                            },
-                            |_, _, _, _| {},
+                .child({
+                    let live_frame = self.preview_id.and_then(crate::preview::live_frame);
+                    let preview_id = self.preview_id;
+                    let bounds_copy = self.preview_bounds;
+                    let loading = st.loading;
+                    div()
+                        .id("pv-viewport")
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .rounded(px(10.))
+                        .bg(t.code_bg)
+                        .when(live_frame.is_some(), |d| {
+                            d.cursor_pointer()
+                                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                                    if let (Some(id), Some(b)) = (this.preview_id, this.preview_bounds) {
+                                        let lx = (f32::from(e.position.x) - f32::from(b.origin.x)).max(0.);
+                                        let ly = (f32::from(e.position.y) - f32::from(b.origin.y)).max(0.);
+                                        crate::preview::send_click(id, lx, ly);
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_scroll(cx.listener(move |this, e: &gpui::ScrollEvent, _, cx| {
+                                    if let (Some(id), Some(b)) = (this.preview_id, this.preview_bounds) {
+                                        let lx = (f32::from(e.position.x) - f32::from(b.origin.x)).max(0.);
+                                        let ly = (f32::from(e.position.y) - f32::from(b.origin.y)).max(0.);
+                                        let delta = e.delta.pixel_delta(px(28.));
+                                        crate::preview::send_scroll(id, lx, ly, f32::from(delta.x), f32::from(delta.y));
+                                        cx.notify();
+                                    }
+                                }))
+                        })
+                        .children(live_frame.map(|frame_path| {
+                            gpui::img(frame_path)
+                                .size_full()
+                                .object_fit(gpui::ObjectFit::Fill)
+                                .into_any_element()
+                        }))
+                        .when(cfg!(target_os = "linux") && preview_id.is_some() && bounds_copy.is_some() && loading, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top(px(10.))
+                                    .right(px(10.))
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .rounded(px(999.))
+                                    .bg(t.canvas)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(spinner("pv-linux-spin", 11., t.muted))
+                                    .child(div().text_size(px(11.)).text_color(t.muted).child(tr("Loading"))),
+                            )
+                        })
+                        .child(
+                            div().absolute().inset_0().child(
+                                canvas(
+                                    move |bounds: Bounds<Pixels>, window: &mut Window, cx| {
+                                        entity.update(cx, |app, _| {
+                                            app.sync_preview(window, Some(bounds), true);
+                                        });
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .size_full(),
+                            ),
                         )
-                        .size_full(),
-                    ),
-                )
+                })
                 .when(console_open, |d| {
                     let fix_logs = console_logs.clone();
                     d.child(

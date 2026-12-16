@@ -1756,6 +1756,26 @@ impl VouyApp {
 
     fn page_about(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
+        let changelog: &[(&str, &str)] = &[
+            ("0.1.5", "Linux desktop control hides the system pointer briefly on X11. On Wayland, a blue marker replaces the duplicate arrow."),
+            ("0.1.4", "Clearer desktop activity titles, a new action icon, and Firefox History support on Linux."),
+            ("0.1.3", "Blue cursor aura, faster desktop hands, live Linux browser & snappier thoughts."),
+            ("0.1.2", "Effort slider in the model menu, calmer crew updates & clean emoji rendering."),
+            ("0.1.1", "Zero-popup Windows engine, multi-CLI session import & prompt caching controls."),
+            ("0.1.0", "First native desktop release with Folios, Crew AI & local workspace tools."),
+        ];
+        let changelog_rows: Vec<AnyElement> = changelog
+            .iter()
+            .map(|(ver, note)| {
+                self.row(
+                    format!("v{ver}"),
+                    Some((*note).to_string()),
+                    div().into_any_element(),
+                    cx,
+                )
+                .into_any_element()
+            })
+            .collect();
         vec![
             div()
                 .pt(px(24.))
@@ -1776,6 +1796,7 @@ impl VouyApp {
                     cx.notify();
                 })).into_any_element(), cx).into_any_element()
             }], cx),
+            self.group("What's new", changelog_rows, cx),
             self.group(
                 "Crash reports",
                 vec![match crate::crash::latest() {
