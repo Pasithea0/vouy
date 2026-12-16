@@ -95,14 +95,19 @@ pub fn build(b: *std.Build) void {
             .stack_check = false,
             .stack_protector = false,
             // A sanitized build keeps its frame pointers and symbols, so race
-            // reports show whole stacks and name the code.
-            .omit_frame_pointer = !sanitize_thread,
-            .unwind_tables = .none,
+            // reports show whole stacks and name the code. Windows mingw-w64
+            // startup objects use SEH directives that require unwind tables and
+            // frame pointers.
+            .omit_frame_pointer = !sanitize_thread and target.result.os.tag != .windows,
+            .unwind_tables = if (target.result.os.tag == .windows) .async else .none,
             .error_tracing = false,
             .strip = optimize != .debug and !sanitize_thread,
             .sanitize_thread = sanitize_thread,
         }),
     });
+    if (target.result.os.tag == .windows) {
+        exe.root_module.linkSystemLibrary("ws2_32", .{});
+    }
     exe.root_module.addImport("build_options", build_options.createModule());
     exe.root_module.addImport("fuzz_corpus", fuzz_corpus);
     exe.root_module.addImport("fuzz_seed", fuzz_seed);

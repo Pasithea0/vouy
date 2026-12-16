@@ -442,7 +442,9 @@ fn saveRecord(error_name: []const u8, msg: []const u8) void {
 }
 
 fn saveRecordWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?usize) void {
+    if (comptime builtin.os.tag == .windows) return;
     if (path_len == 0) return;
+    const folder_open_flags: std.c.O = .{ .DIRECTORY = true, .NOFOLLOW = true };
     // Creates the vouy folder, then the diagnostics folder, both private to the user,
     // when they are missing. The results are not checked: "already exists" is
     // expected, and any other failure shows up in the open below. Each folder is
@@ -491,9 +493,6 @@ fn saveRecordWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?u
     writeNotice("vouy: crash report saved to ", std.mem.sliceTo(&path_buf, 0), "\n");
 }
 
-/// The flags that open a folder without following a link at its end.
-const folder_open_flags: std.c.O = .{ .DIRECTORY = true, .NOFOLLOW = true };
-
 fn noteRefused(path: []const u8) void {
     writeNotice("vouy: crash report not saved: ", path, " could not be opened as a folder.\n");
 }
@@ -529,6 +528,7 @@ fn writeNotice(prefix: []const u8, path: []const u8, suffix: []const u8) void {
 
 /// Writes all of `bytes` to `fd`. Returns false when a write fails.
 fn writeAll(fd: c_int, bytes: []const u8) bool {
+    if (comptime builtin.os.tag == .windows) return false;
     var written: usize = 0;
     while (written < bytes.len) {
         const n = std.c.write(fd, bytes[written..].ptr, bytes.len - written);

@@ -1,18 +1,18 @@
 {
-  "version": "0.1.2",
-  "notes": "",
+  "version": "0.1.3",
+  "notes": "Effort slider (6 levels), Crew AI, Glide vision, SQLite memory, Folios, session importer, Windows & HTTP fixes, and all-platform CLI",
   "files": {
     "linux-x86_64": {
-      "url": "https://agents.vo.uy/files/0.1.2/Vouy-linux-x86_64.AppImage",
-      "sha256": "e2442bbaa3a556e40d38fce589ed3cbf05d51f633c47d244a38d959b916ca6c0"
+      "url": "https://agents.vo.uy/files/0.1.3/Vouy-linux-x86_64.AppImage",
+      "sha256": "34e67c0c8520b51f0690f242dfc02344b2e91d7f550a0789acaec7b754d543a4"
     },
     "windows-x86_64": {
-      "url": "https://agents.vo.uy/files/0.1.2/VouySetup-windows-x86_64.exe",
-      "sha256": "fec8bb0bfba0702196fefb432d281d7e4d0698bb4f2ff0e418642034738cd0b0"
+      "url": "https://agents.vo.uy/files/0.1.3/VouySetup-windows-x86_64.exe",
+      "sha256": "6fb95d8c9b8de7ea0b4433c7226dd1452d7480c0ac4a96c3768bf9b0929df6ec"
     },
     "macos-aarch64-dmg": {
-      "url": "https://agents.vo.uy/files/0.1.2/Vouy-macos-aarch64.dmg",
-      "sha256": "00db12496ccbdc542133c19b10e6a955e565a7f962b50f46a29afcb10151a617"
+      "url": "https://agents.vo.uy/files/0.1.3/Vouy-macos-aarch64.dmg",
+      "sha256": "b297cd0046b626eb555ac48d3cfd6e932319a35450bd8ed9a2063036fcfc5c08"
     }
   }
 }
