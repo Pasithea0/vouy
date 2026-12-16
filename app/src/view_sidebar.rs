@@ -7,6 +7,16 @@ use crate::threads;
 use crate::ui::{icon, icon_button, spinner};
 use crate::view_settings::Section;
 
+struct ThreadTitleTooltip(String);
+
+impl gpui::Render for ThreadTitleTooltip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = *Theme::get(cx);
+        div().max_w(px(360.)).px(px(10.)).py(px(6.)).rounded(px(7.)).bg(t.menu).shadow_md()
+            .text_size(px(13.)).text_color(t.text).child(self.0.clone())
+    }
+}
+
 impl VouyApp {
     pub(crate) fn nav_row(&self, id: &'static str, ic: &'static str, label: String, key: Option<&'static str>, active: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let t = *Theme::get(cx);
@@ -108,6 +118,10 @@ impl VouyApp {
                 let sel = !self.settings_open && self.active.as_deref() == Some(th.id.as_str());
                 let running = self.sessions.get(&th.id).is_some_and(|s| s.running);
                 let thread = (*th).clone();
+                let title = th.title.clone();
+                let hover_id = th.id.clone();
+                let confirm = self.menu.as_deref() == Some(format!("del:{}", th.id).as_str());
+                let show_actions = confirm || self.hover_thread.as_deref() == Some(th.id.as_str());
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("t-{}", th.id)))
@@ -121,74 +135,77 @@ impl VouyApp {
                         .cursor_pointer()
                         .when(sel, |d| d.bg(t.selected))
                         .when(!sel, |d| d.hover(|s| s.bg(t.hover)))
-                        .group(SharedString::from(format!("tg-{}", th.id)))
-                        .child(div().flex_1().truncate().text_size(px(13.)).text_color(if sel { t.text } else { t.muted }).child(th.title.clone()))
-                        .child({
-                            let id = th.id.clone();
-                            let g = SharedString::from(format!("tg-{}", th.id));
-                            div()
-                                .id(SharedString::from(format!("tf-{}", th.id)))
-                                .h(px(20.))
-                                .px(px(4.))
-                                .flex()
-                                .items_center()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(t.hover))
-                                .invisible()
-                                .group_hover(g, |s| s.visible())
-                                .child(icon("fork", 14.5, t.faint))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.fork_thread(id.clone(), cx);
-                                }))
-                        })
-                        .child({
-                            let id = th.id.clone();
-                            let g = SharedString::from(format!("tg-{}", th.id));
-                            div()
-                                .id(SharedString::from(format!("ta-{}", th.id)))
-                                .h(px(20.))
-                                .px(px(4.))
-                                .flex()
-                                .items_center()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(t.hover))
-                                .invisible()
-                                .group_hover(g, |s| s.visible())
-                                .child(icon("archive", 14.5, t.faint))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_archive(id.clone(), cx);
-                                }))
-                        })
-                        .child({
-                            let confirm = self.menu.as_deref() == Some(format!("del:{}", th.id).as_str());
-                            let id = th.id.clone();
-                            let g = SharedString::from(format!("tg-{}", th.id));
-                            div()
-                                .id(SharedString::from(format!("td-{}", th.id)))
-                                .h(px(20.))
-                                .px(px(4.))
-                                .flex()
-                                .items_center()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(t.hover))
-                                .when(!confirm, |d| d.invisible().group_hover(g, |s| s.visible()).child(icon("trash", 14.5, t.faint)))
-                                .when(confirm, |d| d.child(div().text_size(px(11.5)).text_color(t.danger).child(tr("Delete?"))))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    let key = format!("del:{id}");
-                                    if this.menu.as_deref() == Some(key.as_str()) {
-                                        this.delete_thread(id.clone(), cx);
-                                    } else {
-                                        this.menu = Some(key);
-                                        cx.notify();
-                                    }
-                                }))
-                        })
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered && this.hover_thread.as_ref() != Some(&hover_id) {
+                                this.hover_thread = Some(hover_id.clone());
+                                cx.notify();
+                            } else if !*hovered && this.hover_thread.as_ref() == Some(&hover_id) {
+                                this.hover_thread = None;
+                                cx.notify();
+                            }
+                        }))
+                        .tooltip(move |_, cx| cx.new(|_| ThreadTitleTooltip(title.clone())).into())
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(if sel { t.text } else { t.muted }).child(th.title.clone()))
+                        .when(show_actions, |d| d
+                            .child({
+                                let id = th.id.clone();
+                                div()
+                                    .id(SharedString::from(format!("tf-{}", th.id)))
+                                    .h(px(20.))
+                                    .px(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.hover))
+                                    .child(icon("fork", 14.5, t.faint))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.fork_thread(id.clone(), cx);
+                                    }))
+                            })
+                            .child({
+                                let id = th.id.clone();
+                                div()
+                                    .id(SharedString::from(format!("ta-{}", th.id)))
+                                    .h(px(20.))
+                                    .px(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.hover))
+                                    .child(icon("archive", 14.5, t.faint))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_archive(id.clone(), cx);
+                                    }))
+                            })
+                            .child({
+                                let id = th.id.clone();
+                                div()
+                                    .id(SharedString::from(format!("td-{}", th.id)))
+                                    .h(px(20.))
+                                    .px(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.hover))
+                                    .when(!confirm, |d| d.child(icon("trash", 14.5, t.faint)))
+                                    .when(confirm, |d| d.child(div().text_size(px(11.5)).text_color(t.danger).child(tr("Delete?"))))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let key = format!("del:{id}");
+                                        if this.menu.as_deref() == Some(key.as_str()) {
+                                            this.delete_thread(id.clone(), cx);
+                                        } else {
+                                            this.menu = Some(key);
+                                            cx.notify();
+                                        }
+                                    }))
+                            })
+                        )
                         .child(if running {
                             spinner(SharedString::from(format!("sp-{}", th.id)), 13., t.muted).into_any_element()
                         } else if self.unseen.contains(&th.id) {
@@ -666,19 +683,6 @@ impl VouyApp {
         let in_special_view = self.settings_open || self.tides.open || self.crew.open || self.glide.open;
         let show_thread = !in_special_view && !self.is_empty_thread();
         let task_running = show_thread && self.session().is_some_and(|s| s.running);
-        let mut solid = t.canvas;
-        solid.a = 0.96;
-        let mut clear = t.canvas;
-        clear.a = 0.0;
-        let active_shade = if task_running {
-            let mut tint = t.accent;
-            tint.a = if t.is_dark() { 0.08 } else { 0.055 };
-            Some(gpui::linear_gradient(180., gpui::linear_color_stop(tint, 0.), gpui::linear_color_stop(clear, 1.)))
-        } else if show_thread {
-            Some(gpui::linear_gradient(180., gpui::linear_color_stop(solid, 0.), gpui::linear_color_stop(clear, 1.)))
-        } else {
-            None
-        };
         div()
             .h(px(top_h))
             .flex_none()
@@ -686,7 +690,6 @@ impl VouyApp {
             .items_center()
             .gap(px(2.))
             .px(px(12.))
-            .when_some(active_shade, |d, bg| d.bg(bg))
             .map(crate::ui::window_drag)
             .when(!self.sidebar, |d| {
                 let left_pad = if cfg!(target_os = "macos") { if rounded { 88. } else { 94. } } else { 12. };

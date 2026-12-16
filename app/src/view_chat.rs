@@ -134,6 +134,29 @@ const APP_COMMANDS: [(&str, &str); 5] = [("new", "Start a new task"), ("settings
 
 const SHOWN_TURNS: usize = 12;
 
+fn thought_preview(text: &str) -> Option<String> {
+    text.lines().rev().find_map(|line| {
+        let line = line.trim().trim_matches(['#', '*', '_', '`', '>', ' ']);
+        if line.is_empty() {
+            return None;
+        }
+        let mut chars = line.chars();
+        let mut preview: String = chars.by_ref().take(96).collect();
+        if chars.next().is_some() {
+            preview.push('…');
+        }
+        Some(preview)
+    })
+}
+
+fn transcript_window(items: &[Item], keep: usize) -> (usize, usize) {
+    let mut users = items.iter().enumerate().rev().filter(|(_, item)| matches!(item, Item::User { .. }));
+    let start = users.nth(keep.saturating_sub(1)).map_or(0, |(i, _)| i);
+    let hidden = users.count();
+    (if hidden == 0 { 0 } else { start }, hidden)
+}
+
+
 impl VouyApp {
     fn toggle_open(&mut self, key: &str, cx: &mut Context<Self>) {
         if !self.open_tools.remove(key) {
@@ -221,12 +244,7 @@ impl VouyApp {
         let open = self.open_tools.contains(&key);
         let k2 = key.clone();
         let group = SharedString::from(format!("thg-{idx}"));
-        let body = if done {
-            text.trim().to_string()
-        } else {
-            let lines: Vec<&str> = text.trim().lines().filter(|l| !l.trim().is_empty()).collect();
-            lines[lines.len().saturating_sub(6)..].join("\n")
-        };
+        let body = text.trim();
         div()
             .flex()
             .flex_col()
@@ -237,6 +255,7 @@ impl VouyApp {
                     .group(group.clone())
                     .flex()
                     .items_center()
+                    .min_w_0()
                     .gap(px(6.))
                     .cursor_pointer()
                     .child(if done {
@@ -257,13 +276,18 @@ impl VouyApp {
                     } else {
                         shimmer(SharedString::from(format!("shm-{idx}")), tr("Thinking"), 13., cx).into_any_element()
                     })
-                    .child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint))
+                    .when(!open, |d| {
+                        d.children(thought_preview(body).map(|preview| {
+                            div().min_w_0().truncate().text_size(px(13.)).text_color(t.soft).child(format!("· {preview}"))
+                        }))
+                    })
+                    .child(div().flex_none().child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint)))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(&k2, cx))),
             )
             .when(open && !body.is_empty(), |d| {
                 d.child(crate::ui::appear(
                     SharedString::from(format!("thb-{idx}")),
-                    self.rule(cx).text_size(px(13.)).line_height(px(20.)).text_color(t.muted).child(body),
+                    self.rule(cx).min_w_0().child(markdown::render(body, &t, 13.)),
                     4.,
                 ))
             })
@@ -586,8 +610,10 @@ impl VouyApp {
         let t = *Theme::get(cx);
         let Some(s) = self.session() else { return div().flex_1().into_any_element() };
         let running = s.running;
+        let keep = self.shown_turns.get(&s.id).copied().unwrap_or(SHOWN_TURNS);
+        let (start, hidden) = transcript_window(&s.items, keep);
         let mut blocks: Vec<Block> = vec![];
-        for (i, it) in s.items.iter().enumerate() {
+        for (i, it) in s.items.iter().enumerate().skip(start) {
             if let Item::Tool(c) = it {
                 if is_empty_run(c) {
                     continue;
@@ -615,6 +641,9 @@ impl VouyApp {
         {
             let mut seg_start: Option<usize> = None;
             let mut user_idx = 0usize;
+            let mut next_ord = hidden;
+            let mut ord = hidden;
+            let mut saved_turns = None;
             let n = blocks.len();
             let mut bi = 0;
             while bi <= n {
@@ -648,8 +677,9 @@ impl VouyApp {
                             && end > st
                             && (st..end).any(|k| !matches!(&blocks[k], Block::One(j) if matches!(s.items[*j], Item::Agent { .. } | Item::Error(_))))
                         {
-                            let ord = s.items[..user_idx.min(s.items.len())].iter().filter(|i| matches!(i, Item::User { .. })).count();
-                            let secs = s.turn_secs.get(&user_idx).copied().or_else(|| crate::session::saved_turn_secs(&s.id, ord)).unwrap_or_else(|| {
+                            let secs = s.turn_secs.get(&user_idx).copied().or_else(|| {
+                                saved_turns.get_or_insert_with(|| crate::session::saved_turns(&s.id)).get(ord.to_string()).and_then(|v| v.as_u64())
+                            }).unwrap_or_else(|| {
                                 (st..end).filter_map(|k| if let Block::One(j) = &blocks[k] { if let Item::Thought { secs, .. } = &s.items[*j] { Some(*secs) } else { None } } else { None }).sum()
                             });
                             groups.insert(st, (st, end, secs, user_idx, live));
@@ -658,6 +688,8 @@ impl VouyApp {
                     if bi < n {
                         if let Block::One(j) = &blocks[bi] {
                             user_idx = *j;
+                            ord = next_ord;
+                            next_ord += 1;
                         }
                         seg_start = Some(bi + 1);
                     }
@@ -668,12 +700,9 @@ impl VouyApp {
         let mut out: Vec<AnyElement> = vec![];
         let mut last_user: Option<String> = None;
         let mut prev_kind = "";
-        let user_blocks: Vec<usize> = blocks.iter().enumerate().filter(|(_, b)| matches!(b, Block::One(j) if matches!(s.items[*j], Item::User { .. }))).map(|(k, _)| k).collect();
-        let keep = self.shown_turns.get(&s.id).copied().unwrap_or(SHOWN_TURNS);
-        let mut bi = if user_blocks.len() > keep { user_blocks[user_blocks.len() - keep] } else { 0 };
-        if bi > 0 {
+        let mut bi = 0;
+        if hidden > 0 {
             let sid = s.id.clone();
-            let hidden = user_blocks.len() - keep;
             out.push(
                 div()
                     .pb(px(14.))
@@ -1780,7 +1809,7 @@ impl Render for VouyApp {
         let rounded = crate::theme::rounded_canvas();
         let see_through = crate::theme::blur();
         let framed = rounded || see_through;
-        let has_sidebar = sidebar.is_some();
+        let canvas_radius = px(20.);
         let round_window = cfg!(target_os = "linux") && !window.is_maximized() && !window.is_fullscreen();
         if cfg!(target_os = "linux") {
             window.set_client_corner_radii(gpui::Corners::all(if round_window { px(14.) } else { px(0.) }));
@@ -1835,36 +1864,24 @@ impl Render for VouyApp {
                     .flex_1()
                     .min_w_0()
                     .when(!framed, |d| d.h_full())
-                    .when(framed, |d| d.my(px(6.)).mr(px(6.)).when(!has_sidebar, |s| s.ml(px(6.))).when(rounded, |s| s.rounded(px(16.))).overflow_hidden())
+                    .when(framed, |d| d.my(px(5.)).mr(px(5.)).ml(px(3.)).rounded(canvas_radius).overflow_hidden())
                     .flex()
                     .flex_col()
                     .bg(t.canvas)
                     .when_some(crate::theme::bg_image(), |d, path| {
                         let mut veil = t.canvas;
                         veil.a = 0.78;
-                        d.child(gpui::img(path).absolute().top_0().left_0().size_full().object_fit(gpui::ObjectFit::Cover)).child(div().absolute().top_0().left_0().size_full().bg(veil))
+                        d.child(gpui::img(path).absolute().top_0().left_0().size_full().object_fit(gpui::ObjectFit::Cover).when(framed, |img| img.rounded(canvas_radius)))
+                            .child(div().absolute().top_0().left_0().size_full().bg(veil).when(framed, |d| d.rounded(canvas_radius)))
                     })
                     .child(self.render_topbar(cx))
                     .child(main)
                     .when(!empty && !self.settings_open && !self.tides.open && !self.crew.open && !self.glide.open, |d| {
-                        let running_now = self.session().is_some_and(|s| s.running);
-                        let mut bot_solid = t.canvas;
-                        bot_solid.a = 0.96;
-                        let mut bot_clear = t.canvas;
-                        bot_clear.a = 0.0;
-                        let composer_shade = if running_now {
-                            let mut tint = t.accent;
-                            tint.a = if t.is_dark() { 0.075 } else { 0.05 };
-                            gpui::linear_gradient(180., gpui::linear_color_stop(bot_clear, 0.), gpui::linear_color_stop(tint, 0.72))
-                        } else {
-                            gpui::linear_gradient(180., gpui::linear_color_stop(bot_clear, 0.), gpui::linear_color_stop(bot_solid, 0.65))
-                        };
                         d.child(
                             div()
                                 .w_full()
                                 .pt(px(10.))
                                 .pb(px(14.))
-                                .bg(composer_shade)
                                 .child(div().w_full().max_w(px(WIDTH)).mx_auto().px(px(28.)).child(self.render_composer(cx))),
                         )
                     })
@@ -2063,6 +2080,24 @@ fn merged_models(options: &[crate::session::Choice], live: &crate::model_catalog
 
 #[cfg(test)]
 mod activity_tests {
+    #[test]
+    fn previews_latest_thought_on_one_short_line() {
+        assert_eq!(super::thought_preview("Older thought\n\n**Newest thought**\n"), Some("Newest thought".into()));
+        assert_eq!(super::thought_preview("***\n"), None);
+        let long = super::thought_preview(&"あ".repeat(100)).unwrap();
+        assert_eq!(long.chars().count(), 97);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn limits_transcript_work_to_recent_turns() {
+        let user = || super::Item::User { text: String::new(), mid: None };
+        let items = vec![user(), super::Item::Error(String::new()), user(), user()];
+        assert_eq!(super::transcript_window(&items, 2), (2, 1));
+        assert_eq!(super::transcript_window(&items, 3), (0, 0));
+        assert_eq!(super::transcript_window(&items, 12), (0, 0));
+    }
+
     #[test]
     fn desktop_shortcut_has_a_specific_title_and_icon() {
         let call = super::ToolCall {

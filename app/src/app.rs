@@ -33,6 +33,44 @@ pub struct GitChange {
     pub diff: String,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+enum ComposerChrome {
+    #[default]
+    Empty,
+    Text,
+    Slash(String),
+    Mention(String),
+}
+
+fn composer_chrome(text: &str) -> ComposerChrome {
+    if text.is_empty() {
+        ComposerChrome::Empty
+    } else if let Some(query) = text.strip_prefix('/').filter(|q| !q.contains(' ')) {
+        ComposerChrome::Slash(query.to_lowercase())
+    } else if let Some((before, query)) = text.rsplit_once('@')
+        && (before.is_empty() || before.ends_with(' ')) && !query.contains(' ')
+    {
+        ComposerChrome::Mention(query.to_lowercase())
+    } else {
+        ComposerChrome::Text
+    }
+}
+
+fn draft_writer() -> std::sync::mpsc::Sender<(String, String)> {
+    let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
+    std::thread::spawn(move || {
+        while let Ok((cwd, text)) = rx.recv() {
+            let mut drafts = HashMap::from([(cwd, text)]);
+            // Coalesce edits arriving while SQLite is busy; save only the newest per project.
+            drafts.extend(rx.try_iter());
+            for (cwd, text) in drafts {
+                let _ = crate::db::set_draft(&cwd, &text);
+            }
+        }
+    });
+    tx
+}
+
 pub struct VouyApp {
     pub input: Entity<TextInput>,
     pub projects: Vec<Project>,
@@ -111,6 +149,7 @@ pub struct VouyApp {
     pub sidebar_anim: Option<(Instant, bool)>,
     pub hover_model: Option<String>,
     pub hover_row: bool,
+    pub hover_thread: Option<String>,
     pub plan_open: bool,
     pub link_seq: u64,
     pub model_search: Entity<TextInput>,
@@ -125,6 +164,9 @@ pub struct VouyApp {
     pub onboarding: Option<usize>,
     pub onboarding_at: Instant,
     restoring: bool,
+    composer_chrome: ComposerChrome,
+    drafts: HashMap<String, String>,
+    draft_writer: std::sync::mpsc::Sender<(String, String)>,
     inputs: HashMap<String, String>,
     tx: mpsc::UnboundedSender<(u64, Incoming)>,
     owners: HashMap<u64, String>,
@@ -199,11 +241,17 @@ impl VouyApp {
                 cx.notify();
             }
             InputEvent::Changed => {
+                let text = this.input.read(cx).text();
+                let chrome = composer_chrome(text);
                 if this.is_empty_thread() && !this.restoring {
-                    let text = this.input.read(cx).text().to_string();
-                    let _ = crate::db::set_draft(&this.cwd, &text);
+                    this.save_draft(text.to_string());
                 }
-                cx.notify()
+                // TextInput already redraws itself. Rebuild the window only when
+                // the send button or a composer menu actually needs an update.
+                if this.composer_chrome != chrome {
+                    this.composer_chrome = chrome;
+                    cx.notify();
+                }
             }
         });
         let model_search = cx.new(|cx| TextInput::new("Search models", cx).translated());
@@ -368,6 +416,7 @@ impl VouyApp {
             sidebar_anim: None,
             hover_model: None,
             hover_row: false,
+            hover_thread: None,
             plan_open: false,
             link_seq: 0,
             model_search,
@@ -381,6 +430,9 @@ impl VouyApp {
             hover_effort: false,
             onboarding_at: Instant::now(),
             restoring: false,
+            composer_chrome: ComposerChrome::default(),
+            drafts: HashMap::new(),
+            draft_writer: draft_writer(),
             inputs: HashMap::new(),
             onboarding: (!crate::config::onboarded()).then_some(0),
             tx,
@@ -722,8 +774,15 @@ impl VouyApp {
         cx.notify();
     }
 
+    fn save_draft(&mut self, text: String) {
+        if self.drafts.get(&self.cwd) != Some(&text) {
+            self.drafts.insert(self.cwd.clone(), text.clone());
+            let _ = self.draft_writer.send((self.cwd.clone(), text));
+        }
+    }
+
     pub fn restore_draft(&mut self, cx: &mut Context<Self>) {
-        let text = crate::db::draft(&self.cwd).unwrap_or_default();
+        let text = self.drafts.get(&self.cwd).cloned().or_else(|| crate::db::draft(&self.cwd)).unwrap_or_default();
         self.restoring = true;
         self.input.update(cx, |i, cx| i.set_text(text, cx));
         self.restoring = false;
@@ -876,7 +935,7 @@ impl VouyApp {
             }
         }
         self.input.update(cx, |i, cx| i.clear(cx));
-        let _ = crate::db::set_draft(&self.cwd, "");
+        self.save_draft(String::new());
         self.inputs.remove(&id);
         self.attachments.clear();
         let text = shown;
@@ -2519,5 +2578,20 @@ mod typed_tests {
         assert_eq!(super::pick_choice(&fast, "on").as_deref(), Some("true"));
         assert_eq!(super::pick_choice(&fast, "off").as_deref(), Some("false"));
         assert_eq!(super::pick_choice(&models, "nothing"), None);
+    }
+}
+
+#[cfg(test)]
+mod composer_tests {
+    use super::{ComposerChrome, composer_chrome};
+
+    #[test]
+    fn only_changes_in_composer_controls_need_window_refresh() {
+        assert_eq!(composer_chrome("hello"), composer_chrome("hello world"));
+        assert_ne!(composer_chrome(""), composer_chrome("h"));
+        assert_eq!(composer_chrome("/OPEN"), ComposerChrome::Slash("open".into()));
+        assert_eq!(composer_chrome("read @SRC"), ComposerChrome::Mention("src".into()));
+        assert_eq!(composer_chrome("/open file"), ComposerChrome::Text);
+        assert_eq!(composer_chrome("email@example.com"), ComposerChrome::Text);
     }
 }

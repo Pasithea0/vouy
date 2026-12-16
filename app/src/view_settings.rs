@@ -1757,6 +1757,7 @@ impl VouyApp {
     fn page_about(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
         let changelog: &[(&str, &str)] = &[
+            ("0.1.6", "Smoother typing, a borderless composer, and compact sidebar rows with full titles on hover."),
             ("0.1.5", "Linux desktop control hides the system pointer briefly on X11. On Wayland, a blue marker replaces the duplicate arrow."),
             ("0.1.4", "Clearer desktop activity titles, a new action icon, and Firefox History support on Linux."),
             ("0.1.3", "Blue cursor aura, faster desktop hands, live Linux browser & snappier thoughts."),

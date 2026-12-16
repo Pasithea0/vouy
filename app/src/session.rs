@@ -459,6 +459,6 @@ pub fn save_turn_secs(sid: &str, ord: usize, secs: u64) {
     let _ = crate::db::set_pref(&key, serde_json::Value::Object(map));
 }
 
-pub fn saved_turn_secs(sid: &str, ord: usize) -> Option<u64> {
-    crate::db::pref(&format!("turns:{sid}"))?.get(ord.to_string())?.as_u64()
+pub fn saved_turns(sid: &str) -> Value {
+    crate::db::pref(&format!("turns:{sid}")).unwrap_or_default()
 }
