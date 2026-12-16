@@ -1558,6 +1558,84 @@ fn verifyAndReadPreimage(
     } } };
 }
 
+fn applyOneEdit(
+    alloc: Allocator,
+    before: []const u8,
+    raw_old: []const u8,
+    raw_new: []const u8,
+    replace_all: bool,
+    failure_detail: file_mutation_contract.EditFailureDetail,
+) error{OutOfMemory}!PostimageResult {
+    if (std.mem.eql(u8, raw_old, raw_new)) {
+        return .{ .semantic_failure = edit_failed_label ++ identical_words };
+    }
+    var old_string = raw_old;
+    var new_string = raw_new;
+    var occurrence_count = countOccurrences(before, old_string);
+    // Tool output shows a file's carried tags starting `&lt;` (D93), so an
+    // edit copied from it that matches only as the file has them
+    // means the file's `<`, in the old and the new text alike.
+    var shown_old: ?[]u8 = null;
+    defer if (shown_old) |text| alloc.free(text);
+    var shown_new: ?[]u8 = null;
+    defer if (shown_new) |text| alloc.free(text);
+    if (occurrence_count == 0) {
+        shown_old = try model_context_encoding.unescapeCarried(alloc, old_string);
+        if (shown_old) |shown| {
+            const shown_count = countOccurrences(before, shown);
+            if (shown_count > 0) {
+                shown_new = try model_context_encoding.unescapeCarried(alloc, new_string);
+                old_string = shown;
+                new_string = shown_new orelse new_string;
+                occurrence_count = shown_count;
+            }
+        }
+    }
+    if (replace_all) {
+        if (occurrence_count == 0) {
+            return .{ .semantic_failure = try matchFailureMessage(alloc, failure_detail, before, old_string, 0) };
+        }
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(alloc);
+        var pos: usize = 0;
+        while (std.mem.find(u8, before[pos..], old_string)) |rel| {
+            const match_start = pos + rel;
+            if (out.items.len + rel + new_string.len > max_content_bytes) {
+                out.deinit(alloc);
+                return .{ .semantic_failure = edited_file_too_large_message };
+            }
+            try out.appendSlice(alloc, before[pos..match_start]);
+            try out.appendSlice(alloc, new_string);
+            pos = match_start + old_string.len;
+        }
+        if (out.items.len + (before.len - pos) > max_content_bytes) {
+            out.deinit(alloc);
+            return .{ .semantic_failure = edited_file_too_large_message };
+        }
+        try out.appendSlice(alloc, before[pos..]);
+        return .{ .content = try out.toOwnedSlice(alloc) };
+    }
+    if (occurrence_count != 1) {
+        return .{ .semantic_failure = try matchFailureMessage(alloc, failure_detail, before, old_string, occurrence_count) };
+    }
+
+    const match_start = std.mem.find(u8, before, old_string).?;
+    const prefix_len = match_start;
+    const suffix_start = match_start + old_string.len;
+    var after_len = std.math.add(usize, prefix_len, new_string.len) catch return .{ .semantic_failure = edited_file_too_large_message };
+    after_len = std.math.add(usize, after_len, before.len - suffix_start) catch return .{ .semantic_failure = edited_file_too_large_message };
+    if (after_len > max_content_bytes) {
+        return .{ .semantic_failure = edited_file_too_large_message };
+    }
+
+    const after = try alloc.alloc(u8, after_len);
+    @memcpy(after[0..prefix_len], before[0..prefix_len]);
+    const replacement_end = prefix_len + new_string.len;
+    @memcpy(after[prefix_len..replacement_end], new_string);
+    @memcpy(after[replacement_end..], before[suffix_start..]);
+    return .{ .content = after };
+}
+
 fn derivePostimage(
     alloc: Allocator,
     input: file_mutation_contract.FileMutationInput,
@@ -1569,66 +1647,31 @@ fn derivePostimage(
             .content = try alloc.dupe(u8, write.content),
         },
         .edit => |edit| blk: {
-            if (std.mem.eql(u8, edit.old_string, edit.new_string)) {
-                break :blk .{ .semantic_failure = edit_failed_label ++ identical_words };
-            }
             const before = switch (preimage) {
                 .absent => break :blk .{ .semantic_failure = identity_changed_message },
                 .present => |present| present.content,
             };
-            var old_string = edit.old_string;
-            var new_string = edit.new_string;
-            var occurrence_count = countOccurrences(before, old_string);
-            // Tool output shows a file's carried tags starting `&lt;` (D93), so an
-            // edit copied from it that matches only as the file has them
-            // means the file's `<`, in the old and the new text alike.
-            var shown_old: ?[]u8 = null;
-            defer if (shown_old) |text| alloc.free(text);
-            var shown_new: ?[]u8 = null;
-            defer if (shown_new) |text| alloc.free(text);
-            if (occurrence_count == 0) {
-                shown_old = try model_context_encoding.unescapeCarried(alloc, old_string);
-                if (shown_old) |shown| {
-                    const shown_count = countOccurrences(before, shown);
-                    if (shown_count > 0) {
-                        shown_new = try model_context_encoding.unescapeCarried(alloc, new_string);
-                        old_string = shown;
-                        new_string = shown_new orelse new_string;
-                        occurrence_count = shown_count;
+            if (edit.edits.len > 0) {
+                var current: []const u8 = before;
+                var owned: ?[]const u8 = null;
+                errdefer if (owned) |buf| alloc.free(buf);
+                for (edit.edits) |item| {
+                    const step = try applyOneEdit(alloc, current, item.old_string, item.new_string, item.replace_all, failure_detail);
+                    switch (step) {
+                        .content => |next| {
+                            if (owned) |prev| alloc.free(prev);
+                            owned = next;
+                            current = next;
+                        },
+                        .semantic_failure => |msg| {
+                            if (owned) |prev| alloc.free(prev);
+                            break :blk .{ .semantic_failure = msg };
+                        },
                     }
                 }
+                break :blk .{ .content = owned orelse try alloc.dupe(u8, before) };
             }
-            if (occurrence_count != 1) {
-                break :blk .{ .semantic_failure = try matchFailureMessage(alloc, failure_detail, before, old_string, occurrence_count) };
-            }
-
-            const match_start = std.mem.find(
-                u8,
-                before,
-                old_string,
-            ).?;
-            const prefix_len = match_start;
-            const suffix_start = match_start + old_string.len;
-            var after_len = std.math.add(
-                usize,
-                prefix_len,
-                new_string.len,
-            ) catch break :blk .{ .semantic_failure = edited_file_too_large_message };
-            after_len = std.math.add(
-                usize,
-                after_len,
-                before.len - suffix_start,
-            ) catch break :blk .{ .semantic_failure = edited_file_too_large_message };
-            if (after_len > max_content_bytes) {
-                break :blk .{ .semantic_failure = edited_file_too_large_message };
-            }
-
-            const after = try alloc.alloc(u8, after_len);
-            @memcpy(after[0..prefix_len], before[0..prefix_len]);
-            const replacement_end = prefix_len + new_string.len;
-            @memcpy(after[prefix_len..replacement_end], new_string);
-            @memcpy(after[replacement_end..], before[suffix_start..]);
-            break :blk .{ .content = after };
+            break :blk try applyOneEdit(alloc, before, edit.old_string, edit.new_string, edit.replace_all, failure_detail);
         },
     };
 }

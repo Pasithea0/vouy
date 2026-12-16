@@ -80,21 +80,12 @@ pub const EffortTier = enum {
     }
 
     /// Concrete backend step budget adjusted by effort tier.
-    /// `base_limit == 0` means unlimited in Vouy's agent_steps convention.
+    /// `base_limit == 0` means unlimited in Vouy's agent_steps convention —
+    /// NEVER artificially cap an unlimited session on any effort level.
     pub fn effectiveStepLimit(self: EffortTier, base_limit: usize) usize {
-        if (base_limit == 0) {
-            return switch (self) {
-                .low => 16,
-                .medium => 0,
-                .high => 0,
-                .extra => 0,
-                .max => 0,
-                .ultracode => 0,
-                .auto => 0,
-            };
-        }
+        if (base_limit == 0) return 0;
         return switch (self) {
-            .low => @min(base_limit, 14),
+            .low => base_limit,
             .medium => base_limit,
             .high => @max(base_limit, 48),
             .extra => @max(base_limit, 72),
@@ -120,16 +111,17 @@ pub const EffortTier = enum {
         };
     }
 
-    /// Compact runtime behavioral overlay injected only when the effort tier
-    /// meaningfully changes planning, verification, or orchestration behavior.
+    /// Compact runtime behavioral overlay that keeps reasoning tight and
+    /// proportional to task size so simple apps finish fast instead of
+    /// sprawling into 20-minute over-engineered rewrites.
     pub fn runtimeGuidance(self: EffortTier) ?[]const u8 {
         return switch (self) {
-            .low => "[Effort: Low] Execute directly and concisely. Skip speculative exploration unless required to answer accurately.",
-            .medium, .auto => null,
-            .high => "[Effort: High] Reason carefully before editing, investigate root causes thoroughly, and verify your changes with relevant builds or tests before finishing.",
-            .extra => "[Effort: Extra] Decompose complex tasks into clear phases before making edits, check edge cases and regressions, use parallel read/search calls or subagents for independent exploration, and independently verify all changes.",
-            .max => "[Effort: Max] Perform deep, methodical planning and end-to-end execution. Recover autonomously from tool or build errors, run parallel subagents for independent investigation, and verify every modified subsystem with tests and builds before completing.",
-            .ultracode => "[Effort: Ultracode] Autonomous multi-agent engineering mode. Decompose large tasks into clear phases, parallelize independent research and implementation via subagent or crew_delegate without duplicating work, recover autonomously from failures, and rigorously verify builds, tests, and edge cases before reporting completion.",
+            .low => "[Effort: Low] Be fast, minimal, and direct. Write clean, compact code without unnecessary probe scripts or extra files, and finish immediately once it works.",
+            .medium, .auto => "[Execution] Match your scope to the request — keep simple apps concise and fast to build instead of over-engineering thousands of lines or running redundant probe scripts. Keep thinking brief, batch independent tool calls, write each file cleanly once, and verify once.",
+            .high => "[Effort: High] Stay focused and avoid over-engineering or circular thinking. Batch reads/searches in parallel, write clean targeted edits without endless re-edits, and verify with a single focused build or test run.",
+            .extra => "[Effort: Extra] Plan once into clean phases proportional to task size, parallelize independent reads/searches, write clean edits without churning the same files repeatedly, and verify with builds/tests before finishing.",
+            .max => "[Effort: Max] Plan cleanly once, execute end-to-end with high momentum, avoid redundant probe scripts or re-reading unchanged files, recover automatically from errors, and verify before finishing.",
+            .ultracode => "[Effort: Ultracode] Autonomous engineering mode: decompose large work once, parallelize independent exploration and implementation via subagents or crew_delegate without duplicating work, keep reasoning tight and action-focused, avoid unnecessary boilerplate, and verify builds and tests before completing.",
         };
     }
 };
@@ -572,13 +564,19 @@ test "EffortTier maps all six levels to distinct backend execution behavior" {
     try std.testing.expect(!EffortTier.medium.enablesOrchestration());
     try std.testing.expect(EffortTier.ultracode.enablesOrchestration());
 
-    try std.testing.expect(EffortTier.low.effectiveStepLimit(32) < EffortTier.medium.effectiveStepLimit(32));
+    // Unlimited (0) MUST stay unlimited across every effort tier.
+    try std.testing.expectEqual(@as(usize, 0), EffortTier.low.effectiveStepLimit(0));
+    try std.testing.expectEqual(@as(usize, 0), EffortTier.medium.effectiveStepLimit(0));
+    try std.testing.expectEqual(@as(usize, 0), EffortTier.ultracode.effectiveStepLimit(0));
+
+    try std.testing.expectEqual(@as(usize, 32), EffortTier.low.effectiveStepLimit(32));
+    try std.testing.expectEqual(@as(usize, 32), EffortTier.medium.effectiveStepLimit(32));
     try std.testing.expect(EffortTier.high.effectiveStepLimit(32) < EffortTier.extra.effectiveStepLimit(32));
     try std.testing.expect(EffortTier.extra.effectiveStepLimit(32) < EffortTier.max.effectiveStepLimit(32));
     try std.testing.expect(EffortTier.max.effectiveStepLimit(32) < EffortTier.ultracode.effectiveStepLimit(32));
 
     try std.testing.expect(EffortTier.low.runtimeGuidance() != null);
-    try std.testing.expect(EffortTier.medium.runtimeGuidance() == null);
+    try std.testing.expect(EffortTier.medium.runtimeGuidance() != null);
     try std.testing.expect(EffortTier.ultracode.runtimeGuidance() != null);
 }
 

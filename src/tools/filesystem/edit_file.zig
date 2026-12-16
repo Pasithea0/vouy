@@ -13,12 +13,19 @@ pub const Input = struct {
     path: []u8,
     old_string: []u8,
     new_string: []u8,
+    replace_all: bool = false,
+    edits: []file_mutation_contract.EditReplacement = &.{},
 
     pub fn deinit(self: *Input, alloc: Allocator) void {
         alloc.free(self.path);
-        alloc.free(self.old_string);
-        alloc.free(self.new_string);
-        self.* = .{ .path = &.{}, .old_string = &.{}, .new_string = &.{} };
+        if (self.old_string.len > 0) alloc.free(self.old_string);
+        if (self.new_string.len > 0) alloc.free(self.new_string);
+        for (self.edits) |item| {
+            alloc.free(item.old_string);
+            alloc.free(item.new_string);
+        }
+        if (self.edits.len > 0) alloc.free(self.edits);
+        self.* = .{ .path = &.{}, .old_string = &.{}, .new_string = &.{}, .replace_all = false, .edits = &.{} };
     }
 };
 
@@ -30,9 +37,60 @@ pub fn decode(
     var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "edit_file" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
-    const path = args.requiredString(parsed.value.object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
-    const old = args.requiredString(parsed.value.object, "old_string") catch |err| return .{ .failure = try args.takeFailure(err) };
-    const new = args.requiredString(parsed.value.object, "new_string") catch |err| return .{ .failure = try args.takeFailure(err) };
+    const obj = parsed.value.object;
+    const path = args.requiredString(obj, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
+
+    if (obj.get("edits")) |edits_val| {
+        if (edits_val != .array or edits_val.array.items.len == 0) {
+            return .{ .failure = try ctx.allocator.dupe(u8, "edit_file field \"edits\" must be a non-empty array") };
+        }
+        if (edits_val.array.items.len > 64) {
+            return .{ .failure = try ctx.allocator.dupe(u8, "edit_file field \"edits\" supports at most 64 replacements per call") };
+        }
+        var items = try ctx.allocator.alloc(file_mutation_contract.EditReplacement, edits_val.array.items.len);
+        var filled: usize = 0;
+        errdefer {
+            for (items[0..filled]) |item| {
+                ctx.allocator.free(item.old_string);
+                ctx.allocator.free(item.new_string);
+            }
+            ctx.allocator.free(items);
+        }
+        for (edits_val.array.items, 0..) |entry, idx| {
+            if (entry != .object) {
+                return .{ .failure = try ctx.allocator.dupe(u8, "edit_file each entry in \"edits\" must be an object") };
+            }
+            const item_old = args.requiredString(entry.object, "old_string") catch |err| return .{ .failure = try args.takeFailure(err) };
+            const item_new = args.requiredString(entry.object, "new_string") catch |err| return .{ .failure = try args.takeFailure(err) };
+            const item_all = if (entry.object.get("replace_all")) |ra| switch (ra) {
+                .bool => |b| b,
+                else => return .{ .failure = try ctx.allocator.dupe(u8, "edit_file field \"replace_all\" must be a boolean") },
+            } else false;
+            const dup_old = try ctx.allocator.dupe(u8, item_old);
+            errdefer ctx.allocator.free(dup_old);
+            const dup_new = try ctx.allocator.dupe(u8, item_new);
+            items[idx] = .{ .old_string = dup_old, .new_string = dup_new, .replace_all = item_all };
+            filled += 1;
+        }
+        const input = try ctx.allocator.create(Input);
+        errdefer ctx.allocator.destroy(input);
+        const owned_path = try ctx.allocator.dupe(u8, path);
+        input.* = .{
+            .path = owned_path,
+            .old_string = &.{},
+            .new_string = &.{},
+            .replace_all = false,
+            .edits = items,
+        };
+        return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
+    }
+
+    const old = args.requiredString(obj, "old_string") catch |err| return .{ .failure = try args.takeFailure(err) };
+    const new = args.requiredString(obj, "new_string") catch |err| return .{ .failure = try args.takeFailure(err) };
+    const replace_all = if (obj.get("replace_all")) |ra| switch (ra) {
+        .bool => |b| b,
+        else => return .{ .failure = try ctx.allocator.dupe(u8, "edit_file field \"replace_all\" must be a boolean") },
+    } else false;
 
     const input = try ctx.allocator.create(Input);
     errdefer ctx.allocator.destroy(input);
@@ -46,6 +104,8 @@ pub fn decode(
         .path = owned_path,
         .old_string = owned_old,
         .new_string = owned_new,
+        .replace_all = replace_all,
+        .edits = &.{},
     };
     return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
 }
@@ -65,6 +125,8 @@ pub fn takeFileMutationInput(
         .path = input.path,
         .old_string = input.old_string,
         .new_string = input.new_string,
+        .replace_all = input.replace_all,
+        .edits = input.edits,
     };
     alloc.destroy(input);
     return .{ .edit = moved };
@@ -92,6 +154,14 @@ pub fn validate(
             u8,
             "edit_file failed: new_string exceeds the 4 MiB preparation limit",
         );
+    }
+    for (input.edits) |item| {
+        if (item.old_string.len > max_content_bytes) {
+            return try ctx.allocator.dupe(u8, "edit_file failed: old_string exceeds the 4 MiB preparation limit");
+        }
+        if (item.new_string.len > max_content_bytes) {
+            return try ctx.allocator.dupe(u8, "edit_file failed: new_string exceeds the 4 MiB preparation limit");
+        }
     }
     return null;
 }

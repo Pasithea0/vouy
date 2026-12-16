@@ -316,6 +316,12 @@ impl Session {
             }
             _ => {}
         }
+        // Never start a brand-new phantom blank agent/thought item on
+        // whitespace-only chunks (prevents breaking tool groups and creating
+        // empty "Thought for a moment" rows during long runs).
+        if (kind == "agent" || kind == "thought") && text.trim().is_empty() {
+            return;
+        }
         if kind != "thought" {
             self.close_thoughts();
         }

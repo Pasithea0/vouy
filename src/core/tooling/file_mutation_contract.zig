@@ -529,10 +529,18 @@ pub const WriteInput = struct {
     content: []u8,
 };
 
+pub const EditReplacement = struct {
+    old_string: []u8,
+    new_string: []u8,
+    replace_all: bool = false,
+};
+
 pub const EditInput = struct {
     path: []u8,
     old_string: []u8,
     new_string: []u8,
+    replace_all: bool = false,
+    edits: []EditReplacement = &.{},
 };
 
 pub const FileMutationInput = union(Kind) {
@@ -553,8 +561,13 @@ pub const FileMutationInput = union(Kind) {
             },
             .edit => |edit| {
                 alloc.free(edit.path);
-                alloc.free(edit.old_string);
-                alloc.free(edit.new_string);
+                if (edit.old_string.len > 0) alloc.free(edit.old_string);
+                if (edit.new_string.len > 0) alloc.free(edit.new_string);
+                for (edit.edits) |item| {
+                    alloc.free(item.old_string);
+                    alloc.free(item.new_string);
+                }
+                if (edit.edits.len > 0) alloc.free(edit.edits);
             },
         }
         self.* = undefined;

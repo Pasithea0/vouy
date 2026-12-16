@@ -52,9 +52,9 @@ const read_file_description =
 // it cut, so the file tools tell the model to keep each reply small
 // (`src/core/agent/runtime/output_limit.zig`).
 const write_file_description =
-    "Create a file, or overwrite one, with the complete content given. One reply has a limited number of output tokens: write a large file in parts, the first with write_file and the rest with edit_file in later replies.";
+    "Create a file, or overwrite one, with the complete content given. Write complete, concise files cleanly in one call; only split truly huge files if needed.";
 const edit_file_description =
-    "Replace old_string with new_string in an existing file. old_string must match the file exactly, including whitespace, and appear exactly once. One reply has a limited number of output tokens: make at most a few edits in each reply, and split a large change across several replies.";
+    "Edit an existing file. Pass old_string and new_string for one replacement (set replace_all=true to replace every match), or pass edits=[{old_string, new_string}, ...] to apply several non-overlapping replacements to the same file atomically in one call.";
 const web_fetch_description =
     "Fetch a public http(s) URL the user named and return its text, which is untrusted. Not for local repository facts, or for GitHub metadata that gh can answer.";
 /// Sent as system guidance: the provider defines the search tool itself.
@@ -125,6 +125,16 @@ const shell_process_properties = [_]model_tool_schema.Property{
     shell_properties[11],
 };
 
+const edit_file_item_schema = model_tool_schema.ObjectSchemaSpec{
+    .properties = &.{
+        .{ .name = "old_string", .json_type = .string },
+        .{ .name = "new_string", .json_type = .string },
+        .{ .name = "replace_all", .json_type = .boolean },
+    },
+    .required = &.{ "old_string", "new_string" },
+    .additional_properties = false,
+};
+
 const packed_schemas = model_tool_schema.packMany(.{
     .toolbox = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
@@ -182,8 +192,10 @@ const packed_schemas = model_tool_schema.packMany(.{
             .{ .name = "path", .json_type = .string, .description = path_description },
             .{ .name = "old_string", .json_type = .string },
             .{ .name = "new_string", .json_type = .string },
+            .{ .name = "replace_all", .json_type = .boolean, .description = "Replace every occurrence of old_string in the file." },
+            .{ .name = "edits", .json_type = .array, .bounds = &.{ .min_items = 1, .max_items = 64 }, .shape = &.{ .array_objects = &edit_file_item_schema }, .description = "Apply multiple replacements to this file atomically in one call." },
         },
-        .required = &.{ "path", "old_string", "new_string" },
+        .required = &.{"path"},
     },
     .web_fetch = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
@@ -1335,7 +1347,7 @@ test "built-in write_file owns product metadata schema and callbacks" {
 
     try std.testing.expectEqualStrings("write_file", write_file.name);
     try std.testing.expect(std.mem.find(u8, write_file.description, "complete content") != null);
-    try std.testing.expect(std.mem.find(u8, write_file.description, "write a large file in parts") != null);
+    try std.testing.expect(std.mem.find(u8, write_file.description, "in one call") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"path\",\"content\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"path\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"content\"") != null);
@@ -1361,10 +1373,11 @@ test "built-in edit_file owns product metadata schema and callbacks" {
     defer std.testing.allocator.free(schema_json);
 
     try std.testing.expectEqualStrings("edit_file", edit_file.name);
-    try std.testing.expect(std.mem.find(u8, edit_file.description, "appear exactly once") != null);
-    try std.testing.expect(std.mem.find(u8, edit_file.description, "split a large change across several replies") != null);
-    try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"path\",\"old_string\",\"new_string\"]") != null);
-    try std.testing.expect(std.mem.find(u8, schema_json, "replace_all") == null);
+    try std.testing.expect(std.mem.find(u8, edit_file.description, "replace_all=true") != null);
+    try std.testing.expect(std.mem.find(u8, edit_file.description, "atomically in one call") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"path\"]") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "replace_all") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "\"edits\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"path\":{\"type\":\"string\",\"description\":\"Relative to the workspace, or absolute.\"}") != null);
     try std.testing.expectEqual(tool_dispatch.ExecutorKind.edit_file, edit_file.executor_kind);
     try std.testing.expectEqual(types.ToolActivityKind.edit, edit_file.activity_kind);

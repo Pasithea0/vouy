@@ -23,25 +23,34 @@ pub fn spinner(id: impl Into<ElementId>, size: f32, color: Hsla) -> impl IntoEle
 
 pub fn shimmer(id: impl Into<ElementId>, text: impl Into<SharedString>, size: f32, cx: &App) -> impl IntoElement {
     let t = *Theme::get(cx);
+    let dark = t.is_dark();
     let text: SharedString = text.into();
-    let (base, hi) = (t.muted, t.text);
+    let base = Hsla { a: 0.72, ..t.muted };
+    let hi = if dark {
+        Hsla { l: (t.text.l + 0.08).min(1.0), a: 1.0, ..t.text }
+    } else {
+        Hsla { l: (t.text.l - 0.06).max(0.0), a: 1.0, ..t.text }
+    };
     let chars: Vec<char> = text.chars().collect();
     let shared = text.clone();
     let make = move |d: f32| {
         let n = chars.len().max(1) as f32;
-        let band = (n * 0.34).max(3.2);
-        let sweep = d;
-        let pos = -band * 1.2 + sweep * (n + band * 2.4);
+        let band = (n * 0.42).max(4.4);
+        // Smooth ease-in-out sweep across 80% of the cycle, subtle breath at the end
+        let active = (d / 0.82).min(1.0);
+        let eased = active * active * (3.0 - 2.0 * active);
+        let pos = -band * 1.4 + eased * (n + band * 2.8);
+        let fade = if d > 0.82 { 0.0 } else { 1.0 };
         let runs = chars
             .iter()
             .enumerate()
             .map(|(i, c)| {
                 let x = (i as f32 + 0.5 - pos) / band;
-                let k = (-x * x * 1.7).exp();
+                let k = (-x * x * 1.35).exp() * fade;
                 TextRun {
                     len: c.len_utf8(),
                     font: gpui::Font {
-                        weight: gpui::FontWeight::NORMAL,
+                        weight: gpui::FontWeight::MEDIUM,
                         fallbacks: Some(crate::assets::emoji_fallbacks()),
                         ..font("Geist")
                     },
@@ -49,7 +58,7 @@ pub fn shimmer(id: impl Into<ElementId>, text: impl Into<SharedString>, size: f3
                         h: base.h + (hi.h - base.h) * k,
                         s: base.s + (hi.s - base.s) * k,
                         l: base.l + (hi.l - base.l) * k,
-                        a: 1.,
+                        a: base.a + (hi.a - base.a) * k,
                     },
                     background_color: None,
                     underline: None,
@@ -67,7 +76,7 @@ pub fn shimmer(id: impl Into<ElementId>, text: impl Into<SharedString>, size: f3
         .flex_none()
         .text_size(px(size))
         .line_height(px(size + 8.))
-        .child(first.with_animation(id, Animation::new(Duration::from_millis(1150)).repeat().with_easing(gpui::linear), move |_, d| make(d)))
+        .child(first.with_animation(id, Animation::new(Duration::from_millis(1750)).repeat().with_easing(gpui::linear), move |_, d| make(d)))
 }
 
 pub fn working_indicator(id: impl Into<SharedString>, text: impl Into<SharedString>, cx: &App) -> impl IntoElement {

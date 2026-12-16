@@ -1,10 +1,10 @@
 {
   "version": "0.1.3",
-  "notes": "Effort slider inside Model dropdown, clean Crew live updates, emoji rendering, Windows zero-popup & portable ZIP",
+  "notes": "Atomic multi-edit edit_file + replace_all, anti-slop system prompt, unlimited steps, Thinking collapsed by default with silky shimmer, effort slider gated by model capability, and clean long-run UI",
   "files": {
     "linux-x86_64": {
       "url": "https://agents.vo.uy/files/0.1.3/Vouy-linux-x86_64.AppImage",
-      "sha256": "e22be4a3e5de1344f9357ab79697349b6f491f1c60dc57e4355eb1ab90b1f214"
+      "sha256": "c3c6a517f4012f417ab9403a42a4e619689cce359bc3d5b3671096b4f9588986"
     },
     "windows-x86_64-zip": {
       "url": "https://agents.vo.uy/files/0.1.3/Vouy-windows-x86_64.zip",
