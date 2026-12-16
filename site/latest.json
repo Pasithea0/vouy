@@ -1,6 +1,6 @@
 {
   "version": "0.1.3",
-  "notes": "Atomic multi-edit edit_file + replace_all, anti-slop system prompt, unlimited steps, Thinking collapsed by default with silky shimmer, effort slider gated by model capability, and clean long-run UI",
+  "notes": "v0.1.3: Atomic multi-edit edit_file + replace_all, anti-slop prompt, unlimited steps, collapsed Thinking with silky shimmer, capability-gated Effort Slider in Model dropdown, clean Crew updates, emoji rendering, and Windows zero-popup fixes",
   "files": {
     "linux-x86_64": {
       "url": "https://agents.vo.uy/files/0.1.3/Vouy-linux-x86_64.AppImage",
@@ -8,15 +8,15 @@
     },
     "windows-x86_64-zip": {
       "url": "https://agents.vo.uy/files/0.1.3/Vouy-windows-x86_64.zip",
-      "sha256": "af54b13912d8247e7f2cd98cd96fb32a66e3a74f5021138817656a332f451ba4"
+      "sha256": "b2ceded4e8fc379567175018524a228478d4fc1ca1a27c3b2fd6d3c3439de63a"
     },
     "windows-x86_64": {
       "url": "https://agents.vo.uy/files/0.1.3/VouySetup-windows-x86_64.exe",
-      "sha256": "6fb95d8c9b8de7ea0b4433c7226dd1452d7480c0ac4a96c3768bf9b0929df6ec"
+      "sha256": "4cc55cf498fd634d0e94038ee749c18ba12466061b683e29d41486e07bd48989"
     },
     "macos-aarch64-dmg": {
       "url": "https://agents.vo.uy/files/0.1.3/Vouy-macos-aarch64.dmg",
-      "sha256": "b297cd0046b626eb555ac48d3cfd6e932319a35450bd8ed9a2063036fcfc5c08"
+      "sha256": "8b468cae073bdee762c52af7b5a437dc09caadf777d68d02866b6fd5bd00903f"
     }
   }
 }
