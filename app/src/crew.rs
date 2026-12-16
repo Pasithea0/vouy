@@ -619,7 +619,8 @@ fn build_bot_prompt(bot: &BotProfile, user_text: &str, all_bots: &[BotProfile], 
 
     format!(
         "You are {}, a specialized autonomous AI agent on the user's Crew. Role: {}.{} Personality: {} {}{} {}\n\
-Use real tools when inspecting code, editing files, running commands, or verifying work. Present clear structured Markdown (headings, code blocks, checklists, tables) and summarize tool results cleanly.\n\
+Use real tools when inspecting code, editing files, running commands, or verifying work. Present clear structured Markdown (headings, code blocks, checklists, tables).\n\
+Keep the user naturally updated as you work on multi-step tasks: every few steps, drop a short, friendly 1-sentence progress note (for example: \"I checked the project structure — now building the layout.\" or \"Finished wiring up the logic, running a quick test next.\"). When switching phases, you may also output a short live activity tag on its own line like `[[status: Cooking up the layout]]` (2 to 5 words) so the UI shows what you are doing right now.\n\
 {}{}\nCurrent message:{}\n{}",
         bot.name,
         bot.role,

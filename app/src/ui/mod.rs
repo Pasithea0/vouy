@@ -40,7 +40,11 @@ pub fn shimmer(id: impl Into<ElementId>, text: impl Into<SharedString>, size: f3
                 let k = (-x * x * 1.7).exp();
                 TextRun {
                     len: c.len_utf8(),
-                    font: gpui::Font { weight: gpui::FontWeight::NORMAL, ..font("Geist") },
+                    font: gpui::Font {
+                        weight: gpui::FontWeight::NORMAL,
+                        fallbacks: Some(crate::assets::emoji_fallbacks()),
+                        ..font("Geist")
+                    },
                     color: Hsla {
                         h: base.h + (hi.h - base.h) * k,
                         s: base.s + (hi.s - base.s) * k,
@@ -221,4 +225,153 @@ pub fn window_drag(d: gpui::Div) -> gpui::Div {
                 window.start_window_move();
             }
         })
+}
+
+/// Strips optional `[[status: ...]]` live activity tags from AI text, returning
+/// the latest extracted status title (if any) and the cleaned display text.
+pub fn extract_status_updates(raw: &str) -> (Option<String>, String) {
+    let mut latest: Option<String> = None;
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find("[[status:") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 9..];
+        if let Some(end) = after.find("]]") {
+            let title = after[..end].trim();
+            if !title.is_empty() {
+                latest = Some(title.chars().take(64).collect());
+            }
+            rest = after[end + 2..].trim_start_matches(['\r', '\n']);
+        } else {
+            // Incomplete streaming tag at the tail — hide it until closed.
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    (latest, out.trim().to_string())
+}
+
+/// Produces a creative, lively status line ("Vouy is cooking...", "Design mate is grinding...",
+/// or a human-readable translation of the active tool / AI-emitted status title).
+pub fn creative_status(
+    actor: &str,
+    live_tool: Option<(&str, &str)>,
+    custom_status: Option<&str>,
+    step_count: usize,
+) -> String {
+    let who = if actor.trim().is_empty() { "Vouy" } else { actor.trim() };
+    if let Some(custom) = custom_status.map(str::trim).filter(|s| !s.is_empty()) {
+        let low = custom.to_ascii_lowercase();
+        let generic = matches!(low.as_str(), "working" | "working..." | "thinking" | "thinking..." | "idle");
+        if !generic {
+            return if custom.ends_with("...") {
+                custom.to_string()
+            } else {
+                format!("{custom}...")
+            };
+        }
+    }
+    if let Some((tool_name, detail)) = live_tool {
+        let lower = tool_name.to_ascii_lowercase();
+        let clean_detail: String = detail
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(28)
+            .collect();
+        let phrase = if lower.contains("glob") || lower.contains("grep") || lower.contains("search") || lower.contains("find") {
+            format!("{who} is searching the project...")
+        } else if lower.contains("read") || lower.contains("view") || lower.contains("inspect") {
+            if !clean_detail.is_empty() && clean_detail.contains('.') {
+                format!("{who} is reading {clean_detail}...")
+            } else {
+                format!("{who} is reading the code...")
+            }
+        } else if lower.contains("write") || lower.contains("edit") || lower.contains("patch") {
+            if !clean_detail.is_empty() && clean_detail.contains('.') {
+                format!("{who} is editing {clean_detail}...")
+            } else {
+                format!("{who} is writing code...")
+            }
+        } else if lower.contains("shell") || lower.contains("bash") || lower.contains("exec") || lower.contains("cmd") || lower.contains("term") {
+            match step_count % 3 {
+                0 => format!("{who} is cooking — running checks..."),
+                1 => format!("{who} is running a command..."),
+                _ => format!("{who} is grinding through commands..."),
+            }
+        } else if lower.contains("web") || lower.contains("fetch") || lower.contains("browse") {
+            format!("{who} is looking that up...")
+        } else if lower.contains("crew") || lower.contains("delegate") || lower.contains("agent") {
+            format!("{who} is teaming up with the crew...")
+        } else if lower.contains("media") || lower.contains("image") || lower.contains("doc") {
+            format!("{who} is crafting the output...")
+        } else if lower.contains("toolbox") {
+            format!("{who} is picking the right tools...")
+        } else {
+            format!("{who} is cooking...")
+        };
+        return phrase;
+    }
+
+    let tick = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 5)
+        .unwrap_or(0) as usize)
+        .wrapping_add(step_count);
+    let phrases = [
+        "is cooking...",
+        "is grinding...",
+        "is locking in...",
+        "is wiring things up...",
+        "is crafting...",
+        "is putting it together...",
+        "is digging in...",
+        "is polishing the details...",
+    ];
+    format!("{who} {}", phrases[tick % phrases.len()])
+}
+
+/// Condenses raw tool events into one clean, human-readable summary line
+/// (e.g. "Searched files · Read 4 files · Ran 6 commands") instead of spamming pill boxes.
+pub fn summarize_tools_line(tools: &[(String, String, bool)]) -> Option<String> {
+    let (mut searches, mut reads, mut edits, mut commands, mut other) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    for (name, _, done) in tools {
+        if !*done {
+            continue;
+        }
+        let l = name.to_ascii_lowercase();
+        if l.contains("glob") || l.contains("grep") || l.contains("search") || l.contains("find") {
+            searches += 1;
+        } else if l.contains("read") || l.contains("view") || l.contains("inspect") {
+            reads += 1;
+        } else if l.contains("write") || l.contains("edit") || l.contains("patch") {
+            edits += 1;
+        } else if l.contains("shell") || l.contains("bash") || l.contains("exec") || l.contains("cmd") || l.contains("term") {
+            commands += 1;
+        } else if !l.contains("toolbox") {
+            other += 1;
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if searches > 0 {
+        parts.push(if searches == 1 { "Searched files".into() } else { format!("Searched {searches} times") });
+    }
+    if reads > 0 {
+        parts.push(if reads == 1 { "Read 1 file".into() } else { format!("Read {reads} files") });
+    }
+    if edits > 0 {
+        parts.push(if edits == 1 { "Updated 1 file".into() } else { format!("Updated {edits} files") });
+    }
+    if commands > 0 {
+        parts.push(if commands == 1 { "Ran 1 command".into() } else { format!("Ran {commands} commands") });
+    }
+    if other > 0 {
+        parts.push(if other == 1 { "1 step done".into() } else { format!("{other} steps done") });
+    }
+    if parts.is_empty() { None } else { Some(parts.join(" · ")) }
 }

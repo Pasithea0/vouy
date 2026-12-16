@@ -91,12 +91,14 @@ fn sans(weight: FontWeight, italic: bool) -> Font {
     if italic {
         f.style = FontStyle::Italic;
     }
+    f.fallbacks = Some(crate::assets::emoji_fallbacks());
     f
 }
 
 fn mono() -> Font {
     let mut f = font("Geist Mono");
     f.weight = FontWeight::NORMAL;
+    f.fallbacks = Some(crate::assets::emoji_fallbacks());
     f
 }
 

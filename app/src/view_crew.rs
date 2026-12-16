@@ -414,7 +414,7 @@ impl VouyApp {
         let cancel = Arc::new(AtomicBool::new(false));
         self.crew.cancel_flag = Some(cancel.clone());
         if let Some(b) = self.crew.bots.iter_mut().find(|b| b.id == bot.id) {
-            b.status = if b.thinking { "Thinking...".into() } else { "Working...".into() };
+            b.status = crate::ui::creative_status(&b.name, None, None, 0);
             b.mood = if b.thinking { "thinking".into() } else { "working".into() };
         }
         cx.notify();
@@ -509,11 +509,13 @@ impl VouyApp {
             }).await;
             let (ok, first, handoffs) = reply;
             let now = fmt_time();
-            let first_msg = crew::new_message(Some(bid.clone()), handoffs.first().map(|h| h.1.clone()), first.clone());
+            let (_, clean_first) = crate::ui::extract_status_updates(&first);
+            let first_msg = crew::new_message(Some(bid.clone()), handoffs.first().map(|h| h.1.clone()), clean_first.clone());
             let _ = crew::append_message(&bid, first_msg.clone());
             let mut extra_msgs = vec![];
             for (tid, _, ans) in handoffs {
-                let m = crew::new_message(Some(tid), None, ans);
+                let (_, clean_ans) = crate::ui::extract_status_updates(&ans);
+                let m = crew::new_message(Some(tid), None, clean_ans);
                 let _ = crew::append_message(&bid, m.clone());
                 extra_msgs.push(m);
             }
@@ -524,7 +526,7 @@ impl VouyApp {
                 app.crew.stream_thought.clear();
                 app.crew.stream_tools.clear();
                 if let Some(b) = app.crew.bots.iter_mut().find(|b| b.id == bid) {
-                    b.last_message = first.lines().next().unwrap_or("").chars().take(80).collect();
+                    b.last_message = clean_first.lines().next().unwrap_or("").chars().take(80).collect();
                     b.last_time = now;
                     b.status = if b.instance_id.is_some() { "Hosted".into() } else { "Idle".into() };
                     b.mood = if ok { "happy".into() } else { "mad".into() };
@@ -1088,31 +1090,9 @@ impl VouyApp {
             }
         }
         if self.crew.busy {
-            let mut live_col = div().flex().flex_col().items_start().gap(px(8.));
-            if !self.crew.stream_tools.is_empty() {
-                live_col = live_col.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .children(self.crew.stream_tools.iter().enumerate().map(|(ti, (name, detail, done))| {
-                            div()
-                                .id(("cr-tool", ti))
-                                .px(px(9.))
-                                .py(px(4.))
-                                .rounded(px(8.))
-                                .bg(t.hover)
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .text_size(px(12.))
-                                .text_color(if *done { t.muted } else { t.text })
-                                .child(icon(if *done { "check" } else { "terminal" }, 12., if *done { t.faint } else { t.accent }))
-                                .child(if detail.is_empty() { name.clone() } else { format!("{name}: {detail}") })
-                        })),
-                );
-            }
-            if !self.crew.stream_text.is_empty() {
+            let mut live_col = div().flex().flex_col().items_start().gap(px(6.));
+            let (ai_status, clean_stream) = crate::ui::extract_status_updates(&self.crew.stream_text);
+            if !clean_stream.is_empty() {
                 live_col = live_col.child(
                     div()
                         .max_w(px(640.))
@@ -1123,10 +1103,32 @@ impl VouyApp {
                         .text_size(px(14.))
                         .line_height(px(21.))
                         .text_color(t.text)
-                        .child(markdown::render(&self.crew.stream_text, &t, 14.)),
+                        .child(markdown::render(&clean_stream, &t, 14.)),
                 );
             }
-            live_col = live_col.child(working_indicator("crew-work", tr(&active.status), cx));
+            let live_tool = self
+                .crew
+                .stream_tools
+                .iter()
+                .rev()
+                .find(|(_, _, done)| !*done)
+                .map(|(n, d, _)| (n.as_str(), d.as_str()));
+            let status_line = crate::ui::creative_status(
+                &active.name,
+                live_tool,
+                ai_status.as_deref().or(Some(active.status.as_str())),
+                self.crew.stream_tools.len(),
+            );
+            live_col = live_col.child(working_indicator("crew-work", status_line, cx));
+            if let Some(summary) = crate::ui::summarize_tools_line(&self.crew.stream_tools) {
+                live_col = live_col.child(
+                    div()
+                        .pl(px(21.))
+                        .text_size(px(12.))
+                        .text_color(t.faint)
+                        .child(summary),
+                );
+            }
             feed = feed.child(div().pt(px(4.)).child(live_col));
         }
 

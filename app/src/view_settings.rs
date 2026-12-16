@@ -2055,19 +2055,18 @@ impl VouyApp {
             );
         }
 
-        let eff_entity = cx.entity();
         let effort_slider_block = div()
-            .py(px(12.))
-            .child(crate::ui::effort_slider::effort_slider_panel(
-                "settings-eff",
-                self.effort_level,
-                Some("Persisted across sessions · Default recommended: Medium".into()),
-                crate::config::reduced_motion_enabled(),
-                cx,
-                move |next: crate::ui::effort_slider::EffortLevel, _, cx| {
-                    eff_entity.update(cx, |this, cx| this.set_effort_level(next, cx));
-                },
-            ));
+            .py(px(10.))
+            .child(
+                div()
+                    .w(px(268.))
+                    .max_w_full()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(t.line)
+                    .bg(t.menu)
+                    .child(self.effort_slider.clone()),
+            );
         out.push(self.group("Reasoning & effort", vec![effort_slider_block.into_any_element()], cx));
 
         let img_model = crate::multimodal::configured_image_model();

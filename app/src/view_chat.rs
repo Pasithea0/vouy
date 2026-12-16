@@ -1,4 +1,4 @@
-use gpui::{Anchor, AnimationExt, AnyElement, ClipboardItem, Context, IntoElement, ParentElement, Render, SharedString, Styled, Window, anchored, deferred, div, prelude::*, px};
+use gpui::{Anchor, AnimationExt, AnyElement, ClipboardItem, Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Window, anchored, deferred, div, prelude::*, px};
 
 use crate::app::VouyApp;
 use crate::i18n::tr;
@@ -637,7 +637,10 @@ impl VouyApp {
                     .text_size(px(13.))
                     .text_color(t.muted)
                     .hover(|d| d.text_color(t.soft))
-                    .when(live_group, |d| d.child(crate::ui::working_indicator("work-grp", tr("Working"), cx)))
+                    .when(live_group, |d| {
+                        let status = crate::ui::creative_status("Vouy", None, None, bi);
+                        d.child(crate::ui::working_indicator("work-grp", status, cx))
+                    })
                     .when(!live_group, |d| d.child(label))
                     .child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(&k2, cx)));
@@ -682,7 +685,11 @@ impl VouyApp {
                     .flex_col()
                     .children(out)
                     .when(!s.loaded, |d| d.child(crate::ui::working_indicator("load-task", tr("Opening task"), cx)))
-                    .when(running && !last_live && !live_grouped && perm.is_none(), |d| d.child(div().pt(px(12.)).child(crate::ui::working_indicator("work-live", tr("Working"), cx))))
+                    .when(running && !last_live && !live_grouped && perm.is_none(), |d| {
+                        let step_n = s.items.len();
+                        let status = crate::ui::creative_status("Vouy", None, None, step_n);
+                        d.child(div().pt(px(12.)).child(crate::ui::working_indicator("work-live", status, cx)))
+                    })
                     .when_some(s.recovery.clone().filter(|_| running), |d, msg| d.child(crate::ui::appear("recovery", div().pt(px(8.)).flex().items_center().gap(px(8.)).child(icon("alert", 13., t.danger)).child(div().text_size(px(12.5)).text_color(t.danger).child(msg)).child(div().text_size(px(12.5)).text_color(t.faint).child(tr("Press stop to cancel"))), 4.)))
                     .children(perm.map(|p| div().pt(px(16.)).child(p))),
             )
@@ -770,85 +777,10 @@ impl VouyApp {
         )
     }
 
-    fn effort_slider_control(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
-        let open = self.menu.as_deref() == Some("effort");
-        let level = self.effort_level;
-        let reduced = crate::ui::effort_slider::reduced_motion_enabled();
-        let available: Vec<String> = self
-            .config("thought_level")
-            .map(|e| e.options.iter().map(|o| o.value.clone()).collect())
-            .unwrap_or_default();
-        let mapped_note = match level.resolve_provider_effort(&available) {
-            Some(native) => Some(format!("Provider reasoning: {native} · Vouy runtime: {}", level.label())),
-            None => Some(format!("Vouy runtime mode: {} (planning & verification)", level.label())),
-        };
-        let popover = if open {
-            let entity = cx.entity();
-            let panel = crate::ui::effort_slider::effort_slider_panel(
-                "composer-eff",
-                level,
-                mapped_note,
-                reduced,
-                cx,
-                move |next: crate::ui::effort_slider::EffortLevel, _, cx| {
-                    entity.update(cx, |this, cx| this.set_effort_level(next, cx));
-                },
-            );
-            Some(
-                deferred(
-                    anchored()
-                        .anchor(Anchor::BottomRight)
-                        .snap_to_window_with_margin(px(8.))
-                        .child(
-                            div()
-                                .mb(px(34.))
-                                .child(crate::ui::appear(
-                                    "pop-effort",
-                                    div()
-                                        .id("effort-slider-pop")
-                                        .w(px(340.))
-                                        .p(px(12.))
-                                        .rounded(px(14.))
-                                        .bg(t.menu)
-                                        .border_1()
-                                        .border_color(t.line_strong)
-                                        .shadow_lg()
-                                        .occlude()
-                                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                            this.menu = None;
-                                            cx.notify();
-                                        }))
-                                        .child(panel),
-                                    4.,
-                                )),
-                        ),
-                )
-                .priority(1)
-                .into_any_element(),
-            )
-        } else {
-            None
-        };
-
-        div()
-            .relative()
-            .child(
-                crate::ui::effort_slider::effort_chip("chip-effort", level, open, reduced, cx).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.menu = if this.menu.as_deref() == Some("effort") { None } else { Some("effort".into()) };
-                        cx.notify();
-                    }),
-                ),
-            )
-            .children(popover)
-            .into_any_element()
-    }
-
     pub(crate) fn model_selector(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = *Theme::get(cx);
+        let dark = t.is_dark();
         let model = self.config("model")?.clone();
-        let effort = self.config("thought_level").cloned();
         let open = self.menu.as_deref() == Some("model");
         let (provider, current_id) = match model.current.split_once('/') {
             Some((p, m)) => (p.to_string(), m.to_string()),
@@ -856,12 +788,8 @@ impl VouyApp {
         };
         let raw = model.options.iter().find(|o| o.value == model.current).map(|o| o.name.clone()).unwrap_or(current_id.clone());
         let name = crate::brand::model_name(&raw);
-        let instant_on = crate::db::pref("instant_mode").and_then(|v| v.as_bool()).unwrap_or(false);
-        let effort_name = if instant_on {
-            Some("Instant".to_string())
-        } else {
-            effort.as_ref().map(|e| e.current_name()).filter(|e| !e.is_empty() && e != "default")
-        };
+        let effort_level = self.effort_level;
+        let effort_label = effort_level.label();
         let brand = crate::brand::provider_icon(&provider, &raw);
         let menu = if open {
             let mut left: Vec<AnyElement> = vec![div().px(px(4.)).pt(px(2.)).pb(px(6.)).child(self.model_search.clone()).into_any_element()];
@@ -881,10 +809,8 @@ impl VouyApp {
                 }
                 let prov = c.value.split_once('/').map(|x| x.0.to_string()).unwrap_or_default();
                 let selected = c.value == model.current;
-                let hovered = self.hover_model.as_deref() == Some(c.value.as_str());
-                let (v1, v2) = (c.value.clone(), c.value.clone());
+                let v2 = c.value.clone();
                 let ic = crate::brand::provider_icon(&prov, &c.name);
-                let has_effort = true;
                 left.push(
                     div()
                         .id(SharedString::from(format!("mm-{}", c.value)))
@@ -896,78 +822,44 @@ impl VouyApp {
                         .rounded(px(8.))
                         .cursor_pointer()
                         .when(selected, |d| d.bg(t.selected))
-                        .when(hovered && !selected, |d| d.bg(t.hover))
                         .hover(|s| s.bg(t.hover))
                         .child(match ic {
                             Some(i) => icon(&crate::brand::icon_path(i), 14., if selected { t.text } else { t.muted }).into_any_element(),
                             None => div().size(px(14.)).into_any_element(),
                         })
                         .child(div().flex_1().truncate().text_size(px(13.)).text_color(if selected { t.text } else { t.soft }).child(crate::brand::model_name(&c.name)))
-                        .when(has_effort, |d| d.child(icon("chevron-right", 11., t.faint)))
-                        .on_hover(cx.listener(move |this, h: &bool, _, cx| {
-                            if *h {
-                                this.hover_row = true;
-                                if this.hover_model.as_deref() != Some(v1.as_str()) {
-                                    this.hover_model = Some(v1.clone());
-                                    cx.notify();
-                                }
-                            } else {
-                                this.hover_row = false;
-                                this.close_effort_soon(cx);
-                            }
-                        }))
+                        .when(selected, |d| d.child(icon("check", 12., t.accent)))
                         .on_click(cx.listener(move |this, _, _, cx| this.set_model_effort(v2.clone(), None, cx)))
                         .into_any_element(),
                 );
             }
             left.push(menu_item("mi-providers", tr("Connect more providers…"), false, cx).on_click(cx.listener(|this, _, _, cx| this.show_settings(Section::Providers, cx))).into_any_element());
-            let hovered_efforts = self.hover_model.as_ref().map(|hm| {
-                let choice = options.iter().find(|c| &c.value == hm).or_else(|| model.options.iter().find(|c| &c.value == hm));
-                choice.and_then(|c| model_efforts(c, &model.current, effort.as_ref())).unwrap_or_default()
-            });
-            let right = match (hovered_efforts, &self.hover_model) {
-                (Some(list), Some(hm)) => {
-                    let mut col: Vec<AnyElement> = vec![];
-                    let current_effort = effort.as_ref().map(|e| e.current.clone()).unwrap_or_default();
-                    let mut entries: Vec<(String, String)> = vec![
-                        ("instant".to_string(), "Instant".to_string()),
-                        ("auto".to_string(), "Thinking".to_string()),
-                    ];
-                    for (value, label) in list {
-                        if value != "auto" && label != "default" {
-                            entries.push((value, label));
-                        }
-                    }
-                    for (value, label) in entries {
-                        let (m, v) = (hm.clone(), value.clone());
-                        let on = *hm == model.current
-                            && if value == "instant" {
-                                instant_on
-                            } else {
-                                !instant_on && value == current_effort
-                            };
-                        col.push(menu_item(SharedString::from(format!("me-{value}")), crate::brand::label(&label), on, cx).on_click(cx.listener(move |this, _, _, cx| this.set_model_effort(m.clone(), Some(v.clone()), cx))).into_any_element());
-                    }
-                    Some(div().id("effort-col").on_hover(cx.listener(|this, h: &bool, _, cx| {
-                        this.hover_effort = *h;
-                        if !*h {
-                            this.close_effort_soon(cx);
-                        }
-                    })).w(px(170.)).max_h(px(340.)).overflow_y_scroll().p(px(5.)).rounded(px(14.)).bg(t.menu).shadow_lg().occlude().children(col))
-                }
-                _ => None,
-            };
+
             let panel = div()
+                .w(px(292.))
                 .flex()
-                .items_end()
-                .gap(px(6.))
+                .flex_col()
+                .rounded(px(14.))
+                .bg(t.menu)
+                .border_1()
+                .border_color(t.line)
+                .shadow_lg()
+                .occlude()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.menu = None;
                     this.hover_model = None;
                     cx.notify();
                 }))
-                .child(div().id("model-col").w(px(300.)).max_h(px(420.)).overflow_y_scroll().p(px(5.)).rounded(px(14.)).bg(t.menu).shadow_lg().occlude().children(left))
-                .children(right);
+                .child(
+                    div()
+                        .id("model-col")
+                        .max_h(px(296.))
+                        .overflow_y_scroll()
+                        .p(px(5.))
+                        .children(left),
+                )
+                .child(div().h(px(1.)).mx(px(8.)).bg(t.line))
+                .child(div().px(px(2.)).py(px(2.)).child(self.effort_slider.clone()));
             Some(deferred(anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(div().mb(px(34.)).child(crate::ui::appear("pop-model", panel, 4.)))).priority(1).into_any_element())
         } else {
             None
@@ -993,7 +885,15 @@ impl VouyApp {
                         .hover(|s| s.bg(t.hover).text_color(t.text))
                         .children(brand.map(|b| icon(&crate::brand::icon_path(b), 13., t.muted)))
                         .child(name)
-                        .children(effort_name.map(|e| div().text_color(t.faint).child(crate::brand::label(&e))))
+                        .child(
+                            div()
+                                .when(effort_level.is_ultracode(), |d| {
+                                    d.font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(crate::ui::effort_slider::lumesec_accent(dark))
+                                })
+                                .when(!effort_level.is_ultracode(), |d| d.text_color(t.faint))
+                                .child(effort_label),
+                        )
                         .child(icon("chevron-down", 11., t.faint))
                         .on_click(cx.listener(|this, _, window, cx| {
                             let opening = this.menu.as_deref() != Some("model");
@@ -1443,7 +1343,6 @@ impl VouyApp {
                                 })
                             }))
                             .children(self.context_ring(cx))
-                            .child(self.effort_slider_control(cx))
                             .child(
                                 div()
                                     .id("send")
@@ -1757,6 +1656,7 @@ impl Render for VouyApp {
             .bg(t.sidebar)
             .text_color(t.text)
             .font_family("Geist")
+            .font_fallbacks(crate::assets::emoji_fallbacks())
             .when(self.right_resizing, |d| {
                 d.on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
                     this.right_width = (win_w - f32::from(e.position.x)).clamp(320., 760.);

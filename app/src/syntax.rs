@@ -452,7 +452,9 @@ pub fn runs(line: &str, lang: Lang, st: &mut State, t: &Theme) -> Vec<TextRun> {
         Kind::Com => t.muted,
         Kind::Head => t.text,
     };
-    let mk = |len: usize, k: Kind| TextRun { len, font: font("Geist Mono"), color: color(k), background_color: None, underline: None, strikethrough: None };
+    let mut mono_font = font("Geist Mono");
+    mono_font.fallbacks = Some(crate::assets::emoji_fallbacks());
+    let mk = |len: usize, k: Kind| TextRun { len, font: mono_font.clone(), color: color(k), background_color: None, underline: None, strikethrough: None };
     let sp = spans(line, lang, st);
     let mut out: Vec<TextRun> = Vec::with_capacity(sp.len() * 2 + 1);
     let mut pos = 0;

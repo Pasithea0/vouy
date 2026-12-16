@@ -74,6 +74,7 @@ pub struct VouyApp {
     pub folio_slide: usize,
     pub folio_edit_input: Entity<TextInput>,
     pub effort_level: crate::ui::effort_slider::EffortLevel,
+    pub effort_slider: Entity<crate::ui::effort_slider::EffortSliderView>,
     pub sim_devices: Vec<crate::ios_sim::SimDevice>,
     pub sim_selected: Option<String>,
     pub sim_frame: Option<Arc<gpui::Image>>,
@@ -207,6 +208,14 @@ impl VouyApp {
         });
         let model_search = cx.new(|cx| TextInput::new("Search models", cx).translated());
         let model_search_sub = cx.subscribe(&model_search, |_, _, _: &InputEvent, cx| cx.notify());
+        let initial_effort = crate::ui::effort_slider::EffortLevel::load();
+        let effort_slider = cx.new(|_| crate::ui::effort_slider::EffortSliderView::new(initial_effort));
+        let effort_slider_sub = cx.subscribe(
+            &effort_slider,
+            |this, _, e: &crate::ui::effort_slider::EffortSliderEvent, cx| {
+                this.set_effort_level(e.0, cx);
+            },
+        );
         cx.set_global(crate::model_catalog::Live::default());
         let search = cx.new(|cx| TextInput::new("Search tasks", cx).translated());
         let search_sub = cx.subscribe(&search, |this, _, _: &InputEvent, cx| {
@@ -324,7 +333,8 @@ impl VouyApp {
             folio_source_view: false,
             folio_slide: 0,
             folio_edit_input,
-            effort_level: crate::ui::effort_slider::EffortLevel::load(),
+            effort_level: initial_effort,
+            effort_slider,
             sim_devices: vec![],
             sim_selected: crate::db::pref("last_sim_udid").and_then(|v| v.as_str().map(str::to_string)),
             sim_frame: None,
@@ -380,6 +390,7 @@ impl VouyApp {
                 prefs_subs.push(sub);
                 prefs_subs.push(search_sub);
                 prefs_subs.push(model_search_sub);
+                prefs_subs.push(effort_slider_sub);
                 prefs_subs.push(file_search_sub);
                 prefs_subs.push(preview_sub);
                 prefs_subs.push(answer_sub);
@@ -1844,6 +1855,7 @@ impl VouyApp {
 
     pub fn set_effort_level(&mut self, level: crate::ui::effort_slider::EffortLevel, cx: &mut Context<Self>) {
         self.effort_level = level;
+        self.effort_slider.update(cx, |s, cx| s.set_value(level, cx));
         level.save();
         let _ = crate::db::set_pref("instant_mode", json!(false));
         let wire = level.wire_value().to_string();
