@@ -1,6 +1,6 @@
 {
   "version": "0.1.3",
-  "notes": "v0.1.3: Atomic multi-edit edit_file + replace_all, anti-slop prompt, unlimited steps, collapsed Thinking with silky shimmer, capability-gated Effort Slider in Model dropdown, clean Crew updates, emoji rendering, and Windows zero-popup fixes",
+  "notes": "Atomic multi-edit edit_file + replace_all, anti-slop system prompt, unlimited steps, Thinking collapsed by default with silky shimmer, effort slider gated by model capability, and clean long-run UI",
   "files": {
     "linux-x86_64": {
       "url": "https://agents.vo.uy/files/0.1.3/Vouy-linux-x86_64.AppImage",
