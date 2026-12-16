@@ -360,6 +360,7 @@ pub fn runForegroundSessionBootstrap(args: []const [:0]const u8) !void {
         .stdout = .inherit,
         .stderr = .inherit,
         .start_suspended = builtin.target.os.tag == .macos,
+        .create_no_window = builtin.target.os.tag == .windows,
     };
     var target = (if (comptime builtin.target.os.tag == .macos)
         darwin_process_spawn.spawn_inheriting_fd(

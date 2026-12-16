@@ -62,6 +62,7 @@ function addArtifact(file: string) {
   if (dmg) return place(file, `Vouy-macos-${dmg[1] === "arm64" ? "aarch64" : dmg[1]}.dmg`, appDir);
   const image = name.match(/(x86_64|aarch64)\.AppImage$/);
   if (image) return place(file, `Vouy-linux-${image[1]}.AppImage`, appDir);
+  if (/^Vouy-windows-(x86_64|aarch64)\.zip$/i.test(name)) return place(file, name, appDir);
   if (/setup.*\.exe$/i.test(name)) return place(file, "VouySetup-windows-x86_64.exe", appDir);
   console.warn(`  skipped ${file}: not a Vouy app build`);
 }
@@ -101,7 +102,7 @@ const dist = join(root, "app/dist");
 if (existsSync(dist)) {
   for (const name of readdirSync(dist)) {
     if (name === "Vouy.app" && process.platform === "darwin") addArtifact(join(dist, name));
-    else if (/^Vouy-(x86_64|aarch64)\.AppImage$/.test(name) || /^Vouy-macos-.*\.dmg$/.test(name) || /^VouySetup.*\.exe$/i.test(name)) addArtifact(join(dist, name));
+    else if (/^Vouy-(x86_64|aarch64)\.AppImage$/.test(name) || /^Vouy-macos-.*\.dmg$/.test(name) || /^Vouy-windows-.*\.zip$/i.test(name) || /^VouySetup.*\.exe$/i.test(name)) addArtifact(join(dist, name));
   }
 }
 for (const file of values("--add")) {
@@ -112,6 +113,7 @@ for (const file of values("--add")) {
 const icon = join(root, "app/assets/icon/vouy-full.png");
 if (existsSync(icon)) copyFileSync(icon, join(out, "files", "vouy.png"));
 writeFileSync(join(out, "files", "latest.txt"), `${version}\n`);
+writeFileSync(join(out, "files", "app-latest.txt"), `${appVersion}\n`);
 
 const files: Record<string, { url: string; sha256: string }> = {};
 const apps: [string, string][] = [
@@ -119,6 +121,7 @@ const apps: [string, string][] = [
   ["macos-x86_64", "Vouy-macos-x86_64.zip"],
   ["linux-x86_64", "Vouy-linux-x86_64.AppImage"],
   ["linux-aarch64", "Vouy-linux-aarch64.AppImage"],
+  ["windows-x86_64-zip", "Vouy-windows-x86_64.zip"],
   ["windows-x86_64", "VouySetup-windows-x86_64.exe"],
   ["macos-aarch64-dmg", "Vouy-macos-aarch64.dmg"],
   ["macos-x86_64-dmg", "Vouy-macos-x86_64.dmg"],

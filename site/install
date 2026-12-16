@@ -35,14 +35,16 @@ sha() {
 }
 
 version=$(curl -fsSL "$SITE/files/latest.txt" | tr -d ' \r\n') || fail "could not reach $SITE"
+app_version=$(curl -fsSL "$SITE/files/app-latest.txt" 2>/dev/null | tr -d ' \r\n' || printf '%s' "$version")
 [ -n "$version" ] || fail "no release is published yet"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
 fetch() {
+  ver="${2:-$version}"
   printf 'Downloading %s\n' "$1"
-  curl -fSL --progress-bar "$SITE/files/$version/$1" -o "$tmp/$1" || fail "could not download $1"
-  want=$(curl -fsSL "$SITE/files/$version/$1.sha256" | cut -d' ' -f1) || fail "could not download the checksum for $1"
+  curl -fSL --progress-bar "$SITE/files/$ver/$1" -o "$tmp/$1" || fail "could not download $1"
+  want=$(curl -fsSL "$SITE/files/$ver/$1.sha256" | cut -d' ' -f1) || fail "could not download the checksum for $1"
   [ "$(sha "$tmp/$1")" = "$want" ] || fail "$1 did not match its checksum, nothing was installed"
 }
 
@@ -62,8 +64,8 @@ if [ "$MODE" = auto ]; then
 fi
 
 if [ "$app" = 1 ] && [ "$os" = macos ]; then
-  if curl -fsSI "$SITE/files/$version/Vouy-$plat.zip" >/dev/null 2>&1; then
-  fetch "Vouy-$plat.zip"
+  if curl -fsSI "$SITE/files/$app_version/Vouy-$plat.zip" >/dev/null 2>&1; then
+  fetch "Vouy-$plat.zip" "$app_version"
   ditto -x -k "$tmp/Vouy-$plat.zip" "$tmp/app"
   [ -d "$tmp/app/Vouy.app" ] || fail "the download had no Vouy.app in it"
   dest=/Applications
@@ -84,7 +86,7 @@ if [ "$app" = 1 ] && [ "$os" = macos ]; then
 fi
 
 if [ "$app" = 1 ] && [ "$os" = linux ]; then
-  fetch "Vouy-$plat.AppImage"
+  fetch "Vouy-$plat.AppImage" "$app_version"
   dest="$HOME/Applications"
   mkdir -p "$dest" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/256x256/apps"
   chmod +x "$tmp/Vouy-$plat.AppImage"

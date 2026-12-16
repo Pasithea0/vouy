@@ -136,7 +136,8 @@ const targets=[
   {id:"linux-x86_64",os:"linux",name:"Linux",meta:"AppImage, x86-64",how:"Download the file, make it executable, then run it. Needs FUSE 2."},
   {id:"macos-aarch64-dmg",alt:"macos-aarch64",os:"mac",name:"Mac, Apple silicon",meta:"Disk image, M1 and newer",how:"Open the disk image and drag Vouy to Applications. If macOS blocks it, right click Vouy and choose Open."},
   {id:"macos-x86_64-dmg",alt:"macos-x86_64",os:"mac",name:"Mac, Intel",meta:"Disk image, older Macs",how:"Open the disk image and drag Vouy to Applications. If macOS blocks it, right click Vouy and choose Open."},
-  {id:"windows-x86_64",os:"win",name:"Windows",meta:"Installer, x64",how:"Run the installer. If Windows says it is not safe, choose More info, then Run anyway."}
+  {id:"windows-x86_64-zip",os:"win",name:"Windows",meta:"Portable ZIP, x64",how:"Unzip and run Vouy.exe. Or in PowerShell run: irm https://agents.vo.uy/install.ps1 | iex"},
+  {id:"windows-x86_64",os:"win",name:"Windows (Setup EXE)",meta:"Installer, x64",how:"Run the installer. If SmartScreen or your browser warns about an unsigned EXE, use the Portable ZIP or PowerShell command."}
 ];
 const icon='<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3v12m-5-5 5 5 5-5M5 20h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const fallback={version:"0.1.3",files:{"linux-x86_64":{url:"https://agents.vo.uy/files/0.1.3/Vouy-linux-x86_64.AppImage"}}};

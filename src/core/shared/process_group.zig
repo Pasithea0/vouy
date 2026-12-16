@@ -246,7 +246,8 @@ const can_start = builtin.target.os.tag != .wasi and builtin.target.os.tag != .w
 fn spawnListed(io: std.Io, given: std.process.SpawnOptions, how: How) SpawnError!Spawned {
     var environment_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer environment_arena.deinit();
-    const options = try withoutInheritedBridgeNames(environment_arena.allocator(), given);
+    var options = try withoutInheritedBridgeNames(environment_arena.allocator(), given);
+    if (comptime builtin.target.os.tag == .windows) options.create_no_window = true;
     const leads_group = if (options.pgid) |group| group == 0 else false;
     const stop: Stop = if (how.supervisor) .supervisor else if (how.terminal) .terminal else if (leads_group) .group else .process;
     // A supervisor and a launcher make their own session; a group of their
@@ -353,7 +354,8 @@ pub fn spawnOutliving(io: std.Io, given: std.process.SpawnOptions, why: Outlives
     input_loop_guard.noteBlockingWork(.process_spawn_outliving);
     var environment_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer environment_arena.deinit();
-    const options = try withoutInheritedBridgeNames(environment_arena.allocator(), given);
+    var options = try withoutInheritedBridgeNames(environment_arena.allocator(), given);
+    if (comptime builtin.target.os.tag == .windows) options.create_no_window = true;
     try takeStart();
     defer endStart();
     debug_trace.logf("process_group", "start kind=outliving reason={s}", .{@tagName(why)});

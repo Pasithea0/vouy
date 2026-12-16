@@ -66,13 +66,17 @@ pub const Spawned = struct {
 };
 
 fn directSpawn(_: ?*anyopaque, io: std.Io, options: std.process.SpawnOptions) std.process.SpawnError!Spawned {
-    return .{ .child = try std.process.spawn(io, options) };
+    var opts = options;
+    if (comptime @import("builtin").target.os.tag == .windows) opts.create_no_window = true;
+    return .{ .child = try std.process.spawn(io, opts) };
 }
 
 fn noRelease(_: ?*anyopaque, _: Token) void {}
 
 fn directOutliving(_: ?*anyopaque, io: std.Io, options: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
-    return std.process.spawn(io, options);
+    var opts = options;
+    if (comptime @import("builtin").target.os.tag == .windows) opts.create_no_window = true;
+    return std.process.spawn(io, opts);
 }
 
 /// For a program about to exit. Sends SIGTERM to every server's process

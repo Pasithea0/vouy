@@ -798,7 +798,7 @@ fn favicon(host: &str) -> Option<std::path::PathBuf> {
     std::thread::spawn(move || {
         let _ = std::fs::create_dir_all(&dir);
         let tmp = dir.join(format!("{host}.part"));
-        let ok = std::process::Command::new("curl")
+        let ok = crate::engine::silent_cmd("curl")
             .args(["-sfL", "-m", "6", "--max-filesize", "200000", "-o"])
             .arg(&tmp)
             .arg(format!("https://{host}/favicon.ico"))
