@@ -17,6 +17,8 @@ case "$(uname -s)" in
     mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
     cp "$APP_DIR/target/release/vouy-app" "$BUNDLE/Contents/MacOS/Vouy"
     cp "$APP_DIR"/assets/licenses/*.txt "$BUNDLE/Contents/Resources/"
+    cp "$ROOT/LICENSE" "$ROOT"/LICENSES/*.txt "$BUNDLE/Contents/Resources/"
+    node "$ROOT/scripts/check-release.mjs" "$BUNDLE/Contents/Resources/"
     ICONSET="$(mktemp -d)/AppIcon.iconset"
     mkdir -p "$ICONSET"
     for s in 16 32 128 256 512; do
@@ -53,12 +55,16 @@ PLIST
     mkdir -p "$OUT/vouy"
     cp "$APP_DIR/target/release/vouy-app" "$OUT/vouy/vouy-app"
     cp "$APP_DIR"/assets/licenses/*.txt "$OUT/vouy/"
+    cp "$ROOT/LICENSE" "$ROOT"/LICENSES/*.txt "$OUT/vouy/"
+    node "$ROOT/scripts/check-release.mjs" "$OUT/vouy/"
     echo "Done: $OUT/vouy"
     ;;
   MINGW*|MSYS*|CYGWIN*)
     mkdir -p "$OUT/vouy"
     cp "$APP_DIR/target/release/vouy-app.exe" "$OUT/vouy/VouyApp.exe"
     cp "$APP_DIR"/assets/licenses/*.txt "$OUT/vouy/"
+    cp "$ROOT/LICENSE" "$ROOT"/LICENSES/*.txt "$OUT/vouy/"
+    node "$ROOT/scripts/check-release.mjs" "$OUT/vouy/"
     echo "Done: $OUT/vouy"
     ;;
 esac

@@ -869,13 +869,16 @@ const FuzzRoots = struct {
 /// reruns on every build (see `readGitCommit`), so a newly added input is
 /// picked up without listing it anywhere.
 fn readFuzzCorpora(b: *std.Build) []const FuzzCorpus {
-    b.dependOnFileContents(b.path(fuzz_registry_path));
     const registry_bytes = b.root.root_dir.handle.readFileAlloc(
         b.graph.io,
         b.pathJoin(&.{ b.root.sub_path, fuzz_registry_path }),
         b.allocator,
         .limited(max_fuzz_input_bytes),
-    ) catch |err| std.process.fatal("could not read {s}: {t}", .{ fuzz_registry_path, err });
+    ) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => std.process.fatal("could not read {s}: {t}", .{ fuzz_registry_path, err }),
+    };
+    b.dependOnFileContents(b.path(fuzz_registry_path));
     const registry = std.json.parseFromSliceLeaky(FuzzRegistry, b.allocator, registry_bytes, .{}) catch |err|
         std.process.fatal("{s} is not a valid fuzz registry: {t}", .{ fuzz_registry_path, err });
 

@@ -404,8 +404,8 @@ class VouyOverlay(QtWidgets.QWidget):
         # radial blobs spilling over the desktop.
         for side in range(4):
             wave = 0.5 + 0.5 * math.sin(t * 2.0 - side * math.pi / 2.0)
-            depth = 27.0 + wave * 13.0 + self.edge_pulse * 8.0
-            strength = (35.0 + wave * 17.0 + self.edge_pulse * 16.0) * a
+            depth = 21.0 + wave * 12.0 + self.edge_pulse * 8.0
+            strength = (55.0 + wave * 36.0 + self.edge_pulse * 16.0) * a
             if side == 0:
                 gradient = QtGui.QLinearGradient(0, 0, 0, depth)
                 band = QtCore.QRectF(0, 0, w, depth)
@@ -419,7 +419,7 @@ class VouyOverlay(QtWidgets.QWidget):
                 gradient = QtGui.QLinearGradient(0, 0, depth, 0)
                 band = QtCore.QRectF(0, 0, depth, h)
             gradient.setColorAt(0.0, QtGui.QColor(*BLUE_BRIGHT, int(strength)))
-            gradient.setColorAt(0.45, QtGui.QColor(*BLUE_SKY, int(strength * 0.32)))
+            gradient.setColorAt(0.28, QtGui.QColor(*BLUE_SKY, int(strength * 0.32)))
             gradient.setColorAt(1.0, QtGui.QColor(*BLUE_ICE, 0))
             p.fillRect(band, gradient)
 

@@ -4,7 +4,7 @@ use std::sync::{OnceLock, RwLock};
 use crate::assets::Assets;
 use crate::config;
 
-pub const LANGS: [(&str, &str); 20] = [
+pub const LANGS: [(&str, &str); 22] = [
     ("en", "English"),
     ("zh", "简体中文"),
     ("zh-TW", "繁體中文"),
@@ -25,6 +25,8 @@ pub const LANGS: [(&str, &str); 20] = [
     ("uk", "Українська"),
     ("id", "Bahasa Indonesia"),
     ("vi", "Tiếng Việt"),
+    ("sv", "Svenska"),
+    ("ro", "Română"),
 ];
 
 struct State {

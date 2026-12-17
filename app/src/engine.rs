@@ -32,8 +32,6 @@ pub fn binary() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vouy-app"))
 }
 
-/// Spawns an external helper command without popping up a flashing console
-/// window on Windows (`CREATE_NO_WINDOW`).
 pub fn silent_cmd<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]
@@ -64,6 +62,17 @@ fn environment() -> Vec<(String, String)> {
     let home = dirs::home_dir().unwrap_or_default();
     let dir = home.join(".vouy");
     let mut env = vec![];
+    let (steps,tokens)=match crate::db::pref("run_budget").as_ref().and_then(Value::as_str) {
+        Some("quick") => ("6","32000"),
+        Some("focused") => ("16","128000"),
+        _ => ("24","0"),
+    };
+    if std::env::var_os("VOUY_TURN_INPUT_LIMIT").is_none() && tokens!="0" {
+        env.push(("VOUY_TURN_INPUT_LIMIT".into(),tokens.into()));
+    }
+    if std::env::var_os("VOUY_MAX_AGENT_STEPS").is_none() {
+        env.push(("VOUY_MAX_AGENT_STEPS".into(), steps.into()));
+    }
     if let Some(lang) = crate::i18n::engine_lang() {
         env.push(("VOUY_LANG".into(), lang));
     }
@@ -74,6 +83,7 @@ fn environment() -> Vec<(String, String)> {
     }
     #[cfg(windows)]
     {
+        env.push(("HOME".into(), home.to_string_lossy().into_owned()));
         let path = std::env::var("PATH").unwrap_or_default();
         let local_bin = home.join(".local").join("bin");
         let prog_bin = dirs::data_local_dir().unwrap_or_else(|| home.clone()).join("Programs").join("vouy").join("bin");
@@ -121,6 +131,7 @@ impl Engine {
     pub fn spawn(tx: mpsc::UnboundedSender<(u64, Incoming)>) -> Result<Arc<Self>, String> {
         let mut child = command()
             .arg("acp")
+            .env("VOUY_LOCAL_TITLES", "1")
             .current_dir(dirs::home_dir().unwrap_or_default())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -153,28 +164,36 @@ impl Engine {
 
         let stderr_tail = engine.stderr.clone();
         std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                let Ok(line) = line else { break };
+            let mut reader = BufReader::new(stdout);
+            let mut line=String::with_capacity(8192);
+            loop {
+                line.clear();
+                if line.capacity()>512*1024 {line=String::with_capacity(8192);}
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {},
+                    Err(e) if e.kind()==std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
                 if line.trim().is_empty() {
                     continue;
                 }
-                let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
-                let method = msg["method"].as_str().map(str::to_string);
-                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                let Ok(Value::Object(mut msg)) = serde_json::from_str::<Value>(&line) else { continue };
+                let method = match msg.remove("method") { Some(Value::String(name)) => Some(name), _ => None };
+                let id = msg.remove("id").unwrap_or(Value::Null);
                 match (method, id.is_null()) {
                     (Some(method), false) => {
-                        let _ = tx.unbounded_send((key, Incoming::Request { id, method, params: msg["params"].clone() }));
+                        let _ = tx.unbounded_send((key, Incoming::Request { id, method, params: msg.remove("params").unwrap_or_default() }));
                     }
                     (Some(method), true) => {
-                        let _ = tx.unbounded_send((key, Incoming::Notification { method, params: msg["params"].clone() }));
+                        let _ = tx.unbounded_send((key, Incoming::Notification { method, params: msg.remove("params").unwrap_or_default() }));
                     }
                     (None, false) => {
                         if let Some(n) = id.as_u64()
                             && let Some(done) = pending.lock().unwrap().remove(&n)
                         {
-                            let res = if msg["error"].is_null() {
-                                Ok(msg["result"].clone())
+                            let res = if msg.get("error").is_none_or(Value::is_null) {
+                                Ok(msg.remove("result").unwrap_or_default())
                             } else {
                                 Err(msg["error"]["message"].as_str().unwrap_or("Request failed").to_string())
                             };
@@ -193,19 +212,26 @@ impl Engine {
         Ok(engine)
     }
 
-    fn send(&self, msg: Value) {
-        let mut line = serde_json::to_vec(&msg).unwrap_or_default();
+    fn send(&self, msg: Value) -> std::io::Result<()> {
+        let mut line = serde_json::to_vec(&msg)?;
         line.push(b'\n');
         let mut stdin = self.stdin.lock().unwrap();
-        let _ = stdin.write_all(&line);
-        let _ = stdin.flush();
+        stdin.write_all(&line)?;
+        stdin.flush()
     }
 
     pub fn call(&self, method: &str, params: Value) -> oneshot::Receiver<Result<Value, String>> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (done, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, done);
-        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        {
+            let mut pending=self.pending.lock().unwrap();
+            pending.retain(|_,tx|!tx.is_canceled());
+            pending.insert(id,done);
+        }
+        if self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).is_err()
+            && let Some(tx)=self.pending.lock().unwrap().remove(&id) {
+            let _=tx.send(Err("Engine disconnected before the request was sent.".into()));
+        }
         rx
     }
 
@@ -213,23 +239,16 @@ impl Engine {
         self.call(method, params).await.unwrap_or_else(|_| Err("Session disconnected. Send again to reconnect.".into()))
     }
 
-    pub fn request_detached(&self, method: &str, params: Value) {
-        let rx = self.call(method, params);
-        std::thread::spawn(move || {
-            let _ = futures::executor::block_on(rx);
-        });
-    }
-
     pub fn notify(&self, method: &str, params: Value) {
-        self.send(json!({"jsonrpc": "2.0", "method": method, "params": params}));
+        let _ = self.send(json!({"jsonrpc": "2.0", "method": method, "params": params}));
     }
 
     pub fn respond(&self, id: Value, result: Value) {
-        self.send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        let _ = self.send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
     }
 
     pub fn respond_error(&self, id: Value) {
-        self.send(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}}));
+        let _ = self.send(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}}));
     }
 
     pub async fn initialize(&self) -> Result<Value, String> {
@@ -239,13 +258,13 @@ impl Engine {
             browser_inspect_tool(),
             browser_screenshot_tool(),
             folio_tool(),
-            team_ask_tool(),
-            crew_delegate_tool(),
             memory_manage_tool(),
             media_generate_tool(),
             document_create_tool(),
-            computer_use_tool(),
         ];
+        if crate::config::agent_team_enabled() { tools.push(team_ask_tool()); }
+        if crate::config::crew_beta_enabled() { tools.push(crew_delegate_tool()); }
+        if crate::config::computer_use_enabled() { tools.push(computer_use_tool()); }
         if crate::ios_sim::available() {
             tools.push(ios_simulator_tool());
         }
@@ -300,7 +319,7 @@ fn bg_task_tool() -> Value {
 fn todo_tool() -> Value {
     json!({
         "name": "todo",
-        "description": "Keep a short visible checklist for multi-step work. Call it at the start of any task with three or more steps, and again whenever an item starts or finishes. Send the whole list each time. Exactly one item is in_progress while working.",
+        "description": "Keep a short visible checklist for multi-step work. Use for complex work only. Combine completed and newly started steps in one update. Skip unchanged lists. Send the whole list each time. Exactly one item is in_progress while working.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -366,7 +385,7 @@ fn folio_tool() -> Value {
 fn crew_delegate_tool() -> Value {
     json!({
         "name": "crew_delegate",
-        "description": "Delegate a focused subtask to one or more specialized Crew AI agents in parallel (or automatically select the best-matching Crew agent by role and specialty). Actions: list, delegate.",
+        "description": "Use only for independent work. Give each agent a distinct scope and verification target. Delegate a focused subtask to specialized Crew agents (or automatically select the best-matching Crew agent by role and specialty). Actions: list, delegate.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -405,11 +424,11 @@ fn memory_manage_tool() -> Value {
 fn media_generate_tool() -> Value {
     json!({
         "name": "media_generate",
-        "description": "Generate images, audio/speech, or video via configured multimodal providers (routes automatically when the active chat model lacks native support; reports honestly if unconfigured).",
+        "description": "Use image_search to find existing images on Wikimedia Commons. Generate images, audio/speech, or video via configured multimodal providers (routes automatically when the active chat model lacks native support; reports honestly if unconfigured).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "modality": {"type": "string", "enum": ["image", "audio", "video"]},
+                "modality": {"type": "string", "enum": ["image", "image_search", "audio", "video"]},
                 "prompt": {"type": "string"},
                 "model": {"type": "string"},
                 "size": {"type": "string"},
@@ -442,7 +461,7 @@ fn document_create_tool() -> Value {
 fn team_ask_tool() -> Value {
     json!({
         "name": "team_ask",
-        "description": "Consult up to three configured AI models in parallel on a focused question (architecture tradeoff, bug diagnosis, review) and return their answers for synthesis.",
+        "description": "Ask one reviewer only when a concrete uncertainty remains after local checks. Specify up to three distinct models for an explicit comparison. Send minimal evidence, never the full transcript.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -469,7 +488,7 @@ fn computer_use_tool() -> Value {
                         "open_app", "open_url", "browser",
                         "click", "double_click", "right_click", "middle_click",
                         "move", "drag", "type", "key", "scroll",
-                        "clipboard_get", "clipboard_set", "pill", "callout", "highlight", "point",
+                        "clipboard_get", "clipboard_set", "pill", "callout", "highlight", "point", "circle",
                         "wait", "hide_overlay", "applescript"
                     ]
                 },
@@ -592,4 +611,4 @@ pub const FOLLOWUP_TAG: &str = "[[followups:";
 
 const PERSISTENT_INSTRUCTIONS: &str = " Persistent mode is ON: work autonomously end-to-end without stopping for routine check-ins, diagnose and fix build or test failures yourself, and only stop when the task is verified complete or truly blocked on user input.";
 
-const HOST_INSTRUCTIONS: &str = "Execute fast with minimum LLM round trips and minimal token burn: keep thinking short and decisive (1-3 sentences for routine steps), emit all independent file writes, edits, reads, and searches together in ONE turn rather than one file per turn, skip slow interactive scaffolders when writing minimal starter files directly in one batch is faster, never re-read files you just wrote, and verify once with one focused command. When operating the user's computer with computer_use (instant mode): work like a sharp, lightning-fast human operator with minimal tokens. Start with action='inspect_state' (fast low-token snapshot of active window, open windows, and clickable UI elements) before taking screenshots; only take screenshot + read_file when visual pixels or layout matter. Request the smallest UI sample that answers the question; inspect once after a batch unless the screen changes unexpectedly. Chain multi-step UI sequences into ONE action='batch' call (e.g. focus_window -> click_text/browser/type/key -> wait -> inspect_state) instead of burning separate turns. Use action='browser' for Firefox/Chrome/Chromium/Brave/Edge/Safari, action='pill' or action='callout' to visually highlight or explain something on screen to the user (Sky-style), and ask_user_question before sensitive or irreversible actions (payments, deleting data, sending external messages, account logins). Use bg_task to start slow builds, servers, or tests in the background while doing other work concurrently, then call bg_task wait when you need their result. Lead with the direct answer, then concise structured details; never narrate obvious steps. Use folios for long specs, plans, or documents. Use browser_inspect and browser_screenshot when verifying web apps in the built-in browser. Use team_ask (Currents) when a second opinion from multiple models helps. When you finish a reply that ends your turn, add one final line exactly in the form [[followups: first | second | third]] with two or three short next messages the user is likely to send, each under eight words, written as the user. Leave that line out for greetings or one-line answers. To ask the user a question with choices, use ask_user_question. The app renders GitHub Markdown: headings, tables, task lists, footnotes, callouts (> [!NOTE], > [!TIP], > [!WARNING]), inline math ($...$), display math ($$...$$), link cards (URL alone on a line), and clickable file chips (path alone on a line in backticks).";
+const HOST_INSTRUCTIONS: &str = "Answer directly. For implementation, inspect only relevant files, batch independent reads and edits, then run one focused check. For a standalone static page use plain HTML and CSS unless asked otherwise. Skip scaffolding, dependency installs and planning for trivial work. If the same failure repeats, change approach or report the blocker. Stop when verified. Use team_ask only on explicit request. For desktop tasks inspect_state before screenshots and batch safe actions. Ask before sensitive or irreversible actions including purchases, deletion, login and sending messages. Use concise Markdown.";

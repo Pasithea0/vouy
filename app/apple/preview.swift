@@ -512,11 +512,13 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
     private var engine: AVAudioEngine?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
+    var language = "en-US"
     private var recognizer: SFSpeechRecognizer?
     private var ttsProcess: Process?
     private var playProcess: Process?
     private var speechEpoch: Int64 = 0
 
+    private var listenEpoch: UInt64 = 0
     private var listening: Bool = false
     private var speaking: Bool = false
     private var hasError: Bool = false
@@ -537,24 +539,34 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
 
     func startListening() -> Int32 {
         lock.lock()
+        listenEpoch &+= 1
+        let epoch = listenEpoch
         let already = listening
         hasError = false
         errorText = ""
         lock.unlock()
         if already { return 1 }
 
+        func current(_ host: GlideVoiceHost) -> Bool {
+            host.lock.lock()
+            defer { host.lock.unlock() }
+            return host.listenEpoch == epoch
+        }
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
             guard let self = self else { return }
+            guard current(self) else { return }
             if status != .authorized {
                 self.setError("Enable Speech Recognition for Vouy in System Settings.")
                 return
             }
             AVCaptureDevice.requestAccess(for: .audio) { granted in
+                guard current(self) else { return }
                 if !granted {
                     self.setError("Enable Microphone for Vouy in System Settings.")
                     return
                 }
                 DispatchQueue.main.async {
+                    guard current(self) else { return }
                     self.beginEngine()
                 }
             }
@@ -572,9 +584,9 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func beginEngine() {
-        let rec = SFSpeechRecognizer(locale: Locale.current) ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
-        guard let rec = rec, rec.isAvailable else {
-            setError("Speech recognizer is unavailable.")
+        guard let rec = SFSpeechRecognizer(locale: Locale(identifier: language)),
+              rec.isAvailable, rec.supportsOnDeviceRecognition else {
+            setError("On-device speech recognition unavailable for \(language). Check macOS Dictation languages.")
             return
         }
         self.recognizer = rec
@@ -619,7 +631,10 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
                         self.taskActive = true
                         self.lock.unlock()
                         DispatchQueue.main.async {
-                            self.startRecognitionTask()
+                            self.lock.lock()
+                            let ready = self.listening && !self.speaking && self.taskActive
+                            self.lock.unlock()
+                            if ready { self.startRecognitionTask() }
                         }
                     } else {
                         self.lock.unlock()
@@ -641,49 +656,55 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
         self.hasError = false
         self.errorText = ""
         lock.unlock()
+        startRecognitionTask()
     }
 
     private func endRecognitionTaskOnly() {
-        task?.cancel()
-        task = nil
-        request?.endAudio()
-        request = nil
         lock.lock()
+        let old = request
+        request = nil
         taskActive = false
         lock.unlock()
+        task?.cancel()
+        task = nil
+        old?.endAudio()
     }
 
     private func startRecognitionTask() {
         endRecognitionTaskOnly()
         guard let rec = self.recognizer, rec.isAvailable else { return }
         let req = SFSpeechAudioBufferRecognitionRequest()
+        req.requiresOnDeviceRecognition = true
         req.shouldReportPartialResults = true
+        if #available(macOS 13.0, *) { req.addsPunctuation = true }
+        req.taskHint = .dictation
+        req.contextualStrings = ["Vouy", "Glide", "GitHub", "Xcode", "SwiftUI", "TypeScript", "macOS", "Codex"]
         lock.lock()
+        let prefix = transcript.isEmpty ? "" : transcript + " "
         self.request = req
         self.taskActive = true
         lock.unlock()
 
-        self.task = rec.recognitionTask(with: req) { [weak self] result, err in
-            guard let self = self else { return }
-            if let res = result {
-                let text = res.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !text.isEmpty {
+        self.task = rec.recognitionTask(with: req) { [weak self, weak req] result, err in
+            DispatchQueue.main.async {
+                guard let self, let req, self.request === req else { return }
+                if let res = result {
+                    let text = res.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
                     self.lock.lock()
-                    if self.transcript != text {
-                        self.transcript = text
+                    if !text.isEmpty && self.transcript != prefix + text {
+                        self.transcript = prefix + text
                         self.lastSpeechMs = self.nowMs()
                     }
                     self.lock.unlock()
                 }
-                if res.isFinal {
-                    DispatchQueue.main.async {
-                        self.endRecognitionTaskOnly()
-                    }
-                }
-            }
-            if err != nil {
-                DispatchQueue.main.async {
+                if result?.isFinal == true || err != nil {
                     self.endRecognitionTaskOnly()
+                    if let error = err as NSError?, error.code != 1110 && error.code != 216 {
+                        self.stopListeningInternal()
+                        self.setError(error.localizedDescription)
+                    } else if self.listening && !self.speaking && result?.isFinal == true {
+                        self.startRecognitionTask()
+                    }
                 }
             }
         }
@@ -701,6 +722,7 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
 
     func stopListening() {
         lock.lock()
+        listenEpoch &+= 1
         listening = false
         audioLevel = 0.0
         lock.unlock()
@@ -739,7 +761,7 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
 
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let edgeBin = "\(home)/.vouy/voice-venv/bin/edge-tts"
-        if FileManager.default.isExecutableFile(atPath: edgeBin) {
+        if language.hasPrefix("en") && FileManager.default.isExecutableFile(atPath: edgeBin) {
             DispatchQueue.global(qos: .userInitiated).async {
                 let mp3 = NSTemporaryDirectory() + "vouy-glide-\(myEpoch).mp3"
                 let gen = Process()
@@ -817,17 +839,9 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
             self.lock.unlock()
             let utterance = AVSpeechUtterance(string: trimmed)
             let voices = AVSpeechSynthesisVoice.speechVoices()
-            var preferred: AVSpeechSynthesisVoice? = nil
-            if #available(macOS 13.0, *) {
-                preferred = voices.first { $0.language.hasPrefix("en") && $0.quality == .premium }
-            }
-            if preferred == nil {
-                preferred = voices.first { $0.language.hasPrefix("en") && $0.name.localizedCaseInsensitiveContains("siri") }
-                    ?? voices.first { $0.language.hasPrefix("en") && $0.quality == .enhanced }
-                    ?? AVSpeechSynthesisVoice(language: Locale.current.identifier)
-                    ?? AVSpeechSynthesisVoice(language: "en-US")
-            }
-            utterance.voice = preferred
+            let matches = voices.filter { $0.language == self.language }
+            utterance.voice = matches.max { $0.quality.rawValue < $1.quality.rawValue }
+                ?? AVSpeechSynthesisVoice(language: self.language)
             utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 1.04
             self.synth.speak(utterance)
         }
@@ -885,7 +899,8 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
         lastMs?.pointee = ts
         guard let buf = buf, cap > 0 else { return 0 }
         let utf8 = Array(out.utf8)
-        let n = min(utf8.count, cap - 1)
+        var n = min(utf8.count, cap - 1)
+        while n > 0 && n < utf8.count && utf8[n] & 0xc0 == 0x80 { n -= 1 }
         if n > 0 {
             _ = utf8.withUnsafeBytes { ptr in
                 memcpy(buf, ptr.baseAddress!, n)
@@ -897,7 +912,10 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
 }
 
 @_cdecl("vouy_voice_start")
-public func vouyVoiceStart() -> Int32 {
+public func vouyVoiceStart(_ language: UnsafePointer<CChar>?) -> Int32 {
+    let code = language.map { String(cString: $0) } ?? "en"
+    let locales = ["en":"en-US","zh":"zh-CN","ja":"ja-JP","ko":"ko-KR","ar":"ar-SA","es":"es-ES","fr":"fr-FR","de":"de-DE","it":"it-IT","tr":"tr-TR","ru":"ru-RU","hi":"hi-IN","fa":"fa-IR","nl":"nl-NL","pl":"pl-PL","uk":"uk-UA","id":"id-ID","vi":"vi-VN","sv":"sv-SE","ro":"ro-RO"]
+    GlideVoiceHost.shared.language = locales[code] ?? code
     return GlideVoiceHost.shared.startListening()
 }
 

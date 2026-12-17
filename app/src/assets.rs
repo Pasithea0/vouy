@@ -18,8 +18,6 @@ impl AssetSource for Assets {
     }
 }
 
-/// Cross-platform emoji & symbol fallback chain so emojis render reliably in
-/// GPUI across Linux (including Fedora COLRv1 systems), macOS, and Windows.
 pub fn emoji_fallbacks() -> FontFallbacks {
     #[cfg(target_os = "macos")]
     let list = vec![
@@ -54,8 +52,6 @@ pub fn load_fonts(cx: &mut App) {
         .filter_map(|p| Assets::get(&p).map(|f| f.data))
         .collect();
 
-    // On Linux, also load standard system emoji fonts directly so emojis work
-    // reliably even inside sandboxed AppImage runs or on COLRv1-only distros.
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let candidates = [

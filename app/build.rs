@@ -52,8 +52,13 @@ fn main() {
             }
         }
         "windows" => {
+            if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+                println!("cargo:rustc-link-arg=/STACK:67108864");
+            }
             #[cfg(windows)]
             {
+                println!("cargo:rerun-if-changed=windows_acl.c");
+                cc::Build::new().file("windows_acl.c").compile("vouy_acl");
                 let mut res = winresource::WindowsResource::new();
                 res.set_icon(&manifest.join("assets/icon/vouy.ico").display().to_string());
                 res.set("ProductName", "Vouy");

@@ -728,6 +728,7 @@ const OutputMode = enum {
 };
 
 const RunOptions = struct {
+    custom_system: bool = false,
     output_mode: OutputMode,
     prompt_permissions: bool = false,
     images: []const ImageAttachment = &.{},
@@ -1941,6 +1942,7 @@ fn runWithParsedOptions(
         .images = if (options.images.items.len > 0) options.images.items else &.{},
         .command_timeout_ms = options.timeout_ms,
         .save_session = !options.no_save,
+        .custom_system = options.system_prompt_override != null,
         .resume_target = options.resume_target,
         .color_enabled = !no_color,
         .provider_override = options.agent.provider,
@@ -2784,7 +2786,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     scope.toolbox_arena_state = &toolbox_arena_state;
     const toolbox_mcp_servers = try toolboxMcpServerNames(toolbox_arena_state.allocator(), &ctx);
     const turn_config: agent_runtime.Config = .{
-        .system_prompt = cfg.prompt_policy.system_prompt,
+        .system_prompt = if (!options.custom_system and std.mem.eql(u8, ctx.model, "apple-on-device")) "Answer directly. Use tools for requested changes. Stop when done." else cfg.prompt_policy.system_prompt,
         .model_prompt_overlay = cfg.prompt_policy.modelPromptOverlay(ctx.model),
         .skill_catalog = .{ .skills = loaded_skills.skills, .diagnostics = loaded_skills.diagnostics },
         .toolbox_mcp_servers = toolbox_mcp_servers,

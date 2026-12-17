@@ -1,7 +1,7 @@
-# Vouy installer for Windows: irm https://agents.vo.uy/install.ps1 | iex
+# Vouy installer for Windows: irm https://vo.uy/agents/install.ps1 | iex
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
-$site = if ($env:VOUY_SITE) { $env:VOUY_SITE } else { "https://agents.vo.uy" }
+$site = if ($env:VOUY_SITE) { $env:VOUY_SITE } else { "https://vo.uy/agents" }
 
 if (-not [Environment]::Is64BitOperatingSystem) { throw "Vouy needs 64-bit Windows" }
 $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }
@@ -13,20 +13,14 @@ if (-not $version) { throw "No release is published yet" }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("vouy-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tmp | Out-Null
 
-function Get-CheckedUrl($url, $wantSha, $fileName) {
-  Write-Host "Downloading $fileName"
-  $file = Join-Path $tmp $fileName
-  Invoke-WebRequest $url -OutFile $file -UseBasicParsing
-  if ($wantSha) {
-    $got = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
-    if ($got -ne $wantSha.ToLower()) { throw "$fileName did not match its checksum, nothing was installed" }
-  }
-  return $file
-}
-
 function Get-Checked($name) {
+  Write-Host "Downloading $name"
+  $file = Join-Path $tmp $name
+  Invoke-WebRequest "$site/files/$version/$name" -OutFile $file -UseBasicParsing
   $want = ((Invoke-RestMethod "$site/files/$version/$name.sha256") -split '\s+')[0].ToLower()
-  return Get-CheckedUrl "$site/files/$version/$name" $want $name
+  $got = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
+  if ($got -ne $want) { throw "$name did not match its checksum, nothing was installed" }
+  return $file
 }
 
 try {
@@ -39,39 +33,13 @@ try {
     [Environment]::SetEnvironmentVariable("Path", (($path, $bin) -ne '' -join ';'), "User")
     Write-Host "Added $bin to your PATH (open a new terminal to use vouy)."
   }
-  Write-Host "Installed vouy CLI $version"
+  Write-Host "Installed vouy $version"
 
   if ($args -notcontains "--cli") {
-    $manifest = $null
-    try { $manifest = Invoke-RestMethod "$site/latest.json" } catch { $manifest = $null }
-    $files = if ($manifest) { $manifest.files } else { $null }
-    $previous = if ($manifest) { $manifest.previousFiles } else { $null }
-    $zipEntry = if ($files -and $files."$plat-zip") { $files."$plat-zip" } elseif ($previous) { $previous."$plat-zip" } else { $null }
-    $exeEntry = if ($files -and $files."$plat") { $files."$plat" } elseif ($previous) { $previous."$plat" } else { $null }
-
-    if ($zipEntry) {
-      $appZip = Get-CheckedUrl $zipEntry.url $zipEntry.sha256 "Vouy-$plat.zip"
-      $appDir = Join-Path $env:LOCALAPPDATA "Programs\Vouy"
-      New-Item -ItemType Directory -Force -Path $appDir | Out-Null
-      Get-Process -Name "Vouy" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-      Expand-Archive -Path $appZip -DestinationPath $appDir -Force
-      $exePath = Join-Path $appDir "Vouy.exe"
-      if (Test-Path $exePath) {
-        $ws = New-Object -ComObject WScript.Shell
-        foreach ($lnk in @(
-          (Join-Path ([Environment]::GetFolderPath("Programs")) "Vouy.lnk"),
-          (Join-Path ([Environment]::GetFolderPath("Desktop")) "Vouy.lnk")
-        )) {
-          $s = $ws.CreateShortcut($lnk)
-          $s.TargetPath = $exePath
-          $s.WorkingDirectory = $appDir
-          $s.Save()
-        }
-        $desktopVersion = if ($zipEntry.version) { $zipEntry.version } else { $manifest.version }
-        Write-Host "Installed Vouy desktop app $desktopVersion to $exePath"
-      }
-    } elseif ($exeEntry) {
-      $setup = Get-CheckedUrl $exeEntry.url $exeEntry.sha256 "VouySetup-$plat.exe"
+    $hasSetup = $true
+    try { $null = Invoke-WebRequest "$site/files/$version/VouySetup-$plat.exe" -Method Head -UseBasicParsing } catch { $hasSetup = $false }
+    if ($hasSetup) {
+      $setup = Get-Checked "VouySetup-$plat.exe"
       Write-Host "Opening the Vouy installer"
       Start-Process -FilePath $setup -Wait
     } else {

@@ -32,6 +32,8 @@ pub struct Prefs {
     pub protocol: usize,
     pub needs_key: bool,
     pub signing_in: Option<String>,
+    pub scans: Option<Vec<crate::import::SourceScan>>,
+    pub importing: bool,
     pub usage: Option<crate::usage::Summary>,
     pub status: Option<(bool, String)>,
     pub engine_path: String,
@@ -111,6 +113,8 @@ impl Prefs {
                 protocol: 0,
                 needs_key: true,
                 signing_in: None,
+                scans: None,
+                importing: false,
                 usage: None,
                 status: None,
                 engine_path: String::new(),
@@ -152,6 +156,18 @@ impl VouyApp {
         self.menu = None;
         self.prefs.section = section;
         self.prefs.status = None;
+        if section == Section::Import && !self.prefs.importing {
+            self.prefs.scans = None;
+            self.prefs.importing = true;
+            cx.spawn(async move |this, cx| {
+                let scans = cx.background_executor().spawn(async { crate::import::scan_all() }).await;
+                let _ = this.update(cx, |app, cx| {
+                    app.prefs.scans = Some(scans);
+                    app.prefs.importing = false;
+                    cx.notify();
+                });
+            }).detach();
+        }
         if section == Section::Usage {
             cx.spawn(async move |this, cx| {
                 let s = cx.background_executor().spawn(async { crate::usage::load() }).await;
@@ -426,16 +442,16 @@ impl VouyApp {
                 .max_h(px(360.))
                 .overflow_y_scroll()
                 .p(px(5.))
-                .rounded(px(14.))
+                .rounded(px(16.))
                 .bg(t.menu)
-                .shadow_lg()
+                .shadow_sm()
                 .occlude()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.menu = None;
                     cx.notify();
                 }))
                 .children(items);
-            deferred(anchored().anchor(Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(div().mt(px(32.)).child(list))).priority(1)
+            deferred(anchored().anchor(Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(div().pt(px(6.)).child(list))).priority(1)
         });
         div()
             .relative()
@@ -454,7 +470,7 @@ impl VouyApp {
             .flex_col()
             .gap(px(5.))
             .pb(px(22.))
-            .child(div().text_size(px(24.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text).child(tr(title)))
+            .child(div().text_size(px(24.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(tr(title)))
             .child(div().text_size(px(13.)).text_color(t.muted).child(tr(sub)))
             .into_any_element()
     }
@@ -466,7 +482,7 @@ impl VouyApp {
             .flex_col()
             .gap(px(10.))
             .pb(px(24.))
-            .child(div().pl(px(2.)).text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text).child(tr(label)))
+            .child(div().pl(px(2.)).text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(tr(label)))
             .child(
                 div()
                     .flex()
@@ -474,7 +490,7 @@ impl VouyApp {
                     .px(px(18.))
                     .rounded(px(14.))
                     .bg(t.hover)
-                    .children(rows.into_iter().enumerate().map(|(i, r)| div().when(i > 0, |d| d.border_t_1().border_color(t.selected)).child(r))),
+                    .children(rows),
             )
             .into_any_element()
     }
@@ -482,8 +498,8 @@ impl VouyApp {
     fn row(&self, title: impl Into<SharedString>, sub: Option<String>, right: AnyElement, cx: &mut Context<Self>) -> gpui::Div {
         let t = *Theme::get(cx);
         div()
-            .min_h(px(54.))
-            .py(px(10.))
+            .min_h(px(46.))
+            .py(px(8.))
             .flex()
             .items_center()
             .gap(px(12.))
@@ -495,7 +511,7 @@ impl VouyApp {
                     .flex_col()
                     .gap(px(2.))
                     .child(div().text_size(px(13.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(title.into()))
-                    .children(sub.map(|s| div().truncate().text_size(px(12.)).text_color(t.muted).child(s))),
+                    .children(sub.map(|s| div().text_size(px(12.5)).line_height(px(18.)).text_color(t.muted).child(s))),
             )
             .child(right)
     }
@@ -503,8 +519,8 @@ impl VouyApp {
     fn icon_row(&self, ic: &str, title: impl Into<SharedString>, sub: Option<String>, badge: Option<&str>, right: AnyElement, cx: &mut Context<Self>) -> gpui::Div {
         let t = *Theme::get(cx);
         div()
-            .min_h(px(54.))
-            .py(px(10.))
+            .min_h(px(46.))
+            .py(px(8.))
             .flex()
             .items_center()
             .gap(px(12.))
@@ -526,7 +542,7 @@ impl VouyApp {
                                 d.child(div().px(px(6.)).py(px(1.)).rounded(px(5.)).bg(t.accent.opacity(0.15)).text_size(px(10.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.accent).child(b.to_string()))
                             }),
                     )
-                    .children(sub.map(|s| div().truncate().text_size(px(12.)).text_color(t.muted).child(s))),
+                    .children(sub.map(|s| div().text_size(px(12.5)).line_height(px(18.)).text_color(t.muted).child(s))),
             )
             .child(right)
     }
@@ -659,7 +675,7 @@ impl VouyApp {
     fn add_form(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let label = |s: &'static str| div().text_size(px(12.)).text_color(t.muted).child(tr(s));
-        let mut seg = div().flex().p(px(3.)).gap(px(2.)).rounded(px(11.)).bg(t.field);
+        let mut seg = div().flex().p(px(3.)).gap(px(2.)).rounded(px(16.)).bg(t.field);
         for (i, (_, name)) in PROTOCOLS.iter().enumerate() {
             let on = self.prefs.protocol == i;
             seg = seg.child(
@@ -810,7 +826,7 @@ impl VouyApp {
                     .overflow_hidden()
                     .bg(th.canvas)
                     .flex()
-                    .child(div().w(px(30.)).h_full().bg(th.sidebar).flex().flex_col().gap(px(4.)).p(px(6.)).child(div().h(px(3.)).rounded(px(2.)).bg(th.faint)).child(div().h(px(3.)).rounded(px(2.)).bg(th.faint)))
+                    .child(div().w(px(30.)).h_full().rounded_l(px(9.)).bg(th.sidebar).flex().flex_col().gap(px(4.)).p(px(6.)).child(div().h(px(3.)).rounded(px(2.)).bg(th.faint)).child(div().h(px(3.)).rounded(px(2.)).bg(th.faint)))
                     .child(
                         div()
                             .flex_1()
@@ -990,6 +1006,30 @@ impl VouyApp {
             ],
             cx,
         ));
+        let selected = crate::companion::selected();
+        let switch = toggle("enable-companion", selected.is_some(), cx).on_click(cx.listener(move |_,_,_,cx|{
+            let _ = crate::db::set_pref("companion_alpha", serde_json::json!(selected.is_none()));
+            cx.notify();
+        }));
+        let mut rows = vec![self.icon_row("user",tr("Show characters"), Some(tr("Enable the companion and Crew avatars")), Some("Alpha"), switch.into_any_element(), cx).into_any_element()];
+        if let Some(current) = selected {
+            let glasses=crate::db::pref("companion_glasses").and_then(|v|v.as_bool()).unwrap_or(false);
+            rows.push(self.icon_row("round-glasses",tr("Round glasses"),None,None,toggle("glasses",glasses,cx).on_click(cx.listener(move |_,_,_,cx|{
+                let _=crate::db::set_pref("companion_glasses",serde_json::json!(!glasses));
+                cx.notify();
+            })).into_any_element(),cx).into_any_element());
+            rows.push(div().py(px(12.)).flex().flex_wrap().gap(px(6.)).children(crate::pip::NAMES.iter().enumerate().map(|(idx,&name)| {
+                div().id(("companion-option",idx)).w(px(66.)).py(px(5.)).flex().flex_col().items_center().rounded(px(10.)).cursor_pointer()
+                    .when(idx == current,|d|d.bg(t.selected)).when(idx != current,|d|d.hover(|s|s.bg(t.hover)))
+                    .child(gpui::img(SharedString::from(format!("companion/happy{idx}.png"))).size(px(54.)))
+                    .child(div().text_size(px(11.)).text_color(t.text).child(name))
+                    .on_click(cx.listener(move|_,_,_,cx|{
+                        let _=crate::db::set_pref("companion_style",serde_json::json!(idx));
+                        cx.notify();
+                    }))
+            })).into_any_element());
+        }
+        out.push(self.group("Alpha testing", rows, cx));
         out.push(self.group(
             "Colors",
             vec![self.color_row("accent", "Main color", accent, cx), self.color_row("bg", "Background", bg, cx), self.color_row("text", "Text", text, cx)],
@@ -1014,24 +1054,34 @@ impl VouyApp {
         ));
         let rounded = crate::theme::rounded_canvas();
         let dither = crate::theme::dither_backdrop();
-        let wave = crate::theme::backdrop_shimmer();
         let blur = crate::theme::blur();
+        let show_title = crate::theme::show_task_title();
         out.push(self.group(
             "Window",
             vec![
+                self.row(tr("Show new task title"), Some(tr("What shall we work on?")), toggle("task-title", show_title, cx).on_click(cx.listener(move |_, _, _, cx| {
+                    let _ = crate::db::set_pref("show_task_title", serde_json::json!(!show_title));
+                    cx.notify();
+                })).into_any_element(), cx).into_any_element(),
+                self.row(tr("Use my name"), Some(tr("Occasionally greet me by my local account name when memory is on")),
+                    toggle("greeting-name", crate::theme::use_account_name(), cx).on_click(cx.listener(|_,_,_,cx|{
+                        let _=crate::db::set_pref("use_account_name",serde_json::json!(!crate::theme::use_account_name()));
+                        cx.notify();
+                    })).into_any_element(),cx).into_any_element(),
                 self.row(tr("Rounded canvas"), Some(tr("Frame pages inside a soft rounded canvas")), toggle("rounded-canvas", rounded, cx).on_click(cx.listener(move |_, _, _, cx| {
                     let _ = crate::db::set_pref("rounded_canvas", serde_json::json!(!rounded));
                     cx.notify();
                 })).into_any_element(), cx).into_any_element(),
-                self.row(tr("Dithered backdrop"), Some(tr("Soft monochrome halftone scenes behind the home screen")), toggle("dither-bg", dither, cx).on_click(cx.listener(move |_, _, _, cx| {
+                self.row(tr("ASCII horizon"), Some(tr("Move the pointer over the letters or click for a ripple")), toggle("dither-bg", dither, cx).on_click(cx.listener(move |_, _, _, cx| {
                     let _ = crate::db::set_pref("dither_backdrop", serde_json::json!(!dither));
                     cx.notify();
                 })).into_any_element(), cx).into_any_element(),
-                self.row(tr("Backdrop wave shimmer"), Some(tr("Gentle left-to-right monochrome wave across the backdrop")), toggle("dither-wave", wave, cx).on_click(cx.listener(move |_, _, _, cx| {
-                    let _ = crate::db::set_pref("backdrop_shimmer", serde_json::json!(!wave));
-                    cx.notify();
-                })).into_any_element(), cx).into_any_element(),
-                self.row(tr("See-through sidebar"), Some(tr("Off by default for pure solid colors")), toggle("blur", blur, cx).on_click(cx.listener(move |_, _, window, cx| {
+                self.row(tr("Horizon motion"), Some(tr("Let the characters shimmer and react to your pointer")),
+                    toggle("idle-pixel", crate::theme::idle_pixel(), cx).on_click(cx.listener(|_,_,_,cx|{
+                        let _=crate::db::set_pref("idle_pixel",serde_json::json!(!crate::theme::idle_pixel()));
+                        cx.notify();
+                    })).into_any_element(),cx).into_any_element(),
+                self.row(tr("See-through sidebar"), Some(tr("Let the desktop show through the sidebar")), toggle("blur", blur, cx).on_click(cx.listener(move |_, _, window, cx| {
                     let _ = crate::db::set_pref("blur", serde_json::json!(!blur));
                     window.set_background_appearance(if blur { if cfg!(target_os = "linux") { gpui::WindowBackgroundAppearance::Transparent } else { gpui::WindowBackgroundAppearance::Opaque } } else { gpui::WindowBackgroundAppearance::Blurred });
                     crate::theme::Theme::refresh(cx);
@@ -1047,15 +1097,11 @@ impl VouyApp {
                 .gap(px(10.))
                 .child(button("appearance-reset", tr("Reset appearance"), false, cx).on_click(cx.listener(|this, _, window, cx| {
                     this.prefs.color_target = None;
-                    window.set_background_appearance(if cfg!(target_os = "linux") {
-                        gpui::WindowBackgroundAppearance::Transparent
-                    } else {
-                        gpui::WindowBackgroundAppearance::Opaque
-                    });
+                    window.set_background_appearance(gpui::WindowBackgroundAppearance::Blurred);
                     crate::theme::reset(cx);
                     cx.notify();
                 })))
-                .child(div().text_size(px(12.5)).text_color(t.faint).child(tr("Back to Graphite, no background picture, solid sidebar")))
+                .child(div().text_size(px(12.5)).text_color(t.faint).child(tr("Restore default colors and sidebar, and turn characters off")))
                 .into_any_element(),
         );
         out
@@ -1127,29 +1173,16 @@ impl VouyApp {
 
     fn page_general(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
-        let mut out = vec![self.heading("General", "How Vouy runs on this machine.", cx)];
+        let mut out = vec![self.heading("General", "Choose how you write, work and get notified.", cx)];
         let picker = self.language_picker(cx);
-        let current = crate::theme::Theme::pref();
-        let mut seg = div().flex().p(px(3.)).gap(px(2.)).rounded(px(10.)).bg(t.hover);
-        for (key, label) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
-            let on = current == key;
-            seg = seg.child(
-                div()
-                    .id(SharedString::from(format!("theme-{key}")))
-                    .h(px(24.))
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .text_size(px(12.5))
-                    .text_color(if on { t.text } else { t.muted })
-                    .when(on, |d| d.bg(t.selected))
-                    .hover(|s| s.text_color(t.text))
-                    .child(tr(label))
-                    .on_click(cx.listener(move |_, _, _, cx| crate::theme::Theme::apply(key, cx))),
-            );
-        }
+        let compact=crate::config::compact_composer();
+        out.push(self.group("Writing",vec![
+            self.icon_row("composer-mini",tr("Compact composer"),Some(tr("Use a single row in new tasks and chats. Shift+Enter expands it.")),Some("Beta"),
+                toggle("beta-composer",compact,cx).on_click(cx.listener(move |_,_,_,cx|{
+                    let _=crate::db::set_pref("compact_composer",serde_json::json!(!compact));
+                    cx.notify();
+                })).into_any_element(),cx).into_any_element()
+        ],cx));
         let current_font = crate::db::pref("reply_font").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "geist".into());
         let mut font_seg = div().flex().p(px(3.)).gap(px(2.)).rounded(px(10.)).bg(t.hover);
         for (key, label) in crate::markdown::REPLY_FONTS {
@@ -1175,18 +1208,17 @@ impl VouyApp {
                     })),
             );
         }
-        let _ = seg;
         out.push(self.group("App", vec![self.row(tr("Reply font"), None, font_seg.into_any_element(), cx).into_any_element(), self.row(tr("Language"), Some(tr("Menus, messages and the agent")), picker, cx).into_any_element()], cx));
         let crew_beta = config::crew_beta_enabled();
         let glide_beta = config::glide_beta_enabled();
         out.push(self.group(
-            "Beta",
+            "Features",
             vec![
                 self.icon_row(
                     "crew",
                     tr("Crew"),
                     Some(tr("Dedicated AI teammates with custom roles, looks, and memory")),
-                    Some("Beta"),
+                    None,
                     toggle("beta-crew", crew_beta, cx)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let next = !crew_beta;
@@ -1204,7 +1236,7 @@ impl VouyApp {
                 self.icon_row(
                     "glide",
                     tr("Glide"),
-                    Some(tr("Floating Liquid Glass live voice and screen copilot")),
+                    Some(tr("Talk with Vouy while sharing your screen")),
                     Some("Beta"),
                     toggle("beta-glide", glide_beta, cx)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1272,7 +1304,7 @@ impl VouyApp {
             },
             {
                 let rm = crate::config::reduced_motion_enabled();
-                self.row(tr("Reduced motion"), Some(tr("Disable Ultracode spectrum animations and motion effects")), toggle("reduced-motion", rm, cx).on_click(cx.listener(move |_, _, _, cx| {
+                self.row(tr("Reduced motion"), Some(tr("Pause automatic character motion and reduce transitions")), toggle("reduced-motion", rm, cx).on_click(cx.listener(move |_, _, _, cx| {
                     crate::config::set_reduced_motion_enabled(!rm);
                     cx.notify();
                 })).into_any_element(), cx).into_any_element()
@@ -1757,6 +1789,15 @@ impl VouyApp {
     fn page_about(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
         let changelog: &[(&str, &str)] = &[
+            ("0.1.16", "Characters are now opt-in under Alpha testing. New privacy, motion and Crew controls."),
+            ("0.1.15", "Round glasses, upright naps and clearer sidebar labels."),
+            ("0.1.14", "Circular context usage, an animated effort slider and an optional new task title."),
+            ("0.1.13", "Softer companion lighting, friendlier expressions and project-specific ideas."),
+            ("0.1.12", "Larger companions, calmer idle motion and new sleep and sneeze reactions."),
+            ("0.1.11", "Rounded inputs, a smaller effort slider below the model list and a simpler welcome screen."),
+            ("0.1.10", "A more compact composer, simpler menus, optional companions and run budgets."),
+            ("0.1.9", "Interactive 3D companion, compact composer beta and model-specific effort controls."),
+            ("0.1.8", "Shared Crew history, queued messages and local project recovery."),
             ("0.1.7", "Image previews and click-to-load video players in AI replies, plus clearer links and a softer desktop overlay."),
             ("0.1.6", "Smoother typing, a borderless composer, and compact sidebar rows with full titles on hover."),
             ("0.1.5", "Linux desktop control hides the system pointer briefly on X11. On Wayland, a blue marker replaces the duplicate arrow."),
@@ -1911,7 +1952,7 @@ impl VouyApp {
                 .flex_col()
                 .gap(px(4.))
                 .child(div().text_size(px(12.)).text_color(t.muted).child(label))
-                .child(div().text_size(px(24.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text).child(value))
+                .child(div().text_size(px(24.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(value))
                 .child(div().text_size(px(12.5)).text_color(t.soft).child(sub))
         };
         out.push(
@@ -1948,7 +1989,7 @@ impl VouyApp {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text).child(tr("Activity")))
+                    .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(tr("Activity")))
                     .child(cols)
                     .into_any_element(),
             );
@@ -2020,7 +2061,28 @@ impl VouyApp {
         let team = config::agent_team_enabled();
         let persist = config::persistent_mode_enabled();
         let comp = config::computer_use_enabled();
-        let mut out = vec![self.heading("Agent & Runtime", "Autonomous execution, compaction, and multi-model Currents.", cx)];
+        let mut out = vec![self.heading("Agent & Runtime", "Choose how much work a turn can do and which tools it can use.", cx)];
+        let budget = crate::db::pref("run_budget").unwrap_or_else(||serde_json::json!("standard"));
+        let mut limits = div().flex().gap(px(3.)).rounded(px(10.)).bg(t.selected).p(px(3.));
+        for (key,label) in [("quick","Quick"),("focused","Focused"),("standard","Standard")] {
+            limits=limits.child(div().id(key).px(px(9.)).py(px(5.)).rounded(px(7.)).text_size(px(12.))
+                .text_color(t.soft).cursor_pointer().when(budget==key,|d|d.bg(t.canvas).text_color(t.text))
+                .hover(|d|d.text_color(t.text))
+                .on_click(cx.listener(move|this,_,_,cx|{
+                    let res=crate::db::set_pref("run_budget",serde_json::json!(key));
+                    this.done(res,"Run budget saved. Restart Vouy to apply it to all chats.",false,cx);
+                })).child(tr(label)));
+        }
+        let detail=match budget.as_str(){
+            Some("quick")=>"6 steps and 32k estimated input tokens per turn.",
+            Some("focused")=>"16 steps and 128k estimated input tokens per turn.",
+            _=>"24 steps per turn. No input token limit.",
+        };
+        out.push(self.group("Run budget",vec![
+            self.row(tr("Agent limits"),Some(tr(detail)),limits.into_any_element(),cx).into_any_element(),
+            div().py(px(10.)).text_size(px(12.)).text_color(t.muted)
+                .child(tr("Estimates include repeated input. Output, compaction and separate agents can add cost. Restart after changing limits.")).into_any_element()
+        ],cx));
         out.push(self.group(
             "Autonomy & Speed",
             vec![
@@ -2078,19 +2140,9 @@ impl VouyApp {
             );
         }
 
-        let effort_slider_block = div()
-            .py(px(10.))
-            .child(
-                div()
-                    .w(px(268.))
-                    .max_w_full()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(t.line_strong)
-                    .bg(t.menu)
-                    .child(self.effort_slider.clone()),
-            );
-        out.push(self.group("Reasoning & effort", vec![effort_slider_block.into_any_element()], cx));
+        if let Some(chip) = self.config_chip("thought_level", cx) {
+            out.push(self.group("Reasoning & effort", vec![chip], cx));
+        }
 
         let img_model = crate::multimodal::configured_image_model();
         let mut img_seg = div().flex().flex_wrap().p(px(3.)).gap(px(2.)).rounded(px(10.)).bg(t.selected);
@@ -2366,8 +2418,31 @@ impl VouyApp {
         out
     }
 
+    fn start_import(&mut self, source: Option<crate::import::Source>, cx: &mut Context<Self>) {
+        if self.prefs.importing { return; }
+        self.prefs.importing = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                let result = source.map_or_else(crate::import::import_all, crate::import::import_source);
+                (result, crate::threads::load())
+            }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.prefs.importing = false;
+                app.projects = result.1;
+                match result.0 {
+                    Ok(r) => app.done(Ok(()), &format!("Imported {} sessions and {} projects.", r.imported_sessions, r.imported_projects), false, cx),
+                    Err(e) => app.done(Err(e), "", false, cx),
+                }
+            });
+        }).detach();
+    }
+
     fn page_import(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let scans = crate::import::scan_all();
+        if self.prefs.importing {
+            return vec![crate::ui::working_indicator("import-progress", tr("Reading chat history"), cx).into_any_element()];
+        }
+        let scans = self.prefs.scans.clone().unwrap_or_default();
         let total_sessions: usize = scans.iter().map(|s| s.sessions).sum();
         let total_projects: usize = scans.iter().map(|s| s.projects).sum();
         let mut out = vec![self.heading(
@@ -2387,14 +2462,7 @@ impl VouyApp {
                     tr("Import everything"),
                     Some(summary),
                     button("imp-all", tr("Import all"), total_sessions > 0 || total_projects > 0, cx)
-                        .on_click(cx.listener(|this, _, _, cx| match crate::import::import_all() {
-                            Ok(r) => {
-                                this.projects = crate::threads::load();
-                                let msg = format!("Imported {} session(s) and {} project(s).", r.imported_sessions, r.imported_projects);
-                                this.done(Ok(()), &msg, false, cx);
-                            }
-                            Err(e) => this.done(Err(e), "", false, cx),
-                        }))
+                        .on_click(cx.listener(|this, _, _, cx| this.start_import(None, cx)))
                         .into_any_element(),
                     cx,
                 )
@@ -2416,19 +2484,7 @@ impl VouyApp {
                         scan.label.clone(),
                         Some(detail),
                         button(SharedString::from(format!("imp-{}", scan.id)), tr("Import"), false, cx)
-                            .on_click(cx.listener(move |this, _, _, cx| match crate::import::import_source(src) {
-                                Ok(r) => {
-                                    this.projects = crate::threads::load();
-                                    let msg = format!(
-                                        "Imported from {}: {} session(s), {} project(s).",
-                                        src.label(),
-                                        r.imported_sessions,
-                                        r.imported_projects
-                                    );
-                                    this.done(Ok(()), &msg, false, cx);
-                                }
-                                Err(e) => this.done(Err(e), "", false, cx),
-                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| this.start_import(Some(src), cx)))
                             .into_any_element(),
                         cx,
                     )

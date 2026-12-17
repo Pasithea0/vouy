@@ -7,11 +7,65 @@ use crate::threads;
 use crate::ui::{icon, icon_button, spinner};
 use crate::view_settings::Section;
 
+struct FadingRow(gpui::Stateful<gpui::Div>);
+
+
+impl gpui::Element for FadingRow {
+    type RequestLayoutState = <gpui::Stateful<gpui::Div> as gpui::Element>::RequestLayoutState;
+    type PrepaintState = <gpui::Stateful<gpui::Div> as gpui::Element>::PrepaintState;
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        gpui::Element::id(&self.0)
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        self.0.source_location()
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        self.0.request_layout(id, inspector, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> Self::PrepaintState {
+        self.0.prepaint(id, inspector, bounds, layout, window, cx)
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        state: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        let distance = f32::from(window.content_mask().bounds.bottom() - bounds.center().y);
+        let t = (distance / 44.).clamp(0., 1.);
+        self.0.style().opacity = Some(t * t * (3. - 2. * t));
+        self.0
+            .paint(id, inspector, bounds, layout, state, window, cx);
+    }
+}
+
 struct ThreadTitleTooltip(String);
 
 impl gpui::Render for ThreadTitleTooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = *Theme::get(cx);
+        let t = crate::theme::sidebar_palette(cx);
         div().max_w(px(360.)).px(px(10.)).py(px(6.)).rounded(px(7.)).bg(t.menu).shadow_md()
             .text_size(px(13.)).text_color(t.text).child(self.0.clone())
     }
@@ -19,7 +73,7 @@ impl gpui::Render for ThreadTitleTooltip {
 
 impl VouyApp {
     pub(crate) fn nav_row(&self, id: &'static str, ic: &'static str, label: String, key: Option<&'static str>, active: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let t = *Theme::get(cx);
+        let t = crate::theme::sidebar_palette(cx);
         let group = SharedString::from(format!("nav-{id}"));
         div()
             .id(id)
@@ -39,7 +93,7 @@ impl VouyApp {
     }
 
     fn render_threads(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let t = *Theme::get(cx);
+        let t = crate::theme::sidebar_palette(cx);
         let query = if self.searching { self.search.read(cx).text().to_lowercase() } else { String::new() };
         let mut list = div().flex().flex_col().px(px(8.)).pb(px(16.));
         for p in &self.projects {
@@ -55,7 +109,7 @@ impl VouyApp {
             let open = !query.is_empty() || !self.collapsed.contains(&p.path);
             let group = SharedString::from(format!("proj-{}", p.path));
             let (path, path2) = (p.path.clone(), p.path.clone());
-            list = list.child(
+            list = list.child(FadingRow(
                 div()
                     .id(SharedString::from(format!("p-{}", p.path)))
                     .group(group.clone())
@@ -109,7 +163,7 @@ impl VouyApp {
                         }
                         cx.notify();
                     })),
-            );
+            ));
             if !open {
                 continue;
             }
@@ -122,7 +176,7 @@ impl VouyApp {
                 let hover_id = th.id.clone();
                 let confirm = self.menu.as_deref() == Some(format!("del:{}", th.id).as_str());
                 let show_actions = confirm || self.hover_thread.as_deref() == Some(th.id.as_str());
-                list = list.child(
+                list = list.child(FadingRow(
                     div()
                         .id(SharedString::from(format!("t-{}", th.id)))
                         .h(px(30.))
@@ -214,11 +268,11 @@ impl VouyApp {
                             div().text_size(px(11.5)).text_color(t.faint).child(threads::ago(th.updated)).into_any_element()
                         })
                         .on_click(cx.listener(move |this, _, _, cx| this.open(&thread, cx))),
-                );
+                ));
             }
             if matches.len() > limit {
                 let path = p.path.clone();
-                list = list.child(
+                list = list.child(FadingRow(
                     div()
                         .id(SharedString::from(format!("more-{}", p.path)))
                         .h(px(28.))
@@ -234,13 +288,13 @@ impl VouyApp {
                             this.expanded.insert(path.clone());
                             cx.notify();
                         })),
-                );
+                ));
             }
         }
         if query.is_empty() && (!self.archived.is_empty() || self.show_archived) {
             let n = self.archived.len();
             let showing = self.show_archived;
-            list = list.child(
+            list = list.child(FadingRow(
                 div()
                     .id("show-archived")
                     .mt(px(10.))
@@ -260,14 +314,14 @@ impl VouyApp {
                         this.show_archived = !this.show_archived;
                         cx.notify();
                     })),
-            );
+            ));
         }
         list
     }
 
     fn render_settings_nav(&self, cx: &mut Context<Self>) -> gpui::Div {
         use crate::view_extensions::Tab;
-        let t = *Theme::get(cx);
+        let t = crate::theme::sidebar_palette(cx);
         let section = self.prefs.section;
         let ext = self.ext.open;
         let tab = self.ext.tab;
@@ -315,8 +369,8 @@ impl VouyApp {
         let prefs_items = [
             (Section::General, "s-general", "s-general", "General"),
             (Section::Appearance, "s-appearance", "s-appearance", "Appearance"),
-            (Section::Memory, "s-memory", "book", "Memory"),
-            (Section::Import, "s-import", "download", "Import"),
+            (Section::Memory, "s-memory", "mem-leaf", "Memory"),
+            (Section::Import, "s-import", "import-stack", "Import"),
             (Section::Shortcuts, "s-shortcuts", "s-shortcuts", "Shortcuts"),
         ];
         if prefs_items.iter().any(|(_, _, _, l)| matches(l)) {
@@ -329,7 +383,7 @@ impl VouyApp {
         }
         let intel_items = [
             (Section::Providers, "s-providers", "s-providers", "Providers", None),
-            (Section::Runtime, "s-runtime", "settings", "Agent & Runtime", Some("Beta")),
+            (Section::Runtime, "s-runtime", "run-node", "Agent & Runtime", Some("Beta")),
             (Section::Usage, "s-usage", "s-usage", "Usage", None),
         ];
         if intel_items.iter().any(|(_, _, _, l, _)| matches(l)) {
@@ -342,11 +396,11 @@ impl VouyApp {
             }
         }
         let ext_items = [
-            (Tab::Connectors, "s-ext-c", "s-connectors", "Connectors"),
-            (Tab::Servers, "s-ext-m", "link", "MCP servers"),
-            (Tab::Skills, "s-ext-s", "book", "Skills"),
-            (Tab::Agents, "s-ext-a", "s-agents", "Subagents and rules"),
-            (Tab::Plugins, "s-ext-p", "s-plugins", "Plugins"),
+            (Tab::Connectors, "s-ext-c", "ext-join", "Connectors"),
+            (Tab::Servers, "s-ext-m", "ext-server", "MCP servers"),
+            (Tab::Skills, "s-ext-s", "ext-skills", "Skills"),
+            (Tab::Agents, "s-ext-a", "ext-agents", "Subagents and rules"),
+            (Tab::Plugins, "s-ext-p", "ext-addons", "Plugins"),
         ];
         if ext_items.iter().any(|(_, _, _, l)| matches(l)) {
             nav = nav.child(title("Extensions"));
@@ -363,7 +417,7 @@ impl VouyApp {
     }
 
     pub fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = *Theme::get(cx);
+        let t = crate::theme::sidebar_palette(cx);
         let body = if self.settings_open {
             div().flex_1().child(self.render_settings_nav(cx)).into_any_element()
         } else if self.crew.open {
@@ -471,7 +525,8 @@ impl VouyApp {
                                 }))
                         }),
                 )
-                .child(div().id("threads").flex_1().min_h_0().overflow_y_scroll().when(!self.projects_hidden, |d| d.child(self.render_threads(cx))))
+                .child(div().id("threads").flex_1().min_h_0().overflow_y_scroll()
+                    .when(!self.projects_hidden, |d| d.child(div().pb(px(30.)).child(self.render_threads(cx)))))
                 .child(
                     div()
                         .p(px(8.))
@@ -498,9 +553,12 @@ impl VouyApp {
                                             .items_center()
                                             .justify_center()
                                             .cursor_pointer()
-                                            .when(self.glide.open || self.glide.hud_open, |d| d.bg(t.selected))
-                                            .hover(|s| s.bg(t.hover))
-                                            .child(icon("glide", 18., if self.glide.open || self.glide.hud_open { t.text } else { t.soft }))
+                                            .when(!(self.glide.open || self.glide.hud_open), |d| d.hover(|s| s.bg(t.hover)))
+                                            .child(if self.glide.open || self.glide.hud_open {
+                                                icon("glide-filled", 18., t.text)
+                                            } else {
+                                                icon("glide", 18., t.soft)
+                                            })
                                             .on_click(cx.listener(|this, _, _, cx| this.open_glide(cx))),
                                     )
                                 }),
@@ -523,7 +581,7 @@ impl VouyApp {
                     .items_center()
                     .px(px(10.))
                     .map(crate::ui::window_drag)
-                    .when(!cfg!(target_os = "macos"), |d| d.child(div().pl(px(6.)).child(crate::ui::wordmark(13., t.text))))
+                    .when(cfg!(target_os = "linux"), |d| d.child(div().pl(px(6.)).child(crate::ui::wordmark(13., t.text))))
                     .child(div().flex_1())
                     .child(self.nav_arrows(cx))
                     .when(self.crew.open, |d| {
@@ -533,7 +591,7 @@ impl VouyApp {
                             cx.notify();
                         })))
                     })
-                    .child(icon_button("collapse", "sidebar", 19., cx, cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))),
+                    .child(icon_button("collapse", "sidebar", 20., cx, cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))),
             )
             .child(body)
     }
@@ -544,8 +602,8 @@ impl VouyApp {
             .flex()
             .items_center()
             .mr(px(2.))
-            .child(icon_button("nav-back", "arrow-left", 19., cx, cx.listener(|this, _, _, cx| this.go_back(cx))).when(!back, |d| d.opacity(0.35)))
-            .child(icon_button("nav-fwd", "arrow-right", 19., cx, cx.listener(|this, _, _, cx| this.go_forward(cx))).when(!fwd, |d| d.opacity(0.35)))
+            .child(icon_button("nav-back", "arrow-left", 20., cx, cx.listener(|this, _, _, cx| this.go_back(cx))).when(!back, |d| d.opacity(0.35)))
+            .child(icon_button("nav-fwd", "arrow-right", 20., cx, cx.listener(|this, _, _, cx| this.go_forward(cx))).when(!fwd, |d| d.opacity(0.35)))
     }
 
     fn project_style_menu(&self, path: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -679,7 +737,7 @@ impl VouyApp {
         let total_files = edit_count.max(self.git_changes.len());
         let has_preview = self.session().and_then(|s| s.detect_preview_url()).is_some();
         let rounded = crate::theme::rounded_canvas();
-        let top_h = if rounded { 38. } else { 50. };
+        let top_h = if cfg!(any(target_os = "macos", windows)) { 52. } else if rounded { 38. } else { 50. };
         let in_special_view = self.settings_open || self.tides.open || self.crew.open || self.glide.open;
         let show_thread = !in_special_view && !self.is_empty_thread();
         let task_running = show_thread && self.session().is_some_and(|s| s.running);
@@ -695,8 +753,8 @@ impl VouyApp {
                 let left_pad = if cfg!(target_os = "macos") { if rounded { 88. } else { 94. } } else { 12. };
                 d.pl(px(left_pad))
                     .gap(px(4.))
-                    .child(icon_button("expand", "sidebar", 17., cx, cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))))
-                    .child(icon_button("new2", "compose", 17., cx, cx.listener(|this, _, _, cx| this.new_thread(cx))))
+                    .child(icon_button("expand", "sidebar", 18., cx, cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))))
+                    .child(icon_button("new2", "compose", 18., cx, cx.listener(|this, _, _, cx| this.new_thread(cx))))
                     .child(self.nav_arrows(cx))
             })
             .when(show_thread, |d| {
@@ -758,7 +816,7 @@ impl VouyApp {
                         .on_click(cx.listener(|this, _, _, cx| this.open_preview(None, cx))),
                 )
             })
-            .when(!self.settings_open && total_files > 0, |d| {
+            .when(!in_special_view && !self.projects.is_empty() && total_files > 0, |d| {
                 d.child(
                     div()
                         .id("tb-changes")
@@ -798,9 +856,9 @@ impl VouyApp {
                 )
             })
             .when(!self.settings_open, |d| {
-                d.child(icon_button("tb-panel", "panel", 18., cx, cx.listener(|this, _, _, cx| this.toggle_right_panel(cx))))
+                d.child(icon_button("tb-panel", "panel", 19., cx, cx.listener(|this, _, _, cx| this.toggle_right_panel(cx))))
             })
-            .when(!cfg!(target_os = "macos") && !self.right_panel, |d| d.pr(px(if cfg!(target_os = "windows") { 128. } else { 100. })))
+            .when(!cfg!(target_os = "macos") && !self.right_panel, |d| d.pr(px(if cfg!(target_os = "windows") { 136. } else { 100. })))
     }
 
     pub fn window_controls(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {

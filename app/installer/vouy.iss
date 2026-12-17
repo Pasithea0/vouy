@@ -1,6 +1,6 @@
 [Setup]
 AppName=Vouy
-AppVersion=0.1.2
+AppVersion=0.1.18
 AppPublisher=Woozlit
 DefaultDirName={autopf}\Vouy
 DefaultGroupName=Vouy
@@ -18,6 +18,9 @@ PrivilegesRequired=lowest
 UninstallDisplayIcon={app}\Vouy.exe
 
 [Files]
+Source: "..\..\LICENSE"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\..\LICENSES\*.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\assets\licenses\*.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\target\release\vouy-app.exe"; DestDir: "{app}"; DestName: "Vouy.exe"; Flags: ignoreversion
 
 [Icons]

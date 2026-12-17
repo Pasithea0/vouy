@@ -172,7 +172,6 @@ fn render_image(mut rgba: image::RgbaImage) -> Arc<RenderImage> {
 fn fetch_image(source: Source) -> Result<Arc<RenderImage>, &'static str> {
     let Source::Remote(url) = source else { return Err("Image unavailable"); };
     const MAX_BYTES: usize = 12 * 1024 * 1024;
-    // Only fetch on explicit click; allow HTTP(S) redirects and bound time and size.
     let download = crate::engine::silent_cmd("curl")
         .args(["-q", "--globoff", "-fsSL", "--max-redirs", "4", "--max-time", "20", "--max-filesize", "12582912",
             "--proto", "=http,https", "--proto-redir", "=http,https", "--", &url])

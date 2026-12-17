@@ -45,6 +45,7 @@ fn collect_targets(requested: &[String], max_count: usize) -> Vec<Target> {
     let settings = read_json(dir.join("settings.json"));
     let keys = read_json(dir.join("keys.json"));
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let Some(providers) = settings["providers"].as_object() else { return out };
     for (name, p) in providers {
         if out.len() >= max_count {
@@ -72,6 +73,7 @@ fn collect_targets(requested: &[String], max_count: usize) -> Vec<Target> {
         if needs_key && key.as_deref().unwrap_or("").is_empty() {
             continue;
         }
+        if !seen.insert((base_url.trim_end_matches('/'), model.clone())) { continue; }
         let protocol = detect_protocol(name, base_url, p["protocol"].as_str());
         out.push(Target {
             label: format!("{name}/{model}"),
@@ -167,6 +169,9 @@ fn query_one(t: &Target, prompt: &str) -> Value {
                         .unwrap_or("")
                         .to_string(),
                 };
+                if text.trim().is_empty() {
+                    return json!({"model": t.label, "ok": false, "error": "Provider returned no text"});
+                }
                 json!({"model": t.label, "ok": true, "answer": text.trim()})
             }
             Err(e) => json!({"model": t.label, "ok": false, "error": e.to_string()}),
@@ -176,11 +181,16 @@ fn query_one(t: &Target, prompt: &str) -> Value {
     }
 }
 
+fn consultation_limit(models: &[String]) -> usize {
+    models.iter().map(|m|m.trim().to_ascii_lowercase()).filter(|m|!m.is_empty())
+        .collect::<std::collections::HashSet<_>>().len().clamp(1, 3)
+}
+
 fn is_trivial_greeting(prompt: &str) -> bool {
     let norm: String = prompt
         .trim()
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || c.is_ascii_whitespace())
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
         .collect::<String>()
         .to_ascii_lowercase();
     matches!(
@@ -193,87 +203,20 @@ pub fn quick_title(prompt: &str) -> Option<String> {
     if is_trivial_greeting(prompt) {
         return Some("Quick chat".into());
     }
-    let settings = read_json(crate::config::dir().join("settings.json"));
-    let active = settings["defaultProvider"].as_str().or_else(|| settings["provider"].as_str()).unwrap_or("").to_string();
-    let mut targets = if active.is_empty() { vec![] } else { collect_targets(std::slice::from_ref(&active), 1) };
-    if targets.is_empty() {
-        targets = collect_targets(&[], 1);
-    }
-    let clipped: String = prompt.chars().take(400).collect();
-    if let Some(t) = targets.first() {
-        let sys = "Write a sharp 2 to 5 word title for this coding/workspace task. Output ONLY the title with no quotes, markdown, or trailing punctuation.";
-        let mut cmd = crate::engine::silent_cmd("curl");
-        cmd.args(["-sS", "--max-time", "5", "-X", "POST", "-H", "Content-Type: application/json"]);
-        let (url, body) = match t.protocol {
-            Protocol::AnthropicMessages => {
-                let url = if t.base_url.ends_with("/messages") {
-                    t.base_url.clone()
-                } else if t.base_url.ends_with("/v1") {
-                    format!("{}/messages", t.base_url)
-                } else {
-                    format!("{}/v1/messages", t.base_url)
-                };
-                if let Some(k) = t.key.as_deref().filter(|k| !k.is_empty()) {
-                    cmd.args(["-H", &format!("x-api-key: {k}"), "-H", "anthropic-version: 2023-06-01"]);
-                }
-                (url, json!({"model": t.model, "max_tokens": 24, "system": sys, "messages": [{"role": "user", "content": clipped}]}).to_string())
-            }
-            Protocol::Gemini => {
-                let key = t.key.as_deref().unwrap_or("");
-                let url = format!("{}/models/{}:generateContent?key={key}", t.base_url, t.model);
-                (url, json!({"contents": [{"parts": [{"text": format!("{sys}\n\n{clipped}")}]}], "generationConfig": {"maxOutputTokens": 24}}).to_string())
-            }
-            Protocol::OpenAiChat => {
-                let url = if t.base_url.ends_with("/chat/completions") {
-                    t.base_url.clone()
-                } else {
-                    format!("{}/chat/completions", t.base_url)
-                };
-                if let Some(k) = t.key.as_deref().filter(|k| !k.is_empty()) {
-                    cmd.args(["-H", &format!("Authorization: Bearer {k}")]);
-                }
-                (url, json!({"model": t.model, "messages": [{"role": "system", "content": sys}, {"role": "user", "content": clipped}], "max_tokens": 24, "think": false}).to_string())
-            }
-        };
-        cmd.args(["-d", &body, &url]);
-        if let Ok(out) = cmd.output()
-            && out.status.success()
-            && let Ok(v) = serde_json::from_slice::<Value>(&out.stdout)
-        {
-            let raw = match t.protocol {
-                Protocol::AnthropicMessages => v["content"][0]["text"].as_str(),
-                Protocol::Gemini => v["candidates"][0]["content"]["parts"][0]["text"].as_str(),
-                Protocol::OpenAiChat => v["choices"][0]["message"]["content"].as_str(),
-            };
-            if let Some(raw) = raw
-                && let Some(clean) = sanitize_title(raw)
-            {
-                return Some(clean);
-            }
-        }
-    }
-    // Derive crisp local title cleanly instead of burning a slow CLI `vouy ask` call.
-    Some(crate::greet::short_title(&clipped))
-}
-
-fn sanitize_title(raw: &str) -> Option<String> {
-    let clean = raw
-        .lines()
-        .find(|l| !l.trim().is_empty())?
-        .trim()
-        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '#' | '.'))
-        .trim();
-    if clean.len() < 2 || clean.len() > 48 {
-        return None;
-    }
-    Some(clean.to_string())
+    Some(crate::greet::short_title(prompt))
 }
 
 pub fn ask(prompt: &str, models: &[String]) -> String {
     if !crate::config::agent_team_enabled() {
         return "Agent Team is turned off in Settings -> Agent & Runtime.".into();
     }
-    let targets = collect_targets(models, 4);
+    if prompt.trim().is_empty() || is_trivial_greeting(prompt) {
+        return "No consultation needed. Reply directly.".into();
+    }
+    if prompt.chars().count() > 8000 {
+        return "Send a focused question under 8,000 characters with only the relevant evidence.".into();
+    }
+    let targets = collect_targets(models, consultation_limit(models));
     if targets.is_empty() {
         return "No configured AI models are available for Agent Team. Add providers in Settings -> Providers.".into();
     }
@@ -307,4 +250,12 @@ mod tests {
         assert_eq!(quick_title("hi").as_deref(), Some("Quick chat"));
         assert_eq!(quick_title("Hello!").as_deref(), Some("Quick chat"));
     }
+}
+
+#[test]
+fn bounded_consultation() {
+    assert_eq!(consultation_limit(&[]),1);
+    assert_eq!(consultation_limit(&["A".into(),"a".into()]),1);
+    assert_eq!(consultation_limit(&["a".into(),"b".into(),"c".into(),"d".into()]),3);
+    assert!(!is_trivial_greeting("Hi 修复"));
 }

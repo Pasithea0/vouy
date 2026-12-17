@@ -1,0 +1,10 @@
+/.local-tests export-ignore
+/testing export-ignore
+/tests export-ignore
+**/tests export-ignore
+**/__tests__ export-ignore
+**/*.test.* export-ignore
+**/*.spec.* export-ignore
+/sdk/browser-test-terminal.html export-ignore
+/.github export-ignore
+/.agents export-ignore

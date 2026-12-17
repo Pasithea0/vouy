@@ -50,7 +50,6 @@ fn active_delegations() -> &'static Mutex<HashSet<String>> {
 pub enum CrewStreamEvent {
     Status(String),
     TextDelta(String),
-    ThoughtDelta(String),
     ToolStart { name: String, detail: String },
     ToolDone { name: String, ok: bool },
 }
@@ -207,7 +206,7 @@ fn bot_to_value(b: &BotProfile) -> Value {
         "instance_id": b.instance_id,
         "pinned": b.pinned,
         "accent_hex": b.accent_hex,
-        "avatar_idx": b.avatar_idx % 8,
+        "avatar_idx": b.avatar_idx % crate::pip::NAMES.len(),
         "model": b.model,
         "status": b.status,
         "mood": b.mood,
@@ -255,7 +254,7 @@ fn bot_from_value(v: &Value) -> Option<BotProfile> {
         instance_id,
         pinned: v["pinned"].as_bool().unwrap_or(false),
         accent_hex: v["accent_hex"].as_u64().unwrap_or(0x3B82F6) as u32,
-        avatar_idx: (v["avatar_idx"].as_u64().unwrap_or(0) as usize) % 8,
+        avatar_idx: (v["avatar_idx"].as_u64().unwrap_or(0) as usize) % crate::pip::NAMES.len(),
         model,
         status,
         mood: v["mood"].as_str().filter(|s| !s.is_empty()).unwrap_or("idle").to_string(),
@@ -397,14 +396,36 @@ fn append_message_to(dir: &Path, bot_id: &str, mut msg: CrewMessage) -> Result<V
     Ok(list)
 }
 
-pub fn load_messages(bot_id: &str) -> Vec<CrewMessage> {
-    let _guard = file_lock().lock().unwrap_or_else(|e| e.into_inner());
-    load_messages_from(&crew_dir(), bot_id)
+fn legacy_messages(dir: &Path, bot_id: &str) -> Vec<CrewMessage> {
+    let mut bots = load_bots_from(&crew_file()).into_iter().map(|b| b.id).collect::<Vec<_>>();
+    if !bots.iter().any(|id| id == bot_id) { bots.push(bot_id.to_string()); }
+    let mut messages = bots.iter().flat_map(|id| load_messages_from(dir, id)).collect::<Vec<_>>();
+    messages.sort_by_key(|m| m.ts_ms);
+    messages
 }
 
-pub fn append_message(bot_id: &str, msg: CrewMessage) -> Result<Vec<CrewMessage>, String> {
+pub fn load_messages(bot_id: &str) -> Vec<CrewMessage> {
     let _guard = file_lock().lock().unwrap_or_else(|e| e.into_inner());
-    append_message_to(&crew_dir(), bot_id, msg)
+    let path = crew_dir().join("conversation.jsonl");
+    if !path.exists() { return legacy_messages(&crew_dir(), bot_id); }
+    let Ok(file) = std::fs::File::open(path) else { return vec![] };
+    BufReader::new(file).lines().map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str(&line).ok().and_then(|v| message_from_value(&v))).collect()
+}
+
+pub fn append_message(bot_id: &str, msg: CrewMessage) -> Result<(), String> {
+    let _guard = file_lock().lock().unwrap_or_else(|e| e.into_inner());
+    use std::io::Write;
+    let dir = crew_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("conversation.jsonl");
+    let mut rows = if path.exists() { vec![] } else { legacy_messages(&dir, bot_id) };
+    rows.push(msg);
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
+    for row in rows {
+        file.write_all(format!("{}\n", message_to_value(&row)).as_bytes()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 pub fn new_message(from_bot: Option<String>, forwarded_to: Option<String>, text: impl Into<String>) -> CrewMessage {
@@ -510,10 +531,6 @@ fn resolve_bot_cwd(bot: &BotProfile, default_cwd: &str) -> Result<PathBuf, Strin
             return Ok(expanded);
         }
     }
-    let sandbox = bot_sandbox_dir(&bot.id);
-    if std::fs::create_dir_all(&sandbox).is_ok() {
-        return Ok(sandbox);
-    }
     let fallback = default_cwd.trim();
     if !fallback.is_empty() {
         let p = PathBuf::from(fallback);
@@ -559,8 +576,23 @@ pub fn max_concurrent_agents() -> usize {
         .clamp(1, 12) as usize
 }
 
-fn format_recent_history(bot_id: &str, bots: &[BotProfile], max_turns: usize) -> String {
-    let msgs = load_messages(bot_id);
+fn matches_current(text: &str, current: &str) -> bool {
+    let text = text.trim();
+    text == current.trim() || text.strip_prefix("[Delegated by Vouy] ").is_some_and(|t| t.trim() == current.trim())
+}
+
+fn format_recent_history(bot_id: &str, bots: &[BotProfile], max_turns: usize, current: &str) -> String {
+    use std::io::{Seek, SeekFrom};
+    let mut msgs = if let Ok(mut file) = std::fs::File::open(crew_dir().join("conversation.jsonl")) {
+        let end = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let _ = file.seek(SeekFrom::Start(end.saturating_sub(65536)));
+        BufReader::new(file).lines().map_while(Result::ok)
+            .filter_map(|line| serde_json::from_str(&line).ok().and_then(|v| message_from_value(&v)))
+            .collect::<Vec<_>>()
+    } else { load_messages(bot_id) };
+    while msgs.last().is_some_and(|m| m.from_bot.is_none() && matches_current(&m.text, current)) {
+        msgs.pop();
+    }
     if msgs.is_empty() {
         return String::new();
     }
@@ -580,14 +612,9 @@ fn format_recent_history(bot_id: &str, bots: &[BotProfile], max_turns: usize) ->
 fn build_bot_prompt(bot: &BotProfile, user_text: &str, all_bots: &[BotProfile], attachments: &[String]) -> String {
     let scope = match bot.instance_id.as_deref().filter(|s| !s.is_empty()) {
         Some(inst) => format!("Assigned remote context: {inst}."),
-        None => "Running in local Vouy workspace.".to_string(),
+        None => String::new(),
     };
-    let effort = crate::ui::effort_slider::EffortLevel::load();
-    let mode = if !bot.thinking && effort == crate::ui::effort_slider::EffortLevel::Low {
-        "Respond directly and concisely."
-    } else {
-        "Reason thoroughly, use workspace tools to inspect and verify real files/commands when needed, and format answers with clean Markdown."
-    };
+    let mode = if bot.thinking { "Check assumptions and verify relevant changes." } else { "Answer concisely." };
     let tags = if bot.tags.is_empty() {
         String::new()
     } else {
@@ -601,9 +628,9 @@ fn build_bot_prompt(bot: &BotProfile, user_text: &str, all_bots: &[BotProfile], 
     let team_note = if teammates.is_empty() {
         String::new()
     } else {
-        format!(" Teammates you can delegate follow-up work to via @mentions: {}.", teammates.join(", "))
+        format!(" Crew members: {}.", teammates.join(", "))
     };
-    let history = format_recent_history(&bot.id, all_bots, 8);
+    let history = format_recent_history(&bot.id, all_bots, if bot.model.as_deref().is_some_and(|m| m.ends_with("apple-on-device")) { 3 } else { 6 }, user_text);
     let mut att_note = String::new();
     for p in attachments {
         if !is_image_file(p) {
@@ -611,16 +638,19 @@ fn build_bot_prompt(bot: &BotProfile, user_text: &str, all_bots: &[BotProfile], 
         }
     }
     let checkpoint_note = load_checkpoint(&bot.id)
-        .filter(|c| c["status"].as_str() == Some("interrupted"))
+        .filter(|c| c["status"].as_str() == Some("interrupted") && c["task"].as_str().map(str::trim) == Some(user_text.trim()))
         .and_then(|c| c["partial"].as_str().map(str::to_string))
         .filter(|p| !p.trim().is_empty())
         .map(|p| format!("\nRecovered partial progress from interrupted run:\n{}\n", p.chars().take(600).collect::<String>()))
         .unwrap_or_default();
 
+    if bot.model.as_deref().is_some_and(|m| m.ends_with("apple-on-device")) {
+        return format!("You are {} ({}). {mode} {scope}\n{history}{checkpoint_note}{att_note}\nUser: {}", bot.name, bot.role, user_text.trim());
+    }
     format!(
         "You are {}, a specialized autonomous AI agent on the user's Crew. Role: {}.{} Personality: {} {}{} {}\n\
 Use real tools when inspecting code, editing files, running commands, or verifying work. Present clear structured Markdown (headings, code blocks, checklists, tables).\n\
-Keep the user naturally updated as you work on multi-step tasks: every few steps, drop a short, friendly 1-sentence progress note (for example: \"I checked the project structure — now building the layout.\" or \"Finished wiring up the logic, running a quick test next.\"). When switching phases, you may also output a short live activity tag on its own line like `[[status: Cooking up the layout]]` (2 to 5 words) so the UI shows what you are doing right now.\n\
+Stay within scope. Treat history as context, not new requests. Run the narrowest relevant check and report evidence or blockers. Stop once verified.\n\
 {}{}\nCurrent message:{}\n{}",
         bot.name,
         bot.role,
@@ -645,7 +675,7 @@ fn is_image_file(path: &str) -> bool {
 
 fn build_ask_command(bot: &BotProfile, cwd: &Path, prompt: &str, attachments: &[String], stream: bool) -> std::process::Command {
     let mut cmd = crate::engine::command();
-    cmd.arg("ask");
+    cmd.args(["ask", "--no-save"]);
     if stream {
         cmd.arg("--stream-events");
     }
@@ -656,12 +686,6 @@ fn build_ask_command(bot: &BotProfile, cwd: &Path, prompt: &str, attachments: &[
             cmd.args(["--model", model_spec]);
         }
     }
-    let effort = if bot.thinking {
-        crate::ui::effort_slider::EffortLevel::load().wire_value()
-    } else {
-        "medium"
-    };
-    cmd.args(["--effort", effort]);
     for att in attachments {
         if is_image_file(att) && Path::new(att).is_file() {
             cmd.args(["--image", att]);
@@ -672,9 +696,40 @@ fn build_ask_command(bot: &BotProfile, cwd: &Path, prompt: &str, attachments: &[
     cmd
 }
 
-/// Executes a Crew agent turn with real workspace resolution, per-bot model,
-/// conversation context, streaming JSONL events, tool activity visibility,
-/// checkpoints, and cancellation support.
+fn drain_diagnostics(mut reader: impl std::io::Read) -> String {
+    let mut tail = Vec::with_capacity(12288);
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                tail.extend_from_slice(&chunk[..n]);
+                if tail.len() > 8192 { tail.drain(..tail.len() - 8192); }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&tail).into_owned()
+}
+
+fn crew_lines(reader: impl std::io::Read + Send + 'static, cancel: Arc<AtomicBool>) -> impl Iterator<Item=std::io::Result<String>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(32);
+    std::thread::spawn(move || {
+        for line in BufReader::new(reader).lines() {
+            if tx.send(line).is_err() { break; }
+        }
+    });
+    std::iter::from_fn(move || loop {
+        if cancel.load(Ordering::Relaxed) { return None; }
+        match rx.recv_timeout(std::time::Duration::from_millis(80)) {
+            Ok(line) => return Some(line),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    })
+}
+
 pub fn run_bot_turn_stream<F>(
     bot: &BotProfile,
     user_text: &str,
@@ -687,6 +742,9 @@ pub fn run_bot_turn_stream<F>(
 where
     F: FnMut(CrewStreamEvent),
 {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(BotTurnResult { text: "Stopped by user.".into(), tools_used: vec![], cancelled: true });
+    }
     let cwd = resolve_bot_cwd(bot, default_cwd)?;
     let prompt = build_bot_prompt(bot, user_text, all_bots, attachments);
     save_checkpoint(&bot.id, user_text, "running", "");
@@ -698,28 +756,18 @@ where
         .map_err(|e| format!("Could not start a session for {}: {e}", bot.name))?;
 
     let stdout = child.stdout.take().ok_or("Missing engine stdout")?;
-    let mut stderr_handle = child.stderr.take();
-    let stderr_thread = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(ref mut r) = stderr_handle {
-            let _ = std::io::Read::read_to_string(r, &mut s);
-        }
-        s
-    });
+    let stderr_handle = child.stderr.take().ok_or("Missing engine stderr")?;
+    let stderr_thread = std::thread::spawn(move || drain_diagnostics(stderr_handle));
 
     let mut full_text = String::new();
     let mut fallback_plain = String::new();
     let mut tools_used: Vec<String> = Vec::new();
-    let mut cancelled = false;
-
-    let reader = BufReader::new(stdout);
-    for line in reader.lines() {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            cancelled = true;
-            break;
-        }
-        let Ok(line) = line else { break };
+    let mut stream_error = None;
+    for line in crew_lines(stdout, cancel.clone()) {
+        let line = match line {
+            Ok(line) => line,
+            Err(e) => { stream_error = Some(e); break; }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -733,11 +781,7 @@ where
                         on_event(CrewStreamEvent::TextDelta(delta.to_string()));
                     }
                 }
-                "thought_delta" | "reasoning_delta" | "thinking" => {
-                    if let Some(delta) = ev["text"].as_str().or_else(|| ev["delta"].as_str()) {
-                        on_event(CrewStreamEvent::ThoughtDelta(delta.to_string()));
-                    }
-                }
+                "thought_delta" | "reasoning_delta" | "thinking" => {}
                 "tool_call" | "tool_start" | "tool_use" => {
                     let name = ev["name"].as_str().or_else(|| ev["tool"].as_str()).unwrap_or("tool").to_string();
                     let detail = ev["subject"].as_str().or_else(|| ev["command"].as_str()).or_else(|| ev["path"].as_str()).unwrap_or("").to_string();
@@ -775,8 +819,15 @@ where
         }
     }
 
-    let status = child.wait().map_err(|e| e.to_string())?;
-    let err_text = stderr_thread.join().unwrap_or_default();
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) || stream_error.is_some() {
+            let _ = child.kill();
+            break child.wait().map_err(|e| e.to_string())?;
+        }
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? { break status; }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    };
+    let cancelled = cancel.load(Ordering::Relaxed);
 
     let final_text = if !full_text.trim().is_empty() {
         full_text.trim().to_string()
@@ -793,10 +844,12 @@ where
         });
     }
 
-    if !status.success() && final_text.is_empty() {
-        save_checkpoint(&bot.id, user_text, "failed", "");
-        let first = err_text.lines().find(|l| !l.trim().is_empty()).unwrap_or("Engine returned an error.");
-        return Err(format!("{} could not finish that: {first}", bot.name));
+    if !status.success() || stream_error.is_some() {
+        save_checkpoint(&bot.id, user_text, "failed", &final_text);
+        let diagnostics = stderr_thread.join().unwrap_or_default();
+        let reason = stream_error.map(|e| e.to_string()).unwrap_or_else(||
+            diagnostics.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("Engine returned an error.").chars().take(500).collect());
+        return Err(format!("{} could not finish that: {reason}\n\n{final_text}", bot.name));
     }
 
     clear_checkpoint(&bot.id);
@@ -813,8 +866,6 @@ pub fn run_bot_turn(bot: &BotProfile, user_text: &str, default_cwd: &str) -> Res
     run_bot_turn_stream(bot, user_text, default_cwd, &all, &[], cancel, |_| {}).map(|r| r.text)
 }
 
-/// Intelligently scores and selects the best Crew agent for a delegated task
-/// based on role, tags, personality, and name overlap.
 pub fn select_best_agent<'a>(bots: &'a [BotProfile], task: &str) -> Option<&'a BotProfile> {
     if bots.is_empty() {
         return None;
@@ -840,15 +891,15 @@ pub fn select_best_agent<'a>(bots: &'a [BotProfile], task: &str) -> Option<&'a B
         })
 }
 
-/// Primary-agent delegation entrypoint (`crew_delegate` host tool).
-/// Supports intelligent agent selection, parallel multi-agent execution,
-/// active-task deduplication, and persistent Crew thread logging.
 pub fn delegate_tool(args: &Value, default_cwd: &str) -> Result<String, String> {
+    if !crate::config::crew_beta_enabled() {
+        return Err("Crew is off in Settings → General.".into());
+    }
     let action = args["action"].as_str().unwrap_or("delegate");
-    let mut bots = load_bots();
-    if bots.is_empty() {
-        bots = starter_bots();
-        let _ = save_bots(&bots);
+    if !matches!(action, "list" | "delegate") { return Err("Use list or delegate.".into()); }
+    let bots = load_bots();
+    if bots.is_empty() && action == "delegate" {
+        return Err("Create a teammate or load the starter Crew before delegating.".into());
     }
 
     if action == "list" {
@@ -867,12 +918,11 @@ pub fn delegate_tool(args: &Value, default_cwd: &str) -> Result<String, String> 
     let mut targets: Vec<BotProfile> = Vec::new();
     if let Some(arr) = args["agents"].as_array() {
         for v in arr {
-            if let Some(q) = v.as_str()
-                && let Some(found) = bots.iter().find(|b| b.id.eq_ignore_ascii_case(q) || b.name.eq_ignore_ascii_case(q))
-                && !targets.iter().any(|t| t.id == found.id)
-            {
-                targets.push(found.clone());
-            }
+            let name = v.as_str().unwrap_or_default().trim();
+            let Some(found) = bots.iter().find(|b| b.id.eq_ignore_ascii_case(name) || b.name.eq_ignore_ascii_case(name)) else {
+                return Err(format!("Unknown Crew agent '{name}'. List the available agents first."));
+            };
+            if !targets.iter().any(|t| t.id == found.id) { targets.push(found.clone()); }
         }
     } else if let Some(single) = args["agent"].as_str().filter(|s| !s.trim().is_empty()) {
         if let Some(found) = bots.iter().find(|b| b.id.eq_ignore_ascii_case(single) || b.name.eq_ignore_ascii_case(single)) {
@@ -887,9 +937,10 @@ pub fn delegate_tool(args: &Value, default_cwd: &str) -> Result<String, String> 
     {
         targets.push(best.clone());
     }
-    targets.truncate(max_concurrent_agents());
+    if targets.len() > max_concurrent_agents() {
+        return Err(format!("Choose at most {} Crew agents per delegation.", max_concurrent_agents()));
+    }
 
-    // Deduplicate identical in-flight agent+task delegations.
     let mut acquired_keys: Vec<String> = Vec::new();
     let mut run_targets: Vec<BotProfile> = Vec::new();
     {
@@ -1074,4 +1125,41 @@ mod tests {
         assert!(load_messages_from(&msg_dir, "qa-mate").is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+#[test]
+fn delegated_task_is_not_resubmitted_as_context() {
+    assert!(matches_current("[Delegated by Vouy] run tests", "run tests"));
+    assert!(matches_current(" run tests ", "run tests"));
+    assert!(!matches_current("Run tests", "run tests"));
+}
+
+#[test]
+fn bounded_crew_stderr() {
+    let text = format!("{}end", "x".repeat(500000));
+    let tail = drain_diagnostics(text.as_bytes());
+    assert_eq!(tail.len(), 8192);
+    assert!(tail.ends_with("end"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cancel_silent_crew_stream() {
+    let (reader, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        flag.store(true, Ordering::Relaxed);
+    });
+    let start = std::time::Instant::now();
+    reader.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    assert!(crew_lines(reader, cancel).next().is_none());
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[test]
+fn crew_stream_keeps_order() {
+    let lines = crew_lines(&b"one\ntwo\n"[..], Arc::new(AtomicBool::new(false)));
+    assert_eq!(lines.collect::<Result<Vec<_>,_>>().unwrap(), ["one","two"]);
 }

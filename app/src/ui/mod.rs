@@ -1,5 +1,5 @@
-pub mod effort_slider;
 pub mod ring;
+
 pub mod text_input;
 
 use std::time::Duration;
@@ -36,7 +36,6 @@ pub fn shimmer(id: impl Into<ElementId>, text: impl Into<SharedString>, size: f3
     let make = move |d: f32| {
         let n = chars.len().max(1) as f32;
         let band = (n * 0.42).max(4.4);
-        // Smooth ease-in-out sweep across 80% of the cycle, subtle breath at the end
         let active = (d / 0.82).min(1.0);
         let eased = active * active * (3.0 - 2.0 * active);
         let pos = -band * 1.4 + eased * (n + band * 2.8);
@@ -129,14 +128,14 @@ pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, open: bool
     let t = *Theme::get(cx);
     div()
         .id(id)
-        .h(px(28.))
-        .pl(px(9.))
+        .h(px(26.))
+        .pl(px(7.))
         .pr(px(7.))
         .flex()
         .flex_none()
         .items_center()
         .gap(px(4.))
-        .rounded(px(9.))
+        .rounded_full()
         .cursor_pointer()
         .text_size(px(12.5))
         .text_color(if open { t.text } else { t.muted })
@@ -150,8 +149,8 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, primary:
     let t = *Theme::get(cx);
     div()
         .id(id)
-        .h(px(32.))
-        .px(px(14.))
+        .h(px(30.))
+        .px(px(12.))
         .flex()
         .flex_none()
         .items_center()
@@ -192,18 +191,18 @@ pub fn menu_item(id: impl Into<ElementId>, label: impl Into<SharedString>, selec
     let t = *Theme::get(cx);
     div()
         .id(id)
-        .h(px(30.))
-        .px(px(10.))
+        .h(px(28.))
+        .px(px(9.))
         .flex()
         .items_center()
         .gap(px(8.))
-        .rounded(px(8.))
+        .rounded(px(10.))
         .cursor_pointer()
         .hover(|s| s.bg(t.hover))
         .text_size(px(13.))
         .text_color(if selected { t.text } else { t.soft })
-        .when(selected, |d| d.bg(t.selected).font_weight(FontWeight::MEDIUM))
-        .child(div().flex_1().truncate().child(label.into()))
+        .child(div().flex_1().min_w_0().truncate().child(label.into()))
+        .when(selected, |d| d.child(icon("check", 12., t.text)))
 }
 
 pub fn menu_title(label: impl Into<SharedString>, cx: &App) -> AnyElement {
@@ -236,8 +235,6 @@ pub fn window_drag(d: gpui::Div) -> gpui::Div {
         })
 }
 
-/// Strips optional `[[status: ...]]` live activity tags from AI text, returning
-/// the latest extracted status title (if any) and the cleaned display text.
 pub fn extract_status_updates(raw: &str) -> (Option<String>, String) {
     let mut latest: Option<String> = None;
     let mut out = String::with_capacity(raw.len());
@@ -252,7 +249,6 @@ pub fn extract_status_updates(raw: &str) -> (Option<String>, String) {
             }
             rest = after[end + 2..].trim_start_matches(['\r', '\n']);
         } else {
-            // Incomplete streaming tag at the tail — hide it until closed.
             rest = "";
             break;
         }
@@ -261,8 +257,6 @@ pub fn extract_status_updates(raw: &str) -> (Option<String>, String) {
     (latest, out.trim().to_string())
 }
 
-/// Produces a creative, lively status line ("Vouy is cooking...", "Design mate is grinding...",
-/// or a human-readable translation of the active tool / AI-emitted status title).
 pub fn creative_status(
     actor: &str,
     live_tool: Option<(&str, &str)>,
@@ -345,8 +339,6 @@ pub fn creative_status(
     format!("{who} {}", phrases[tick % phrases.len()])
 }
 
-/// Condenses raw tool events into one clean, human-readable summary line
-/// (e.g. "Searched files · Read 4 files · Ran 6 commands") instead of spamming pill boxes.
 pub fn summarize_tools_line(tools: &[(String, String, bool)]) -> Option<String> {
     let (mut searches, mut reads, mut edits, mut commands, mut other) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for (name, _, done) in tools {

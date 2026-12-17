@@ -5,5 +5,5 @@ try {
   module.exports = require("./node.js");
 } catch (error) {
   if (error?.code !== "ERR_REQUIRE_ESM") throw error;
-  throw new Error(`require("libvouy") needs Node.js 20.19, 22.12, or newer, which load ES modules with require(); this is Node.js ${process.versions.node}. Upgrade Node.js, or load libvouy with import.`, { cause: error });
+  throw new Error(`require("@vouy/sdk") needs Node.js 20.19, 22.12, or newer, which load ES modules with require(); this is Node.js ${process.versions.node}. Upgrade Node.js, or load libvouy with import.`, { cause: error });
 }

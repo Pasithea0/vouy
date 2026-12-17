@@ -1,11 +1,3 @@
-//! Capability-aware multimodal routing, media generation (image/audio/video),
-//! and structured document/presentation/spreadsheet/3D artifact creation.
-//!
-//! Strictly honest capability policy: never fakes or simulates unsupported
-//! modalities. If the active chat model lacks native image/audio/video output,
-//! routes through the user's configured provider in Settings -> Models & Media,
-//! or returns a clear actionable error explaining what needs to be configured.
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -21,9 +13,6 @@ pub struct ModelCapabilities {
     pub context_window: u64,
 }
 
-/// Infers practical model capabilities & context window from provider/model ID
-/// so the UI can display context limits accurately and multimodal tasks can
-/// route to dedicated providers when the active chat model lacks a modality.
 pub fn detect_capabilities(model_id: &str) -> ModelCapabilities {
     let m = model_id.to_ascii_lowercase();
     let vision_input = m.contains("claude")
@@ -162,7 +151,6 @@ fn media_out_dir(cwd: &str) -> PathBuf {
     base
 }
 
-/// Routes `media_generate` across configured real providers (never simulated).
 pub fn run_media_tool(args: &Value, cwd: &str) -> Result<String, String> {
     let modality = args["modality"].as_str().unwrap_or("image");
     let prompt = args["prompt"].as_str().unwrap_or("").trim();
@@ -170,11 +158,31 @@ pub fn run_media_tool(args: &Value, cwd: &str) -> Result<String, String> {
         return Err("Provide a non-empty prompt for media_generate.".into());
     }
     match modality {
+        "image_search" => search_images(prompt),
         "image" => generate_image(prompt, args, cwd),
         "audio" => generate_audio(prompt, args, cwd),
         "video" => generate_video(prompt, args),
-        other => Err(format!("Unsupported media modality '{other}'. Supported: image, audio, video.")),
+        other => Err(format!("Unsupported media modality '{other}'. Supported: image_search, image, audio, video.")),
     }
+}
+
+fn search_images(query: &str) -> Result<String, String> {
+    let output = crate::engine::silent_cmd("curl")
+        .args(["-q", "-fsSG", "--max-time", "12", "--max-filesize", "262144",
+            "-A", concat!("Vouy/", env!("CARGO_PKG_VERSION"), " (https://github.com/mohameodo/vouywoo)"),
+            "--data-urlencode", &format!("gsrsearch={}", query.chars().take(250).collect::<String>()),
+            "https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=search&gsrnamespace=6&gsrlimit=6&prop=imageinfo&iiprop=url%7Cmime&iiurlwidth=600"])
+        .output().map_err(|e| e.to_string())?;
+    if !output.status.success() { return Err("Could not reach Wikimedia Commons.".into()); }
+    let data: Value = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+    let results: Vec<Value> = data["query"]["pages"].as_object().into_iter().flat_map(|p| p.values())
+        .filter_map(|page| {
+            let info = &page["imageinfo"][0];
+            if !info["mime"].as_str()?.starts_with("image/") { return None; }
+            Some(json!({"title":page["title"], "preview":info["thumburl"].as_str()?,
+                "source_and_license":info["descriptionurl"], "original":info["url"]}))
+        }).collect();
+    Ok(json!({"images":results}).to_string())
 }
 
 fn generate_image(prompt: &str, args: &Value, cwd: &str) -> Result<String, String> {
@@ -186,7 +194,7 @@ fn generate_image(prompt: &str, args: &Value, cwd: &str) -> Result<String, Strin
     let (provider, model) = model_spec.split_once('/').unwrap_or(("openai", model_spec.as_str()));
     let Some(api_key) = provider_api_key(provider) else {
         return Err(format!(
-            "Image generation requires an API key for '{provider}' (configured model: {model_spec}). Add your {provider} API key in Settings -> Providers or pick a configured image model in Settings -> Models & Media."
+            "No connected image generator for {model_spec}. Use image_search for existing images if appropriate."
         ));
     };
 
@@ -194,7 +202,11 @@ fn generate_image(prompt: &str, args: &Value, cwd: &str) -> Result<String, Strin
     let (url, body) = match provider {
         "openai" => (
             "https://api.openai.com/v1/images/generations".to_string(),
-            json!({"model": model, "prompt": prompt, "size": size, "n": 1, "response_format": "b64_json"}),
+            if model.starts_with("gpt-image") {
+                json!({"model": model, "prompt": prompt, "size": size, "n": 1})
+            } else {
+                json!({"model": model, "prompt": prompt, "size": size, "n": 1, "response_format": "b64_json"})
+            },
         ),
         "xai" | "grok" => (
             "https://api.x.ai/v1/images/generations".to_string(),
@@ -363,8 +375,6 @@ fn generate_video(_prompt: &str, args: &Value) -> Result<String, String> {
     ))
 }
 
-/// Real structured document, presentation, spreadsheet, chart, and 3D artifact
-/// creation tool (`document_create`). Writes real files to disk cleanly.
 pub fn run_document_tool(args: &Value, cwd: &str) -> Result<String, String> {
     let format = args["format"].as_str().unwrap_or("markdown").to_ascii_lowercase();
     let title = args["title"].as_str().unwrap_or("Untitled").trim();

@@ -99,7 +99,7 @@ mod imp {
         fn vouy_preview_dom_summary(id: i64, buf: *mut c_char, cap: usize) -> usize;
         fn vouy_screen_capture_allowed() -> i32;
         fn vouy_request_screen_capture() -> i32;
-        fn vouy_voice_start() -> i32;
+        fn vouy_voice_start(language: *const c_char) -> i32;
         fn vouy_voice_stop();
         fn vouy_voice_clear_transcript();
         fn vouy_voice_speak(text: *const c_char);
@@ -235,7 +235,12 @@ mod imp {
     }
 
     pub fn voice_start() -> bool {
-        unsafe { vouy_voice_start() != 0 }
+        voice_start_in(crate::i18n::code())
+    }
+
+    pub fn voice_start_in(code: &str) -> bool {
+        let language = CString::new(code).unwrap_or_default();
+        unsafe { vouy_voice_start(language.as_ptr()) != 0 }
     }
 
     pub fn voice_stop() {
@@ -260,7 +265,7 @@ mod imp {
         let mut flags = 0i32;
         let mut level = 0f32;
         let mut last_ms = 0i64;
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 65536];
         let n = unsafe { vouy_voice_state(&mut flags, &mut level, &mut last_ms, buf.as_mut_ptr().cast(), buf.len()) };
         let text = String::from_utf8_lossy(&buf[..n.min(buf.len())]).to_string();
         VoiceState {
@@ -318,10 +323,6 @@ mod imp {
     }
 }
 
-/// Embedded Linux Chromium WebEngine browser backend (PySide6 QtWebEngineWidgets).
-/// Renders live interactive frames inside the GPUI Browser tab with zero Wayland
-/// floating-window clipping, full click/scroll/key support, console logs, DOM summary,
-/// element inspector, and PNG snapshots.
 #[cfg(all(target_os = "linux", not(vouy_preview)))]
 mod imp {
     use super::*;
@@ -622,6 +623,7 @@ mod imp {
     pub fn screen_capture_allowed() -> bool { true }
     pub fn request_screen_capture() -> bool { true }
     pub fn voice_start() -> bool { false }
+    pub fn voice_start_in(_: &str) -> bool { false }
     pub fn voice_stop() {}
     pub fn voice_clear_transcript() {}
     pub fn voice_speak(_text: &str) {}
@@ -664,6 +666,7 @@ mod imp {
     pub fn screen_capture_allowed() -> bool { false }
     pub fn request_screen_capture() -> bool { false }
     pub fn voice_start() -> bool { false }
+    pub fn voice_start_in(_: &str) -> bool { false }
     pub fn voice_stop() {}
     pub fn voice_clear_transcript() {}
     pub fn voice_speak(_text: &str) {}
@@ -685,7 +688,7 @@ pub use imp::{
     glide_hud_poll_event, glide_hud_set_state, glide_hud_show, glide_screen_context, live_frame,
     load, reload, request_screen_capture, screen_capture_allowed, send_click, send_key,
     send_scroll, set_inspect, snapshot, state, sync_frame, take_inspected, voice_clear_transcript,
-    voice_speak, voice_start, voice_state, voice_stop, voice_stop_speaking,
+    voice_speak, voice_start, voice_start_in, voice_state, voice_stop, voice_stop_speaking,
 };
 
 #[cfg(test)]

@@ -7,6 +7,8 @@ macro_rules! key {
 }
 
 mod app;
+mod companion;
+mod pip;
 mod computer;
 mod copilot;
 mod crash;
@@ -50,6 +52,7 @@ mod route;
 mod tray;
 mod tides;
 mod ui;
+mod dictation;
 mod view_chat;
 mod view_crew;
 mod view_extensions;

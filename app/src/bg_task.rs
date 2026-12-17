@@ -111,7 +111,18 @@ pub fn run_tool(action: &str, input: &Value, default_cwd: &str) -> String {
                 done: Arc::new(AtomicBool::new(false)),
                 exit_code: Arc::new(Mutex::new(None)),
             });
-            jobs().lock().unwrap().insert(id.clone(), job);
+            let mut registry=jobs().lock().unwrap();
+            let mut finished:Vec<_>=registry.values().filter(|j|poll_job(j).0)
+                .map(|j|(j.started,j.id.clone())).collect();
+            finished.sort_unstable();
+            for (_,old) in finished.iter().take(finished.len().saturating_sub(31)){
+                registry.remove(old);
+            }
+            registry.insert(id.clone(),job.clone());
+            drop(registry);
+            std::thread::spawn(move || {
+                while !poll_job(&job).0 {std::thread::sleep(Duration::from_millis(750));}
+            });
             json!({"task_id": id, "status": "running", "command": command}).to_string()
         }
         "status" => {

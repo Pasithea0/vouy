@@ -128,8 +128,6 @@ pub fn remove(scope: &str, id: &str) {
     let _ = std::fs::remove_file(dir(scope).join(format!("{fid}.json")));
 }
 
-/// Safely exports a Folio into `<cwd>/.vouy-folios/` so it never overwrites
-/// unrelated project files.
 pub fn export_safe(folio: &Folio, cwd: &str) -> Result<PathBuf, String> {
     let base = if cwd.trim().is_empty() {
         crate::config::dir().join("exports")
@@ -142,9 +140,6 @@ pub fn export_safe(folio: &Folio, cwd: &str) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
-/// Writes an isolated sandboxed HTML preview file with a strict CSP header so
-/// generated HTML/3D/Presentation folios can be safely previewed in the
-/// browser without access to the host app.
 pub fn write_sandbox_html(folio: &Folio) -> Result<PathBuf, String> {
     let dir = crate::config::dir().join("cache/folio-preview");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -172,8 +167,6 @@ pub fn write_sandbox_html(folio: &Folio) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Parses CSV/TSV or JSON array-of-objects into `(headers, rows)` for table
-/// and spreadsheet Folios.
 pub fn parse_table(content: &str) -> (Vec<String>, Vec<Vec<String>>) {
     let trimmed = content.trim();
     if trimmed.starts_with('[')
@@ -219,8 +212,6 @@ pub fn parse_table(content: &str) -> (Vec<String>, Vec<Vec<String>>) {
     (headers, rows)
 }
 
-/// Parses JSON `[{"label":..., "value":...}]` or `label,value` CSV rows for
-/// native chart Folios.
 pub fn parse_chart_series(content: &str) -> Vec<(String, f64)> {
     let trimmed = content.trim();
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
@@ -246,7 +237,6 @@ pub fn parse_chart_series(content: &str) -> Vec<(String, f64)> {
         .collect()
 }
 
-/// Splits presentation content on `---` dividers into slides.
 pub fn parse_slides(content: &str) -> Vec<String> {
     let slides: Vec<String> = content
         .split("\n---")

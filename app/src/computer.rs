@@ -1,8 +1,3 @@
-//! Cross-platform computer-use engine across Linux (Wayland RemoteDesktop/KWin/AT-SPI2
-//! + animated bright-blue/sky-blue screen-edge aura, custom rounded blue cursor, and Sky-style pill overlay),
-//! Windows (persistent silent Win32 + UIAutomation + layered WinForms blue cursor/edge/pill overlay),
-//! and macOS (CoreGraphics / Accessibility / AppleScript / Glide HUD).
-
 use serde_json::{Value, json};
 use std::process::{Command, Stdio};
 
@@ -366,8 +361,6 @@ mod windows_runtime {
     }
 }
 
-/// Smoothly fades out the animated blue screen-edge glow, cursor, and Sky pill overlay.
-/// Safe to call from any thread or platform when a turn ends or is cancelled.
 pub fn hide_overlay() {
     #[cfg(target_os = "linux")]
     linux_runtime::hide_overlay();
@@ -380,7 +373,6 @@ pub fn hide_overlay() {
     }
 }
 
-/// Terminates background computer-use helper processes on app exit.
 pub fn shutdown() {
     #[cfg(target_os = "linux")]
     {
@@ -682,14 +674,10 @@ fn run_macos_single(action: &str, input: &Value) -> Value {
             let w = input["w"].as_f64().or_else(|| input["width"].as_f64()).unwrap_or(0.0);
             let h = input["h"].as_f64().or_else(|| input["height"].as_f64()).unwrap_or(0.0);
             let label = input["text"].as_str().unwrap_or("Look here");
-            crate::preview::glide_hud_show(label, "working");
-            let ann = if w > 0.0 && h > 0.0 {
-                json!({"kind": "box", "x": x, "y": y, "w": w, "h": h, "label": label})
-            } else {
-                json!({"kind": "ring", "x": x, "y": y, "label": label})
-            };
-            crate::preview::glide_annotate(&ann.to_string());
-            json!({"ok": true, "shown": action})
+            let kind = if w > 0.0 && h > 0.0 { "box" } else { "circle" };
+            let ann = json!({"op": "annotate", "kind": kind, "x": x, "y": y, "w": w, "h": h, "text": label});
+            let ok = crate::preview::glide_exec_action(&ann.to_string());
+            json!({"ok": ok, "shown": action})
         }
         "wait" => {
             let ms = input["ms"].as_u64().unwrap_or(300).clamp(10, 10000);
@@ -948,6 +936,11 @@ end tell"#;
 }
 
 fn run_single(action: &str, input: &Value) -> Value {
+    if action == "circle" {
+        let mut target = input.clone();
+        for key in ["w", "h", "width", "height"] { target[key] = json!(0); }
+        return run_single("point", &target);
+    }
     if action == "wait" {
         let ms = input["ms"].as_i64().unwrap_or(300).clamp(10, 10_000) as u64;
         std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -963,6 +956,9 @@ fn run_single(action: &str, input: &Value) -> Value {
     }
     #[cfg(target_os = "macos")]
     {
+        if action != "hide_overlay" {
+            crate::preview::glide_exec_action(r#"{"op":"activity"}"#);
+        }
         run_macos_single(action, input)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

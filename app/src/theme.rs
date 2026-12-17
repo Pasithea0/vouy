@@ -89,7 +89,7 @@ pub fn build(dark: bool, bg: u32, text: u32, accent: u32, blur: bool) -> Theme {
     if dark {
         Theme {
             canvas: hex(bg),
-            sidebar: alpha(mix(bg, 0xffffff, 0.03), if blur { 0.64 } else { 1. }),
+            sidebar: alpha(mix(bg, 0xffffff, 0.03), if blur { 0.55 } else { 1. }),
             hover: alpha(0xffffff, 0.065),
             selected: alpha(0xffffff, 0.115),
             composer: hex(mix(bg, 0xffffff, 0.07)),
@@ -112,7 +112,7 @@ pub fn build(dark: bool, bg: u32, text: u32, accent: u32, blur: bool) -> Theme {
     } else {
         Theme {
             canvas: hex(bg),
-            sidebar: alpha(mix(bg, 0x000000, 0.035), if blur { 0.72 } else { 1. }),
+            sidebar: alpha(mix(bg, 0x000000, 0.035), if blur { 0.62 } else { 1. }),
             hover: alpha(0x000000, 0.055),
             selected: alpha(0x000000, 0.095),
             composer: hex(mix(bg, 0x000000, 0.045)),
@@ -130,7 +130,7 @@ pub fn build(dark: bool, bg: u32, text: u32, accent: u32, blur: bool) -> Theme {
             on_accent: hex(on_accent),
             danger: hex(0xdc2626),
             good: hex(mix(text, bg, 0.18)),
-            menu: hex(0xffffff),
+            menu: hex(mix(bg, 0x000000, 0.065)),
         }
     }
 }
@@ -139,20 +139,28 @@ fn pref_u32(key: &str) -> Option<u32> {
     crate::db::pref(key).and_then(|v| v.as_str().and_then(|s| u32::from_str_radix(s.trim_start_matches('#'), 16).ok()))
 }
 
+pub fn show_task_title() -> bool {
+    crate::db::pref("show_task_title").and_then(|v|v.as_bool()).unwrap_or(true)
+}
+
 pub fn blur() -> bool {
-    crate::db::pref("blur").and_then(|v| v.as_bool()).unwrap_or(false)
+    crate::db::pref("blur").and_then(|v| v.as_bool()).unwrap_or(true)
 }
 
 pub fn rounded_canvas() -> bool {
     crate::db::pref("rounded_canvas").and_then(|v| v.as_bool()).unwrap_or(true)
 }
 
-pub fn dither_backdrop() -> bool {
-    crate::db::pref("dither_backdrop").and_then(|v| v.as_bool()).unwrap_or(false)
+pub fn use_account_name() -> bool {
+    crate::db::pref("use_account_name").and_then(|v|v.as_bool()).unwrap_or(false)
 }
 
-pub fn backdrop_shimmer() -> bool {
-    crate::db::pref("backdrop_shimmer").and_then(|v| v.as_bool()).unwrap_or(false)
+pub fn idle_pixel() -> bool {
+    crate::db::pref("idle_pixel").and_then(|v|v.as_bool()).unwrap_or(true)
+}
+
+pub fn dither_backdrop() -> bool {
+    crate::db::pref("dither_backdrop").and_then(|v| v.as_bool()).unwrap_or(true)
 }
 
 fn hsl(h: f32, s: f32, l: f32) -> u32 {
@@ -212,7 +220,7 @@ pub fn bg_image() -> Option<std::path::PathBuf> {
 }
 
 pub fn reset(cx: &mut App) {
-    for k in ["accent", "custom_theme", "bg_image", "blur"] {
+    for k in ["accent", "custom_theme", "bg_image", "blur", "companion_alpha", "idle_pixel", "use_account_name", "dither_backdrop", "show_task_title", "rounded_canvas"] {
         let _ = crate::db::set_pref(k, serde_json::Value::Null);
     }
     Theme::apply("dark", cx);
@@ -266,4 +274,14 @@ mod tests {
         assert_eq!(super::mix(0x000000, 0xffffff, 0.5), 0x808080);
         assert_eq!(super::mix(0x102030, 0x102030, 0.3), 0x102030);
     }
+}
+
+pub fn sidebar_palette(cx: &App) -> Theme {
+    let mut t=*Theme::get(cx);
+    if blur() {
+        t.muted=t.text.opacity(0.94);
+        t.faint=t.text.opacity(0.82);
+        t.soft=t.text;
+    }
+    t
 }

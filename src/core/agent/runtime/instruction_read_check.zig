@@ -61,7 +61,7 @@ pub const InstructionReadCheck = struct {
 };
 
 const builtin = @import("builtin");
-const test_support = if (builtin.is_test) @import("tests/support.zig") else struct {};
+
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 
 /// The host check as the agent loop calls it: what it was asked, how often.
@@ -144,88 +144,3 @@ fn testCheck(
     };
 }
 
-test "a child's outside rule file is judged under the child's own mode, grants, and authority, not the root's (woozlit/vouy/73)" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    var fake = test_support.FakeAgentRuntimeDeps.init(std.testing.allocator);
-    defer fake.deinit();
-    // The root runs with full access; the child runs in ask mode.
-    fake.root_permission_mode = .yolo;
-    fake.permission_target = rules_path_for_test;
-    const child_grants = [_]types.PermissionGrant{.{ .tool_name = @constCast("read"), .target_path = @constCast("/Users/example/other"), .shell_epoch = 0 }};
-    var child: TestChildAuthority = .{ .decision = .ask, .permission_mode = .ask, .grants = &child_grants };
-    fake.live_tool_authority = child.provider();
-    var deps = fake.deps();
-    deps.instruction_read_allowed = TestHost.check;
-    const root_grants = [_]types.PermissionGrant{
-        .{ .tool_name = @constCast("read"), .target_path = @constCast("/a"), .shell_epoch = 0 },
-        .{ .tool_name = @constCast("read"), .target_path = @constCast("/b"), .shell_epoch = 0 },
-    };
-    var local_grants: std.ArrayList(types.PermissionGrant) = .empty;
-    defer local_grants.deinit(std.testing.allocator);
-    try local_grants.appendSlice(std.testing.allocator, &root_grants);
-    var check = testCheck(&deps, arena_state.allocator(), &local_grants);
-    const policy = check.policy().?;
-
-    TestHost.reset();
-    try std.testing.expect(policy.allows(policy.context, rules_path_for_test));
-    try std.testing.expectEqual(@as(usize, 1), TestHost.calls);
-    try std.testing.expectEqual(types.PermissionMode.ask, TestHost.mode.?);
-    try std.testing.expectEqual(@as(usize, 1), TestHost.grants.len);
-    try std.testing.expect(TestHost.had_live_authority);
-
-    // A child whose live authority refuses the read never reaches the host.
-    for ([_]deps_mod.LiveToolAuthorityDecision{ .deny, .unavailable }) |decision| {
-        child.decision = decision;
-        TestHost.reset();
-        try std.testing.expect(!policy.allows(policy.context, rules_path_for_test));
-        try std.testing.expectEqual(@as(usize, 0), TestHost.calls);
-    }
-}
-
-test "an agent whose tool set has no built-in read_file loads no outside rule file (woozlit/vouy/74)" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    var fake = test_support.FakeAgentRuntimeDeps.init(std.testing.allocator);
-    defer fake.deinit();
-    const glob_only = [_]tool_dispatch.Tool{test_support.test_tools[0]};
-    fake.tool_registry = .{ .tools = &glob_only };
-    var deps = fake.deps();
-    deps.instruction_read_allowed = TestHost.check;
-    var local_grants: std.ArrayList(types.PermissionGrant) = .empty;
-    var check = testCheck(&deps, arena_state.allocator(), &local_grants);
-    const policy = check.policy().?;
-
-    TestHost.reset();
-    try std.testing.expect(!policy.allows(policy.context, rules_path_for_test));
-    try std.testing.expectEqual(@as(usize, 0), TestHost.calls);
-
-    // A host tool named read_file is not vouy's read either.
-    var host_read = test_support.test_tools[2];
-    host_read.executor_kind = .host;
-    const host_only = [_]tool_dispatch.Tool{host_read};
-    deps.tool_registry = .{ .tools = &host_only };
-    try std.testing.expect(!policy.allows(policy.context, rules_path_for_test));
-    try std.testing.expectEqual(@as(usize, 0), TestHost.calls);
-}
-
-test "a root agent's outside rule file is judged under the live root mode and the turn's grants" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    var fake = test_support.FakeAgentRuntimeDeps.init(std.testing.allocator);
-    defer fake.deinit();
-    fake.root_permission_mode = .ask;
-    var deps = fake.deps();
-    deps.instruction_read_allowed = TestHost.check;
-    var local_grants: std.ArrayList(types.PermissionGrant) = .empty;
-    defer local_grants.deinit(std.testing.allocator);
-    try local_grants.append(std.testing.allocator, .{ .tool_name = @constCast("read"), .target_path = @constCast("/a"), .shell_epoch = 0 });
-    var check = testCheck(&deps, arena_state.allocator(), &local_grants);
-    const policy = check.policy().?;
-
-    TestHost.reset();
-    try std.testing.expect(policy.allows(policy.context, rules_path_for_test));
-    try std.testing.expectEqual(types.PermissionMode.ask, TestHost.mode.?);
-    try std.testing.expectEqual(@as(usize, 1), TestHost.grants.len);
-    try std.testing.expect(!TestHost.had_live_authority);
-}

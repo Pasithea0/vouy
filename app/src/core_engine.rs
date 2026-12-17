@@ -1,6 +1,9 @@
 use std::ffi::{CString, c_char, c_int};
 
 unsafe extern "C" {
+    #[cfg(windows)]
+    fn vouy_entry_env(argc: c_int, argv: *const *const c_char, env: *const *const c_char) -> c_int;
+    #[cfg(not(windows))]
     fn vouy_entry(argc: c_int, argv: *const *const c_char) -> c_int;
 }
 
@@ -42,6 +45,16 @@ pub fn run_if_requested_with(args: &[String]) {
     let owned: Vec<CString> = args.iter().filter_map(|a| CString::new(a.as_str()).ok()).collect();
     let mut argv: Vec<*const c_char> = owned.iter().map(|a| a.as_ptr()).collect();
     argv.push(std::ptr::null());
+    #[cfg(windows)]
+    let code = {
+        let entries: Vec<CString> = std::env::vars_os()
+            .filter_map(|(k, v)| CString::new(format!("{}={}", k.to_str()?, v.to_str()?)).ok())
+            .collect();
+        let mut env: Vec<_> = entries.iter().map(|v| v.as_ptr()).collect();
+        env.push(std::ptr::null());
+        unsafe { vouy_entry_env(owned.len() as c_int, argv.as_ptr(), env.as_ptr()) }
+    };
+    #[cfg(not(windows))]
     let code = unsafe { vouy_entry(owned.len() as c_int, argv.as_ptr()) };
     std::process::exit(code);
 }

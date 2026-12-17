@@ -2890,7 +2890,8 @@ pub fn handlePromptWithInputId(
     const deps = agentRuntimeDeps(&ctx);
     var dynamic_tool_arena = std.heap.ArenaAllocator.init(alloc);
     scope.dynamic_tool_arena = &dynamic_tool_arena;
-    const initial_dynamic_tools = try initialDynamicTools(&ctx, dynamic_tool_arena.allocator());
+    const on_device = std.mem.eql(u8, session.model, "apple-on-device");
+    const initial_dynamic_tools: []const agent_stream_provider.DynamicFunctionTool = if (on_device) &.{} else try initialDynamicTools(&ctx, dynamic_tool_arena.allocator());
     var agent_config = buildAgentConfig(state, session, .{
         .skill_catalog = .{ .skills = skill_catalog.items, .diagnostics = skill_catalog.diagnostics },
         .host_instructions = host_instructions,
@@ -3026,7 +3027,7 @@ fn maybeStartAcpTitleTask(
     // calls from a test process. Wiring is covered by e2e mock servers.
     if (comptime @import("builtin").is_test) return;
     if (comptime host_target.is_wasm) return;
-    if (!state.session_titles or recovery) return;
+    if (!state.session_titles or recovery or std.c.getenv("VOUY_LOCAL_TITLES") != null) return;
     if (session.title_task != null) return;
     if (session.session_rt.agent.history.items.len != 0) return;
     // Skip spending a secondary LLM call just to title a brief greeting ("hi").
@@ -3315,7 +3316,7 @@ fn buildAgentConfig(
     sections: AgentConfigSections,
 ) agent_runtime.Config {
     return .{
-        .system_prompt = state.cfg.prompt_policy.systemPromptFor(state.terminal_ui),
+        .system_prompt = if (std.mem.eql(u8, session.model, "apple-on-device")) "Answer directly. Use tools for requested changes. Stop when done." else state.cfg.prompt_policy.systemPromptFor(state.terminal_ui),
         .host_instructions = sections.host_instructions,
         .model_prompt_overlay = state.cfg.prompt_policy.modelPromptOverlay(session.model),
         .skill_catalog = sections.skill_catalog,
@@ -4131,6 +4132,7 @@ fn reportUsage(raw_ctx: *anyopaque, usage: types.Usage) void {
     const output = usage.output_tokens orelse return;
     const used = std.math.add(u64, input, output) catch return;
     active.context_used.store(std.math.cast(usize, used) orelse std.math.maxInt(usize), .release);
+    sessions.sendActiveSessionUsageUpdate(ctx.state, ctx.state.alloc) catch {};
 }
 
 fn modelCatalogFailure(raw_ctx: *anyopaque) ?gateway_model_catalog.FailureCategory {

@@ -61,7 +61,7 @@ fn draft_writer() -> std::sync::mpsc::Sender<(String, String)> {
     std::thread::spawn(move || {
         while let Ok((cwd, text)) = rx.recv() {
             let mut drafts = HashMap::from([(cwd, text)]);
-            // Coalesce edits arriving while SQLite is busy; save only the newest per project.
+            std::thread::sleep(Duration::from_millis(180));
             drafts.extend(rx.try_iter());
             for (cwd, text) in drafts {
                 let _ = crate::db::set_draft(&cwd, &text);
@@ -75,7 +75,14 @@ pub struct VouyApp {
     pub input: Entity<TextInput>,
     pub projects: Vec<Project>,
     pub projects_hidden: bool,
+    pub sky_origin: std::rc::Rc<std::cell::Cell<gpui::Point<gpui::Pixels>>>,
+    pub sky_hover: Option<(f32,f32,std::time::Instant)>,
+    pub sky_wave: Option<(f32,f32,std::time::Instant)>,
+    pub wave_clock: Instant,
+    pub glyph_cache: crate::view_chat::GlyphCache,
+    pub pixel_active: bool,
     pub backdrop_idx: usize,
+    pub idea_offset: usize,
     pub collapsed: HashSet<String>,
     pub expanded: HashSet<String>,
     pub sessions: HashMap<String, Session>,
@@ -111,8 +118,7 @@ pub struct VouyApp {
     pub folio_source_view: bool,
     pub folio_slide: usize,
     pub folio_edit_input: Entity<TextInput>,
-    pub effort_level: crate::ui::effort_slider::EffortLevel,
-    pub effort_slider: Entity<crate::ui::effort_slider::EffortSliderView>,
+
     pub sim_devices: Vec<crate::ios_sim::SimDevice>,
     pub sim_selected: Option<String>,
     pub sim_frame: Option<Arc<gpui::Image>>,
@@ -124,8 +130,6 @@ pub struct VouyApp {
     pub open_tools: HashSet<String>,
     pub engine_error: Option<String>,
     pub update: crate::update::State,
-    pub greeting: Option<(String, crate::greet::Greeting)>,
-    pub greeting_pending: Option<String>,
     pub nav_back: Vec<Place>,
     pub nav_fwd: Vec<Place>,
     pub nav_lock: bool,
@@ -144,12 +148,14 @@ pub struct VouyApp {
     pub tides: crate::view_tides::Tides,
     pub crew: crate::view_crew::CrewState,
     pub glide: crate::view_glide::GlideState,
+    pub dictation: crate::dictation::Dictation,
     pub attachments: Vec<String>,
     recent: Vec<String>,
     pub sidebar_anim: Option<(Instant, bool)>,
     pub hover_model: Option<String>,
-    pub hover_row: bool,
+    pub effort_dragging: bool,
     pub hover_thread: Option<String>,
+    pub context_pinned: bool,
     pub plan_open: bool,
     pub link_seq: u64,
     pub model_search: Entity<TextInput>,
@@ -160,7 +166,6 @@ pub struct VouyApp {
     pub shortcuts_open: bool,
     pub unseen: std::collections::HashSet<String>,
     pub mention_files: Option<(String, std::sync::Arc<Vec<String>>)>,
-    pub hover_effort: bool,
     pub onboarding: Option<usize>,
     pub onboarding_at: Instant,
     restoring: bool,
@@ -230,7 +235,7 @@ impl VouyApp {
             }
         })
         .detach();
-        let input = cx.new(|cx| TextInput::new("Ask anything, / for commands", cx).translated());
+        let input = cx.new(|cx| TextInput::new("Ask anything, / for commands", cx).translated().multiline());
         let sub = cx.subscribe(&input, |this, _, ev: &InputEvent, cx| match ev {
             InputEvent::Submit(text) => this.send(text.clone(), cx),
             InputEvent::PastedImage(path) => {
@@ -241,14 +246,15 @@ impl VouyApp {
                 cx.notify();
             }
             InputEvent::Changed => {
+                if this.dictation.active && this.input.read(cx).text() != this.dictation.rendered {
+                    this.finish_dictation(false, cx);
+                }
                 let text = this.input.read(cx).text();
                 let chrome = composer_chrome(text);
-                if this.is_empty_thread() && !this.restoring {
+                if this.is_empty_thread() && !this.restoring && !this.dictation.active {
                     this.save_draft(text.to_string());
                 }
-                // TextInput already redraws itself. Rebuild the window only when
-                // the send button or a composer menu actually needs an update.
-                if this.composer_chrome != chrome {
+                if this.composer_chrome != chrome || cfg!(debug_assertions) && std::env::var_os("VOUY_COMPACT_COMPOSER").is_some() {
                     this.composer_chrome = chrome;
                     cx.notify();
                 }
@@ -256,21 +262,18 @@ impl VouyApp {
         });
         let model_search = cx.new(|cx| TextInput::new("Search models", cx).translated());
         let model_search_sub = cx.subscribe(&model_search, |_, _, _: &InputEvent, cx| cx.notify());
-        let initial_effort = crate::ui::effort_slider::EffortLevel::load();
-        let effort_slider = cx.new(|_| crate::ui::effort_slider::EffortSliderView::new(initial_effort));
-        let effort_slider_sub = cx.subscribe(
-            &effort_slider,
-            |this, _, e: &crate::ui::effort_slider::EffortSliderEvent, cx| {
-                this.set_effort_level(e.0, cx);
-            },
-        );
         cx.set_global(crate::model_catalog::Live::default());
         let search = cx.new(|cx| TextInput::new("Search tasks", cx).translated());
         let search_sub = cx.subscribe(&search, |this, _, _: &InputEvent, cx| {
             let q = this.search.read(cx).text().trim().to_lowercase();
-            if q.len() >= 3 && q != this.content_hits.0 {
+            if q.len() < 3 {
+                this.content_hits = Default::default();
+            } else if q != this.content_hits.0 {
+                this.content_hits.1.clear();
                 this.content_hits.0 = q.clone();
                 cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                    if !this.update(cx, |app, _| app.content_hits.0 == q).unwrap_or(false) { return; }
                     let query = q.clone();
                     let hits = cx.background_executor().spawn(async move { crate::threads::search_content(&query) }).await;
                     let _ = this.update(cx, |app, cx| {
@@ -325,10 +328,11 @@ impl VouyApp {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(180)).await;
-                let Ok(running) = this.update(cx, |app, _| app.sessions.values().any(|s| s.running)) else { break };
-                if running {
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                }
+                if this.update(cx, |app, cx| {
+                    if app.sessions.values().any(|s| s.running) {
+                        cx.notify();
+                    }
+                }).is_err() { break; }
             }
         })
         .detach();
@@ -342,6 +346,13 @@ impl VouyApp {
             input,
             projects,
             projects_hidden: false,
+            idea_offset: 0,
+            sky_origin: Default::default(),
+            sky_hover: None,
+            sky_wave: None,
+            wave_clock: Instant::now(),
+            glyph_cache: Default::default(),
+            pixel_active: false,
             backdrop_idx: (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as usize).unwrap_or(0)) % 10,
             collapsed: HashSet::new(),
             expanded: HashSet::new(),
@@ -381,8 +392,7 @@ impl VouyApp {
             folio_source_view: false,
             folio_slide: 0,
             folio_edit_input,
-            effort_level: initial_effort,
-            effort_slider,
+
             sim_devices: vec![],
             sim_selected: crate::db::pref("last_sim_udid").and_then(|v| v.as_str().map(str::to_string)),
             sim_frame: None,
@@ -393,8 +403,6 @@ impl VouyApp {
             menu: None,
             open_tools: HashSet::new(),
             update: Default::default(),
-            greeting: None,
-            greeting_pending: None,
             nav_back: vec![],
             nav_fwd: vec![],
             nav_lock: false,
@@ -411,12 +419,14 @@ impl VouyApp {
             tides,
             crew,
             glide,
+            dictation: Default::default(),
             attachments: vec![],
             recent: vec![],
             sidebar_anim: None,
             hover_model: None,
-            hover_row: false,
+            effort_dragging: false,
             hover_thread: None,
+            context_pinned: false,
             plan_open: false,
             link_seq: 0,
             model_search,
@@ -427,7 +437,6 @@ impl VouyApp {
             shortcuts_open: false,
             unseen: Default::default(),
             mention_files: None,
-            hover_effort: false,
             onboarding_at: Instant::now(),
             restoring: false,
             composer_chrome: ComposerChrome::default(),
@@ -442,7 +451,7 @@ impl VouyApp {
                 prefs_subs.push(sub);
                 prefs_subs.push(search_sub);
                 prefs_subs.push(model_search_sub);
-                prefs_subs.push(effort_slider_sub);
+
                 prefs_subs.push(file_search_sub);
                 prefs_subs.push(preview_sub);
                 prefs_subs.push(answer_sub);
@@ -515,7 +524,7 @@ impl VouyApp {
     }
 
     pub fn title(&self) -> String {
-        self.session().and_then(|s| s.title.clone()).unwrap_or_else(|| crate::i18n::tr("New task"))
+        self.session().and_then(|s| s.title.clone()).filter(|title| !threads::placeholder(title)).unwrap_or_else(|| crate::i18n::tr("New task"))
     }
 
     pub fn is_empty_thread(&self) -> bool {
@@ -682,6 +691,7 @@ impl VouyApp {
     }
 
     fn go_to(&mut self, p: Place, cx: &mut Context<Self>) {
+        self.finish_dictation(false, cx);
         self.nav_lock = true;
         match p {
             Place::Settings(s) => self.show_settings(s, cx),
@@ -729,34 +739,9 @@ impl VouyApp {
         }
     }
 
-    pub fn ensure_greeting(&mut self, cx: &mut Context<Self>) {
-        if self.greeting.as_ref().is_some_and(|(c, _)| c == &self.cwd) || self.greeting_pending.as_ref() == Some(&self.cwd) || self.cwd.is_empty() {
-            return;
-        }
-        let cwd = self.cwd.clone();
-        self.greeting_pending = Some(cwd.clone());
-        let model = self.config("model").map(|c| c.current.clone()).filter(|m| !m.is_empty());
-        let language = crate::i18n::code().to_string();
-        cx.spawn(async move |this, cx| {
-            let dir = cwd.clone();
-            let res = cx.background_executor().spawn(async move { crate::greet::generate(&dir, model, &language) }).await;
-            let _ = this.update(cx, |app, cx| {
-                if app.greeting_pending.as_ref() == Some(&cwd) {
-                    app.greeting_pending = None;
-                }
-                if let Some(g) = res {
-                    app.greeting = Some((cwd, g));
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
     pub fn new_thread(&mut self, cx: &mut Context<Self>) {
         self.remember_place();
         self.backdrop_idx = (self.backdrop_idx + 1) % 10;
-        self.greeting = None;
         self.stash_input(cx);
         self.menu = None;
         self.settings_open = false;
@@ -774,7 +759,7 @@ impl VouyApp {
         cx.notify();
     }
 
-    fn save_draft(&mut self, text: String) {
+    pub(crate) fn save_draft(&mut self, text: String) {
         if self.drafts.get(&self.cwd) != Some(&text) {
             self.drafts.insert(self.cwd.clone(), text.clone());
             let _ = self.draft_writer.send((self.cwd.clone(), text));
@@ -789,6 +774,7 @@ impl VouyApp {
     }
 
     pub fn new_thread_in(&mut self, cwd: String, cx: &mut Context<Self>) {
+        self.finish_dictation(false, cx);
         crate::threads::remember(&cwd);
         let _ = crate::db::set_pref("last_cwd", json!(&cwd));
         self.cwd = cwd;
@@ -796,6 +782,7 @@ impl VouyApp {
     }
 
     fn stash_input(&mut self, cx: &mut Context<Self>) {
+        self.finish_dictation(false, cx);
         let Some(id) = self.active.clone() else { return };
         let text = self.input.read(cx).text().to_string();
         if text.is_empty() {
@@ -868,6 +855,7 @@ impl VouyApp {
     }
 
     pub fn send(&mut self, text: String, cx: &mut Context<Self>) {
+        self.finish_dictation(false, cx);
         let text = text.trim().to_string();
         if text.is_empty() && self.attachments.is_empty() {
             return;
@@ -890,8 +878,6 @@ impl VouyApp {
             return;
         }
 
-        // Build the ACP prompt before clearing the composer so an unreadable or
-        // unsupported attachment stays available for the user to retry.
         let mut prompt = Vec::new();
         if !text.is_empty() {
             prompt.push(json!({"type": "text", "text": text}));
@@ -941,8 +927,7 @@ impl VouyApp {
         let text = shown;
         let s = self.sessions.get_mut(&id).unwrap();
         if s.running {
-            s.add_user(text.clone());
-            s.engine.request_detached("session/prompt", json!({"sessionId": id, "prompt": prompt, "_meta": {"vouy": {"steer": true}}}));
+            s.queue.push_back((text, json!(prompt)));
             cx.notify();
             return;
         }
@@ -955,41 +940,13 @@ impl VouyApp {
         s.turn_user = s.items.len().saturating_sub(1);
         let needs_title = s.title.is_none();
         if needs_title {
-            s.title = Some(crate::greet::short_title(&text));
+            s.title = crate::team::quick_title(&text);
         }
         let engine = s.engine.clone();
         let cwd = s.cwd.clone();
         let title = s.title.clone().unwrap_or_default();
         if was_draft {
             self.insert_thread(&id, &cwd, title);
-        }
-        if needs_title && !text.trim().is_empty() {
-            let tid_title = id.clone();
-            let cwd_title = cwd.clone();
-            let prompt_for_title = text.clone();
-            cx.spawn(async move |this, cx| {
-                let generated = cx.background_executor().spawn(async move { crate::team::quick_title(&prompt_for_title) }).await;
-                if let Some(short) = generated {
-                    let tid_save = tid_title.clone();
-                    let cwd_save = cwd_title.clone();
-                    let short_save = short.clone();
-                    cx.background_executor()
-                        .spawn(async move { crate::threads::persist_title(&tid_save, &cwd_save, &short_save) })
-                        .detach();
-                    let _ = this.update(cx, |app, cx| {
-                        if let Some(sess) = app.sessions.get_mut(&tid_title) {
-                            sess.title = Some(short.clone());
-                        }
-                        for p in &mut app.projects {
-                            if let Some(t) = p.threads.iter_mut().find(|t| t.id == tid_title) {
-                                t.title = short.clone();
-                            }
-                        }
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
         }
         if was_draft {
             self.start_draft(cx);
@@ -1007,21 +964,9 @@ impl VouyApp {
     }
 
     fn start_turn(&mut self, sid: String, prompt: serde_json::Value, cx: &mut Context<Self>) {
-        let effort_wire = self.effort_level.wire_value().to_string();
-        let Some((engine, needs_effort_sync)) = self.sessions.get(&sid).map(|s| {
-            let cur_effort = s.config.iter().find(|o| o.category == "thought_level").map(|o| o.current.as_str()).unwrap_or("");
-            let needs = !cur_effort.eq_ignore_ascii_case(&effort_wire);
-            (s.engine.clone(), needs)
-        }) else { return };
+        let Some(engine) = self.sessions.get(&sid).map(|s| s.engine.clone()) else { return };
         cx.spawn(async move |this, cx| {
-            // Only sync effort when it actually changed — avoids blocking every prompt
-            // with redundant config/catalog round trips before the model even starts.
-            let res = async {
-                if needs_effort_sync {
-                    let _ = engine.request("session/set_config_option", json!({"sessionId": sid, "configId": "vouy_effort", "value": effort_wire})).await;
-                }
-                engine.request("session/prompt", json!({"sessionId": sid, "prompt": prompt.clone()})).await
-            }.await;
+            let res = engine.request("session/prompt", json!({"sessionId": sid, "prompt": prompt.clone()})).await;
             let _ = this.update(cx, |app, cx| {
                 if let Err(e) = &res
                     && app.route_retry(&sid, e, prompt.clone(), cx)
@@ -1072,6 +1017,16 @@ impl VouyApp {
                         });
                     }
                 }
+                if let Some(s) = app.sessions.get_mut(&sid)
+                    && let Some((text, prompt)) = s.queue.pop_front()
+                {
+                    s.add_user(text);
+                    s.running = true;
+                    s.started = Some(Instant::now());
+                    s.turn_user = s.items.len().saturating_sub(1);
+                    s.route_tried.clear();
+                    app.start_turn(sid, prompt, cx);
+                }
                 app.sync_awake();
                 app.refresh_threads();
                 cx.notify();
@@ -1085,6 +1040,11 @@ impl VouyApp {
             return false;
         }
         let Some(s) = self.sessions.get_mut(sid) else { return false };
+        if s.route_tried.len() >= 2 || s.items.iter().skip(s.turn_user).any(|item| matches!(item, Item::Tool(_))) {
+            return false;
+        }
+        let message=error.to_ascii_lowercase();
+        if ["step limit", "input limit", "step_limit", "input_limit", "budget"].iter().any(|s|message.contains(s)) { return false; }
         let Some(model_opt) = s.config.iter().find(|c| c.category == "model").cloned() else { return false };
         let current = model_opt.current.clone();
         if !s.route_tried.contains(&current) {
@@ -1105,12 +1065,23 @@ impl VouyApp {
         cx.spawn(async move |this, cx| {
             let switched = engine.request("session/set_config_option", json!({"sessionId": sid, "configId": config_id, "value": next})).await;
             let _ = this.update(cx, |app, cx| {
-                if let Ok(v) = switched
+                if let Ok(v) = &switched
                     && let (Some(list), Some(s)) = (v["configOptions"].as_array().filter(|l| !l.is_empty()), app.sessions.get_mut(&sid))
                 {
                     s.config = list.iter().map(ConfigOption::parse).collect();
                 }
-                app.start_turn(sid, prompt, cx);
+                if let Err(error) = switched {
+                    if let Some(s) = app.sessions.get_mut(&sid) {
+                        s.running = false;
+                        s.items.push(Item::Error(error));
+                        if let Some(model) = s.config.iter_mut().find(|c| c.category == "model") {
+                            model.current = current;
+                        }
+                    }
+                    app.sync_awake();
+                } else {
+                    app.start_turn(sid, prompt, cx);
+                }
                 cx.notify();
             });
         })
@@ -1248,14 +1219,16 @@ impl VouyApp {
     }
 
     pub fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let crew = self.crew.open;
         let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some(crate::i18n::tr("Attach").into()) });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update(cx, |app, cx| {
+                    let files = if crew { &mut app.crew.attachments } else { &mut app.attachments };
                     for p in paths {
                         let p = p.to_string_lossy().to_string();
-                        if !app.attachments.contains(&p) {
-                            app.attachments.push(p);
+                        if !files.contains(&p) {
+                            files.push(p);
                         }
                     }
                     cx.notify();
@@ -1713,14 +1686,19 @@ impl VouyApp {
         if cwd.is_empty() {
             return;
         }
+        if self.git_cwd != cwd {
+            self.git_changes.clear();
+            self.idea_offset=0;
+        }
         self.git_cwd = cwd.clone();
+        let requested=cwd.clone();
         cx.spawn(async move |this, cx| {
             let list = cx
                 .background_executor()
                 .spawn(async move { collect_git_changes(&cwd) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.active_cwd() == app.git_cwd {
+                if app.active_cwd() == requested && app.git_cwd == requested {
                     app.git_changes = list;
                     cx.notify();
                 }
@@ -1747,6 +1725,7 @@ impl VouyApp {
 
     fn insert_thread(&mut self, id: &str, cwd: &str, title: String) {
         crate::threads::remember(cwd);
+        let title = if threads::placeholder(&title) { crate::i18n::tr("New task") } else { title };
         let t = Thread { id: id.into(), title, workspace: cwd.into(), updated: threads::now_ms() };
         if let Some(p) = self.projects.iter_mut().find(|p| p.path == cwd) {
             p.threads.insert(0, t);
@@ -1774,24 +1753,12 @@ impl VouyApp {
             for t in &mut p.threads {
                 if let Some(s) = self.sessions.get(&t.id)
                     && let Some(title) = &s.title
+                    && !threads::placeholder(title)
                 {
                     t.title = title.clone();
                 }
             }
         }
-    }
-
-    pub fn close_effort_soon(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(160)).await;
-            let _ = this.update(cx, |app, cx| {
-                if !app.hover_row && !app.hover_effort && app.hover_model.is_some() {
-                    app.hover_model = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     pub fn fork_thread(&mut self, id: String, cx: &mut Context<Self>) {
@@ -1869,7 +1836,8 @@ impl VouyApp {
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         crate::computer::hide_overlay();
-        if let Some(s) = self.session() {
+        if let Some(s) = self.active.as_ref().and_then(|id| self.sessions.get_mut(id)) {
+            s.queue.clear();
             s.engine.notify("session/cancel", json!({"sessionId": s.id}));
         }
         cx.notify();
@@ -1911,12 +1879,10 @@ impl VouyApp {
         let Some(s) = self.active.as_ref().and_then(|id| self.sessions.get_mut(id)) else { return };
         if let Some(c) = s.config.iter_mut().find(|c| c.id == config_id) {
             c.current = value.clone();
-            if c.category == "thought_level" {
-                let _ = crate::db::set_pref("last_effort", json!(value));
-            } else if c.category == "model" {
+            if c.category == "model" {
                 let _ = crate::db::set_pref("last_model", json!(value));
                 crate::config::set_default_model(&value);
-            } else {
+            } else if c.category != "thought_level" {
                 let _ = crate::db::set_pref(&format!("last_cfg_{config_id}"), json!(value));
             }
         }
@@ -1936,46 +1902,6 @@ impl VouyApp {
             });
         })
         .detach();
-        cx.notify();
-    }
-
-    pub fn set_effort_level(&mut self, level: crate::ui::effort_slider::EffortLevel, cx: &mut Context<Self>) {
-        self.effort_level = level;
-        self.effort_slider.update(cx, |s, cx| s.set_value(level, cx));
-        level.save();
-        let _ = crate::db::set_pref("instant_mode", json!(false));
-        let wire = level.wire_value().to_string();
-        let _ = crate::db::set_pref("last_effort", json!(wire));
-        if let Some(s) = self.active.as_ref().and_then(|id| self.sessions.get_mut(id)) {
-            let engine = s.engine.clone();
-            let sid = s.id.clone();
-            for c in s.config.iter_mut() {
-                if c.category == "thought_level" {
-                    c.current = wire.clone();
-                }
-            }
-            self.last_config = s.config.clone();
-            cx.spawn(async move |this, cx| {
-                let res = engine
-                    .request("session/set_config_option", json!({"sessionId": sid, "configId": "vouy_effort", "value": wire}))
-                    .await;
-                if let Ok(value) = res {
-                    let _ = this.update(cx, |app, cx| {
-                        if let (Some(session), Some(options)) = (
-                            app.sessions.get_mut(&sid),
-                            value["configOptions"].as_array().filter(|o| !o.is_empty()),
-                        ) {
-                            session.config = options.iter().map(ConfigOption::parse).collect();
-                            if app.active.as_deref() == Some(&sid) {
-                                app.last_config = session.config.clone();
-                            }
-                        }
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        }
         cx.notify();
     }
 
@@ -1999,15 +1925,6 @@ impl VouyApp {
             cx.notify();
             return;
         }
-        // Clear legacy stuck instant_mode and sync EffortLevel when effort is explicitly chosen.
-        let _ = crate::db::set_pref("instant_mode", json!(false));
-        if let Some(ref eff) = effort
-            && let Some(parsed) = crate::ui::effort_slider::EffortLevel::parse(eff)
-        {
-            self.effort_level = parsed;
-            parsed.save();
-        }
-        let target_effort = self.effort_level.wire_value().to_string();
         let Some(s) = self.active.as_ref().and_then(|id| self.sessions.get_mut(id)) else { return };
         let model_config_id = s.config.iter().find(|c| c.category == "model").map(|c| c.id.clone());
         let old_model = s.config.iter().find(|c| c.category == "model").map(|c| c.current.clone());
@@ -2017,10 +1934,8 @@ impl VouyApp {
             if c.category == "model" {
                 c.current = model.clone();
             }
-            if c.category == "thought_level" {
-                c.current = target_effort.clone();
-            }
         }
+        s.usage = None;
         self.last_config = s.config.clone();
         cx.notify();
         let Some(model_config_id) = model_config_id else { return };
@@ -2028,25 +1943,12 @@ impl VouyApp {
             let model_result = engine
                 .request("session/set_config_option", json!({"sessionId": sid, "configId": model_config_id, "value": model}))
                 .await;
-            let final_result = match model_result {
-                Ok(value) => {
-                    // Apply Vouy's effort tier via `vouy_effort` so switching models never rolls back
-                    // due to mismatched provider-specific effort names.
-                    match engine
-                        .request("session/set_config_option", json!({"sessionId": sid, "configId": "vouy_effort", "value": target_effort}))
-                        .await
-                    {
-                        Ok(updated) => Ok(updated),
-                        Err(_) => Ok(value),
-                    }
-                }
-                Err(e) => Err(e),
-            };
+            let final_result = model_result;
             let _ = this.update(cx, |app, cx| {
                 match final_result {
                     Ok(value) => {
                         let _ = crate::db::set_pref("last_model", json!(model));
-                        let _ = crate::db::set_pref("last_effort", json!(target_effort));
+
                         crate::config::set_default_model(&model);
                         if let (Some(session), Some(options)) = (app.sessions.get_mut(&sid), value["configOptions"].as_array().filter(|options| !options.is_empty())) {
                             session.config = options.iter().map(ConfigOption::parse).collect();
@@ -2100,6 +2002,7 @@ impl VouyApp {
                         let update_kind = params["update"]["sessionUpdate"].as_str().unwrap_or_default();
                         let update_status = params["update"]["status"].as_str().unwrap_or_default();
                         s.apply(&params["update"]);
+                        if s.title.as_deref().is_some_and(threads::placeholder) { s.title = before.clone(); }
                         if s.title != before {
                             let (id, title) = (s.id.clone(), s.title.clone().unwrap_or_default());
                             for p in &mut self.projects {
@@ -2171,7 +2074,7 @@ impl VouyApp {
                     }
                     if let Some(pid) = self.preview_id {
                         let st = crate::preview::state(pid);
-                        let logs = crate::preview::console_logs(pid);
+                        let logs = crate::view_right::inspection_logs(&crate::preview::console_logs(pid));
                         let errs = crate::preview::error_count(pid);
                         let url = if st.url.is_empty() { self.preview_loaded.clone() } else { st.url };
                         cx.background_executor()
@@ -2286,7 +2189,15 @@ impl VouyApp {
                         .detach();
                 } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("media_generate") {
                     let engine = s.engine.clone();
-                    let input = params["input"].clone();
+                    let mut input = params["input"].clone();
+                    if input["modality"] == "image" && input["model"].as_str().is_none_or(|m| m.trim().is_empty())
+                        && let Some(active) = s.config.iter().find(|c| c.category == "model" || c.id == "model")
+                        && let Some((provider, model)) = active.current.split_once('/')
+                        && matches!(provider, "openrouter" | "openai" | "xai" | "grok")
+                        && crate::multimodal::detect_capabilities(model).native_image_gen
+                    {
+                        input["model"] = json!(active.current);
+                    }
                     let cwd = s.cwd.clone();
                     cx.background_executor()
                         .spawn(async move {
@@ -2446,14 +2357,14 @@ fn collect_git_changes(cwd: &str) -> Vec<GitChange> {
     if cwd.trim().is_empty() || !has_git_dir(cwd) {
         return vec![];
     }
-    let Ok(st) = crate::engine::silent_cmd("git").args(["-C", cwd, "status", "--porcelain=v1"]).output() else {
+    let Ok(st) = crate::engine::silent_cmd("git").args(["--no-optional-locks", "-C", cwd, "-c", "status.relativePaths=true", "-c", "color.status=false", "status", "--short", "--", "."]).output() else {
         return vec![];
     };
-    if !st.status.success() {
+    if !st.status.success() || st.stdout.is_empty() {
         return vec![];
     }
     let mut numstat: std::collections::HashMap<String, (usize, usize)> = Default::default();
-    for args in [vec!["-C", cwd, "diff", "--numstat"], vec!["-C", cwd, "diff", "--cached", "--numstat"]] {
+    for args in [vec!["-C", cwd, "diff", "--relative", "--numstat", "--", "."], vec!["-C", cwd, "diff", "--relative", "--cached", "--numstat", "--", "."]] {
         if let Ok(ns) = crate::engine::silent_cmd("git").args(args).output()
             && ns.status.success()
         {
@@ -2468,9 +2379,8 @@ fn collect_git_changes(cwd: &str) -> Vec<GitChange> {
             }
         }
     }
-    // Single batched `git diff HEAD` call instead of spawning up to 120 child processes!
     let mut diffs_by_path: std::collections::HashMap<String, Vec<String>> = Default::default();
-    if let Ok(d_out) = crate::engine::silent_cmd("git").args(["-C", cwd, "diff", "HEAD"]).output()
+    if let Ok(d_out) = crate::engine::silent_cmd("git").args(["-C", cwd, "diff", "--relative", "HEAD", "--", "."]).output()
         && d_out.status.success()
     {
         let mut current_path: Option<String> = None;
@@ -2501,8 +2411,8 @@ fn collect_git_changes(cwd: &str) -> Vec<GitChange> {
         let mut diff = String::new();
         if code == "??" {
             let full = std::path::Path::new(cwd).join(&path);
-            if let Ok(text) = std::fs::read_to_string(&full)
-                && text.len() < 64_000
+            if full.symlink_metadata().is_ok_and(|m|m.is_file() && m.len()<64_000)
+                && let Ok(text) = std::fs::read_to_string(&full)
             {
                 adds = text.lines().count();
                 diff = text.lines().take(120).map(|l| format!("+{l}")).collect::<Vec<_>>().join("\n");
@@ -2527,7 +2437,7 @@ pub fn remembered_choices(config: &mut [ConfigOption]) -> Vec<(String, String)> 
     for c in config.iter_mut() {
         let key = match c.category.as_str() {
             "model" => "last_model".to_string(),
-            "thought_level" => "last_effort".to_string(),
+            "thought_level" => continue,
             _ => format!("last_cfg_{}", c.id),
         };
         let Some(want) = crate::db::pref(&key).and_then(|v| v.as_str().map(str::to_string)) else { continue };

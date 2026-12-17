@@ -1,4 +1,4 @@
-use gpui::{Anchor, AnimationExt, AnyElement, ClipboardItem, Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Window, anchored, deferred, div, prelude::*, px};
+use gpui::{Focusable, Anchor, AnimationExt, AnyElement, ClipboardItem, Context, IntoElement, ParentElement, Render, SharedString, Styled, Window, anchored, deferred, div, prelude::*, px};
 
 use crate::app::VouyApp;
 use crate::i18n::tr;
@@ -10,6 +10,134 @@ use crate::view_settings::Section;
 use crate::{FocusComposer, GoBack, GoForward, NewThread, OpenFolder, OpenSettings, SearchThreads, ShowShortcuts, StopTask, ToggleRightPanel, ToggleSidebar};
 
 const WIDTH: f32 = 720.;
+
+#[derive(Default)]
+pub(crate) struct GlyphCache {
+    key: (usize, usize, usize, i32),
+    rows: Vec<(SharedString, f32)>,
+}
+
+fn greeting_type(line: String, color: gpui::Hsla) -> gpui::StyledText {
+    let mut runs = Vec::new();
+    let mut push = |len:usize, face:&'static str| {
+        if len == 0 { return; }
+        runs.push(gpui::TextRun {
+            len,
+            font: gpui::Font {
+                weight: match face {
+                    "Lobster" | "Instrument Serif" => gpui::FontWeight::NORMAL,
+                    "Syne" => gpui::FontWeight::EXTRA_BOLD,
+                    _ => gpui::FontWeight::BOLD,
+                },
+                fallbacks: Some(crate::assets::emoji_fallbacks()),
+                ..gpui::font(face)
+            },
+            color, background_color: None, underline: None, strikethrough: None,
+        });
+    };
+    let mut offset = 0;
+    if crate::i18n::code() == "en" {
+        for word in line.split_whitespace() {
+            let key = word.trim_end_matches([',','?']);
+            let (split, first, last) = match key {
+                "next" | "make" => (2, "Lobster", "Syne"),
+                "build" | "design" | "ship" => (1, "Syne", "Lobster"),
+                "explore" | "start" | "closer" => (2, "Syne", "Lobster"),
+                "Back" | "mind" => (1, "Instrument Serif", "Lobster"),
+                _ => continue,
+            };
+            let start = line.find(word).unwrap();
+            push(start, "Geist");
+            push(split, first);
+            push(key.len()-split, last);
+            offset = start + key.len();
+            break;
+        }
+    }
+    push(line.len()-offset, "Geist");
+    gpui::StyledText::new(line).with_runs(runs)
+}
+
+fn smooth(v: f32) -> f32 {
+    let v = v.clamp(0., 1.);
+    v * v * (3. - 2. * v)
+}
+
+fn sky(x: f32, y: f32) -> (f32, f32) {
+    let radius = (0.50 * x).hypot(1.20 - y);
+    let arc = 1.20 - radius;
+    let crown = smooth((0.42 - arc) / 0.52);
+    let spread = smooth((x.abs() - 0.12) / 0.83);
+    let intensity = 0.24 + 0.38 * crown + 0.44 * spread * smooth((0.54 - y) / 0.42);
+    let edge = 1. - 0.32 * smooth((x.abs() - 0.65) / 0.35) * smooth(y / 0.48);
+    let fade = smooth((0.81 - arc) / 0.60) * smooth((1. - y) / 0.19);
+    (intensity, edge * fade)
+}
+
+const WAVE_STEPS: usize = 12;
+
+fn wave(x: f32, y: f32, phase: f32) -> f32 {
+    let angle = x * 4.5 - phase;
+    (0.083 * angle.sin() + 0.022 * (2. * angle + y * 4.).sin()) * smooth((0.87 - y) / 0.32)
+}
+
+fn horizon(dark: bool, step: usize) -> std::sync::Arc<gpui::RenderImage> {
+    static CACHE: [std::sync::OnceLock<std::sync::Arc<gpui::RenderImage>>; WAVE_STEPS * 2] =
+        [const { std::sync::OnceLock::new() }; WAVE_STEPS * 2];
+    CACHE[dark as usize + 2 * step]
+        .get_or_init(|| {
+            let palette = [
+                [30., 63., 216.],
+                [246., 248., 255.],
+                [165., 216., 255.],
+                [56., 189., 248.],
+            ];
+            let phase = std::f32::consts::TAU * step as f32 / WAVE_STEPS as f32;
+            let pixels = image::RgbaImage::from_fn(560, 280, |i, j| {
+                let x = i as f32 / 279.5 - 1.;
+                let y = j as f32 / 279.;
+                let (value, alpha) = sky(x, y + wave(x, y, phase));
+                let alpha = alpha * if (i + j) % 2 == 0 { 1. } else { 0.82 };
+                let tone = smooth((value - 0.30) / 0.70) * 3.;
+                let k = (tone as usize).min(2);
+                let grain = ((i * 137 + j * 379 + i * j * 53) % 97) as f32 / 97. - 0.5;
+                let channel = |c: usize| {
+                    (palette[k][c]
+                        + (palette[k + 1][c] - palette[k][c]) * (tone - k as f32)
+                        + grain * 9.) as u8
+                };
+                image::Rgba([
+                    channel(2),
+                    channel(1),
+                    channel(0),
+                    (alpha * if dark { 219. } else { 126. }) as u8,
+                ])
+            });
+            std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(pixels)]))
+        })
+        .clone()
+}
+
+#[test]
+fn wave_loop_is_continuous() {
+    for x in [-1.,-0.4,0.,0.4,1.] {
+        assert!((wave(x,0.3,0.) - wave(x,0.3,std::f32::consts::TAU)).abs()<0.00001);
+        assert_eq!(wave(x,0.95,1.),0.);
+    }
+}
+
+#[test]
+fn horizon_edges() {
+    for i in 0..=100 {
+        let u = i as f32 / 100.;
+        assert_eq!(sky(2. * u - 1., 1.).1, 0.);
+        assert!(sky(2. * u - 1., 0.).1 > 0.95);
+    }
+    assert!(sky(0., 0.28).1 > 0.85);
+    assert!(sky(0., 0.60).1 > 0.2);
+    assert!(sky(0.8, 0.60).1 > sky(0., 0.60).1);
+    assert!(sky(1., 0.28).1 > 0.7);
+}
 
 fn desktop_title(c: &ToolCall) -> Option<String> {
     if c.name != "computer_use" {
@@ -242,7 +370,7 @@ impl VouyApp {
     fn render_thought(&self, idx: usize, text: &str, done: bool, secs: u64, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let key = format!("th-{idx}");
-        let open = self.open_tools.contains(&key);
+        let open = self.open_tools.contains(&key) == done;
         let k2 = key.clone();
         let group = SharedString::from(format!("thg-{idx}"));
         let body = text.trim();
@@ -654,10 +782,6 @@ impl VouyApp {
                         let live = running && bi == n;
                         let last_agent = (st..bi).rev().find(|k| matches!(&blocks[*k], Block::One(j) if matches!(s.items[*j], Item::Agent { .. })));
                         let end = if live {
-                            // During a long live run, cleanly fold completed earlier
-                            // steps once there are >3 work blocks so the transcript
-                            // never floods or jumbles, while keeping the active
-                            // step(s) crisp and visible right below.
                             let keep_tail = 2usize;
                             let fold_end = bi.saturating_sub(keep_tail);
                             if fold_end > st + 1
@@ -820,8 +944,8 @@ impl VouyApp {
                     .max_w(px(WIDTH))
                     .mx_auto()
                     .px(px(28.))
-                    .pt(px(12.))
-                    .pb(px(32.))
+                    .pt(px(24.))
+                    .pb(px(36.))
                     .flex()
                     .flex_col()
                     .children(out)
@@ -851,19 +975,19 @@ impl VouyApp {
             .max_h(px(340.))
             .overflow_y_scroll()
             .p(px(5.))
-            .rounded(px(14.))
+            .rounded(px(16.))
             .bg(t.menu)
-            .shadow_lg()
             .occlude()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.menu = None;
                 cx.notify();
             }))
             .children(items);
-        deferred(anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(div().mb(px(34.)).child(crate::ui::appear(SharedString::from(format!("pop-{id}")), list, 4.)))).priority(1).into_any_element()
+        deferred(anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(div().pb(px(35.)).child(crate::ui::appear(SharedString::from(format!("pop-{id}")), list, 4.)))).priority(1).into_any_element()
     }
 
-    fn context_ring(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn context_usage(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.is_empty_thread() { return None; }
         let t = *Theme::get(cx);
         let model_id = self.config("model").map(|m| m.current.clone()).unwrap_or_default();
         let fallback_window = crate::multimodal::detect_capabilities(&model_id).context_window;
@@ -878,15 +1002,15 @@ impl VouyApp {
         let pct = ((f * 100.).round() as u64).min(100);
         let color = if f > 0.85 { t.danger } else if f > 0.6 { t.soft } else { t.muted };
         let window_label = crate::multimodal::format_context_window(size);
-        let summary = if used > 0 {
-            format!("{} / {}", short_tokens(used), window_label)
-        } else {
-            window_label.clone()
-        };
         Some(
             div()
-                .id("ctx-ring")
-                .group("ctx-ring")
+                .id("ctx-usage")
+                .group("ctx-usage")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.context_pinned = !this.context_pinned;
+                    cx.notify();
+                }))
                 .relative()
                 .h(px(28.))
                 .px(px(7.))
@@ -906,27 +1030,31 @@ impl VouyApp {
                         .py(px(6.))
                         .rounded(px(9.))
                         .bg(t.menu)
-                        .shadow_lg()
+                        .shadow_sm()
                         .text_size(px(11.5))
                         .text_color(t.soft)
-                        .invisible()
-                        .group_hover("ctx-ring", |s| s.visible())
+                        .when(!self.context_pinned, |d| d.invisible())
+                        .group_hover("ctx-usage", |s| s.visible())
                         .child(if used > 0 {
                             crate::tf!("{u} of {s} context used ({pct}%)", u = short_tokens(used), s = window_label.clone(), pct = pct)
                         } else {
                             crate::tf!("Context window: {s} tokens", s = window_label.clone())
                         }),
                 )
-                .child(crate::ui::ring::ring(f, 14., t.line_strong, color))
-                .child(div().text_size(px(11.5)).font_family("Geist Mono").text_color(color).child(summary))
+                .child(crate::ui::ring::ring(f, 15., t.line_strong, color))
+                .child(div().text_size(px(11.5)).text_color(color).child(window_label))
                 .into_any_element(),
         )
     }
 
     pub(crate) fn model_selector(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = *Theme::get(cx);
-        let dark = t.is_dark();
-        let model = self.config("model")?.clone();
+
+        let mut model = self.config("model")?.clone();
+        if self.crew.open && let Some(id) = self.crew.selected.as_ref()
+            && let Some(name) = self.crew.bots.iter().find(|b| &b.id == id).and_then(|b| b.model.as_ref()) {
+            model.current = name.clone();
+        }
         let open = self.menu.as_deref() == Some("model");
         let (provider, current_id) = match model.current.split_once('/') {
             Some((p, m)) => (p.to_string(), m.to_string()),
@@ -934,25 +1062,9 @@ impl VouyApp {
         };
         let raw = model.options.iter().find(|o| o.value == model.current).map(|o| o.name.clone()).unwrap_or(current_id.clone());
         let name = crate::brand::model_name(&raw);
-        let effort_opt = self.config("thought_level");
-        let current_choice = model.options.iter().find(|o| o.value == model.current);
-        let supported_efforts: Vec<(String, String)> = current_choice
-            .and_then(|c| model_efforts(c, &model.current, effort_opt))
-            .unwrap_or_else(|| {
-                effort_opt
-                    .map(|e| {
-                        e.options
-                            .iter()
-                            .filter(|o| o.value != "auto" && !o.name.eq_ignore_ascii_case("default"))
-                            .map(|o| (o.value.clone(), o.name.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            });
-        let supports_effort = !supported_efforts.is_empty();
-        let effort_level = self.effort_level;
-        let effort_label = effort_level.label();
         let brand = crate::brand::provider_icon(&provider, &raw);
+        let effort = self.config("thought_level").filter(|e| !self.crew.open && !self.glide.open && e.options.len()>1
+            && model.options.iter().find(|c|c.value==model.current).and_then(|c|c.efforts.as_ref()).is_none_or(|levels|!levels.is_empty()));
         let menu = if open {
             let mut left: Vec<AnyElement> = vec![div().px(px(4.)).pt(px(2.)).pb(px(6.)).child(self.model_search.clone()).into_any_element()];
             let query = self.model_search.read(cx).text().trim().to_lowercase();
@@ -976,14 +1088,13 @@ impl VouyApp {
                 left.push(
                     div()
                         .id(SharedString::from(format!("mm-{}", c.value)))
-                        .h(px(32.))
+                        .h(px(28.))
                         .px(px(9.))
                         .flex()
                         .items_center()
-                        .gap(px(9.))
-                        .rounded(px(8.))
+                        .gap(px(8.))
+                        .rounded(px(10.))
                         .cursor_pointer()
-                        .when(selected, |d| d.bg(t.selected))
                         .hover(|s| s.bg(t.hover))
                         .child(match ic {
                             Some(i) => icon(&crate::brand::icon_path(i), 14., if selected { t.text } else { t.muted }).into_any_element(),
@@ -997,34 +1108,117 @@ impl VouyApp {
             }
             left.push(menu_item("mi-providers", tr("Connect more providers…"), false, cx).on_click(cx.listener(|this, _, _, cx| this.show_settings(Section::Providers, cx))).into_any_element());
 
+            let slider = effort.map(|eff| {
+                let count = eff.options.len();
+                let current = eff.options.iter().position(|o| o.value == eff.current).unwrap_or(0);
+                let index = self.hover_model.as_ref().and_then(|value| eff.options.iter().position(|o| &o.value == value)).unwrap_or(current);
+                let last = index + 1 == count;
+                let active = &eff.options[index];
+                let nickname = match active.value.as_str() {
+                    "auto" | "default" => "Auto",
+                    "none" | "minimal" | "instant" => "Instant",
+                    "low" => "Spark",
+                    "medium" => "Focus",
+                    "high" => "Deep",
+                    "xhigh" | "extra_high" | "max" => "Galaxy",
+                    "ultra" | "ultracode" => "Ultra",
+                    _ => "Effort",
+                };
+                let width = 264. / count as f32;
+                let offset = width / 2.;
+                let end = width * index as f32;
+                let accent = if last { gpui::hsla(0.716,0.81,if t.is_dark(){0.73}else{0.58},1.) } else {t.text};
+                let still = cx.reduce_motion() || crate::config::reduced_motion_enabled();
+                let rail = div().absolute().left(px(offset)).top(px(12.)).h(px(6.)).rounded_full().bg(accent)
+                    .child(div().absolute().right(px(-8.)).top(px(-5.)).size(px(16.)).rounded_full().bg(accent));
+                let moving: AnyElement = if still {
+                    rail.w(px(end)).into_any_element()
+                } else {
+                    let start = width * current as f32;
+                    rail.with_animation(("effort-slide",index),gpui::Animation::new(std::time::Duration::from_millis(210))
+                        .with_easing(gpui::ease_out_quint()),move |rail,p| rail.w(px(start+(end-start)*p))).into_any_element()
+                };
+                let track = div().relative().flex_none().w(px(264.)).h(px(30.)).flex().items_center()
+                    .child(div().absolute().left(px(offset)).right(px(offset)).top(px(12.)).h(px(6.)).rounded_full().bg(t.selected))
+                    .child(moving)
+                    .when(last && !still, |d| {
+                        let tip=offset+end;
+                        let span=width.min(55.);
+                        let trail=div().absolute().left(px(tip)).top(px(15.))
+                            .with_animation("effort-trail",gpui::Animation::new(std::time::Duration::from_millis(1500)).repeat(),move |d,p|{
+                                d.children((0..22).map(move |i|{
+                                    let x=(i/2) as f32/11.;
+                                    let y=if i%2==0 {1.} else {-1.};
+                                    let pulse=(p*std::f32::consts::TAU-x*5.).cos()*0.5+0.5;
+                                    div().absolute().size(px(2.6)).left(px(-8.-(span-9.)*x)).top(px(y*(5.+pulse*3.)-1.3)).bg(accent.opacity((1.-x)*(0.35+pulse*0.6)))
+                                }))
+                            });
+                        let burst=div().absolute().left(px(tip)).top(px(15.))
+                            .with_animation("effort-burst",gpui::Animation::new(std::time::Duration::from_millis(650)),move|d,p|{
+                                let q=((p-0.2)/0.8).clamp(0.,1.);
+                                d.children((0..14).map(move |i|{
+                                    let a=i as f32*2.39996;
+                                    let radius=7.+(1.-(1.-q).powi(3))*(7.+(i%3) as f32*2.);
+                                    div().absolute().size(px(2.5)).left(px(a.cos()*radius)).top(px(a.sin()*radius)).bg(accent.opacity(1.-q))
+                                }))
+                            });
+                        d.child(trail).when(current!=index, |d| d.child(burst))
+                    })
+                    .children(eff.options.iter().enumerate().map(|(i,o)| {
+                        let value=o.value.clone();
+                        let key=eff.id.clone();
+                        let preview=value.clone();
+                        div().id(("effort-step",i)).w(px(width)).h_full().flex().items_center().justify_center()
+                            .cursor_pointer()
+                            .child(div().size(px(if i==index {4.}else{3.})).rounded_full()
+                                .bg(if i==index{accent}else if i<index{t.menu}else{t.faint}))
+                            .on_hover(cx.listener(move|app,on:&bool,_,cx|{
+                                if *on {app.hover_model=Some(preview.clone());}
+                                else if app.hover_model.as_ref()==Some(&preview){app.hover_model=None;}
+                                cx.notify();
+                            }))
+                            .on_mouse_down(gpui::MouseButton::Left,cx.listener(|app,_,_,cx|{
+                                app.effort_dragging=true;
+                                cx.stop_propagation();
+                            }))
+                            .on_mouse_up(gpui::MouseButton::Left,cx.listener(move |app,_,_,cx|{
+                                if !app.effort_dragging{return;}
+                                app.effort_dragging=false;
+                                app.hover_model=None;
+                                app.set_config(key.clone(),value.clone(),cx);
+                            }))
+                    }));
+                div().px(px(14.)).pt(px(4.)).pb(px(9.)).flex().flex_col().gap(px(1.))
+                    .on_mouse_up_out(gpui::MouseButton::Left,cx.listener(|app,_,_,_|app.effort_dragging=false))
+                    .child(div().flex().items_center().justify_between().text_size(px(12.)).text_color(t.muted)
+                        .child(tr("Reasoning effort"))
+                        .child(div().text_color(t.text).child(if nickname=="Auto" || nickname=="Effort" || nickname.eq_ignore_ascii_case(&active.name) {active.name.clone()} else {format!("{} · {}",nickname,active.name)})))
+                    .child(track)
+            });
+            let below = self.is_empty_thread() && !self.crew.open && !self.glide.open && !self.settings_open && !crate::theme::show_task_title() && crate::companion::selected().is_none();
             let panel = div()
                 .w(px(292.))
                 .flex()
                 .flex_col()
-                .rounded(px(14.))
+                .rounded(px(16.))
                 .bg(t.menu)
-                .border_1()
-                .border_color(t.line_strong)
-                .shadow_lg()
                 .occlude()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.menu = None;
+                    this.effort_dragging = false;
                     this.hover_model = None;
                     cx.notify();
                 }))
                 .child(
                     div()
                         .id("model-col")
-                        .max_h(px(296.))
+                        .max_h(px(if below {152.} else {296.}))
                         .overflow_y_scroll()
                         .p(px(5.))
                         .children(left),
                 )
-                .when(supports_effort, |d| {
-                    d.child(div().h(px(1.)).mx(px(8.)).bg(t.line_strong))
-                        .child(div().px(px(2.)).py(px(2.)).child(self.effort_slider.clone()))
-                });
-            Some(deferred(anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(div().mb(px(34.)).child(crate::ui::appear("pop-model", panel, 4.)))).priority(1).into_any_element())
+                .children(slider);
+            Some(deferred(anchored().anchor(if below {Anchor::TopLeft} else {Anchor::BottomLeft}).snap_to_window_with_margin(px(8.)).child(div().when(below,|d|d.pt(px(10.))).when(!below,|d|d.pb(px(35.))).child(crate::ui::appear("pop-model", panel, if below {-4.} else {4.})))).priority(1).into_any_element())
         } else {
             None
         };
@@ -1034,33 +1228,23 @@ impl VouyApp {
                 .child(
                     div()
                         .id("chip-model")
-                        .h(px(28.))
+                        .h(px(26.))
                         .pl(px(8.))
                         .pr(px(7.))
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(6.))
-                        .rounded(px(9.))
+                        .gap(px(5.))
+                        .rounded_full()
                         .cursor_pointer()
                         .text_size(px(12.5))
                         .text_color(if open { t.text } else { t.soft })
                         .when(open, |d| d.bg(t.hover))
                         .hover(|s| s.bg(t.hover).text_color(t.text))
-                        .children(brand.map(|b| icon(&crate::brand::icon_path(b), 13., t.muted)))
-                        .child(name)
-                        .when(supports_effort, |d| {
-                            d.child(
-                                div()
-                                    .when(effort_level.is_ultracode(), |d| {
-                                        d.font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(crate::ui::effort_slider::lumesec_accent(dark))
-                                    })
-                                    .when(!effort_level.is_ultracode(), |d| d.text_color(t.faint))
-                                    .child(effort_label),
-                            )
-                        })
-                        .child(icon("chevron-down", 11., t.faint))
+                        .children(brand.map(|b| icon(&crate::brand::icon_path(b), 14., t.soft)))
+                        .child(div().max_w(px(148.)).text_size(px(12.)).line_height(px(18.)).truncate().child(name))
+                        .children(effort.map(|e|div().text_size(px(12.)).line_height(px(18.)).text_color(t.muted).child(e.current_name())))
+                        .child(icon("chevron-down", 12., t.faint))
                         .on_click(cx.listener(|this, _, window, cx| {
                             let opening = this.menu.as_deref() != Some("model");
                             this.menu = opening.then(|| "model".to_string());
@@ -1078,7 +1262,7 @@ impl VouyApp {
         )
     }
 
-    fn config_chip(&self, cat: &'static str, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn config_chip(&self, cat: &'static str, cx: &mut Context<Self>) -> Option<AnyElement> {
         let opt = self.config(cat)?.clone();
         let open = self.menu.as_deref() == Some(cat);
         let menu = if open {
@@ -1233,7 +1417,7 @@ impl VouyApp {
         Some(
             deferred(anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(crate::ui::appear(
                 "mention-in",
-                div().id("mention").mb(px(8.)).w(px(420.)).max_h(px(340.)).overflow_y_scroll().p(px(5.)).rounded(px(14.)).bg(t.menu).shadow_lg().occlude().children(rows),
+                div().id("mention").mb(px(8.)).w(px(420.)).max_h(px(340.)).overflow_y_scroll().p(px(5.)).rounded(px(14.)).bg(t.menu).shadow_sm().occlude().children(rows),
                 8.,
             )))
             .priority(1)
@@ -1300,7 +1484,7 @@ impl VouyApp {
                         .p(px(5.))
                         .rounded(px(14.))
                         .bg(t.menu)
-                        .shadow_lg()
+                        .shadow_sm()
                         .occlude()
                         .children(items),
                     8.,
@@ -1364,12 +1548,103 @@ impl VouyApp {
         )
     }
 
+    fn project_suggestions(&self) -> Vec<(String,String)> {
+        let cwd=self.active_cwd();
+        let project=self.projects.iter().find(|p|p.path==cwd);
+        let name=project.map(|p|p.name.clone()).unwrap_or_else(||self.project_name());
+        let mut ideas=Vec::new();
+        let changes = self.git_changes.iter().filter(|_| self.git_cwd == cwd);
+        let ios = changes.clone().any(|f| f.path.starts_with("ios/") || f.path.ends_with(".swift"));
+        let mut files = changes.filter(|f| {
+            let path=f.path.as_str();
+            !f.status.contains('D') && !path.contains(['\n','\r','`']) &&
+            !path.split('/').any(|part|part.starts_with('.') || matches!(part,"xcuserdata"|"node_modules"|"dist"|"target"|"vendor"|"Pods"|"build"|"DerivedData")) &&
+            matches!(path.rsplit('.').next(),Some("swift"|"kt"|"tsx"|"ts"|"jsx"|"js"|"rs"|"zig"|"py"|"css"|"vue"|"dart"|"go"|"html"|"rb"|"java"|"svelte")) &&
+            !path.contains(".generated.") && !path.contains(".min.") && !crate::memory::contains_secret(path)
+        }).collect::<Vec<_>>();
+        files.sort_by_key(|f|std::cmp::Reverse(f.adds+f.dels));
+        for f in files.into_iter().take(2) {
+            let file=f.path.rsplit('/').next().unwrap_or_default();
+            let stem=file.split('.').next().unwrap_or_default();
+            if stem.chars().count()>36 {continue;}
+            let topic=stem.to_lowercase();
+            let (title,check)=if topic.contains("login") || topic.contains("auth") {
+                ("Try signing in with an expired session","Check what happens after a session expires mid-request. Verify that retrying does not loop or lose the current screen.")
+            } else if topic.contains("cart") || topic.contains("checkout") {
+                ("Try a double tap at checkout","Test rapid repeated taps and a slow response locally. Check for duplicate submissions without placing real orders.")
+            } else if topic.contains("search") {
+                ("Check what happens when you clear a search","Simulate a slow query followed by clearing the field. Check that stale results cannot reappear.")
+            } else if topic.contains("test") {
+                ("Run the changed tests in","Run only the affected tests. Explain any failure and give me the smallest reproducible case.")
+            } else if file.ends_with(".css") || file.ends_with(".tsx") || topic.contains("view") || topic.contains("screen") {
+                ("Try a narrow screen with","Check the updated UI with long labels and larger text. Show the first clipped or overlapping control and a minimal fix.")
+            } else {
+                ("Find a regression in","Read the diff and its closest caller. Check a boundary case affected by the change and report only reproducible problems.")
+            };
+            let label=if title.ends_with(" in") || title.ends_with(" with") {format!("{title} {file}")} else {title.to_string()};
+            if !ideas.iter().any(|(l,_)|l==&label) {
+                ideas.push((label,format!("Review the local changes in `{}`. {check}",f.path)));
+            }
+        }
+        if let Some(project)=project {
+            let recent=project.threads.iter().filter(|th|!self.archived.contains(&th.id))
+                .take(10).map(|th|th.title.to_lowercase()).collect::<Vec<_>>();
+            let mobile=ios || recent.iter().any(|t| t.split(|c:char| !c.is_alphanumeric()).any(|w| matches!(w,"ios"|"iphone"|"xcode")));
+            if mobile {
+                for (label,task) in [
+                    ("Try the first launch on a small iPhone","Use a local simulator to check the first screen with large text and the keyboard open. Report clipped actions and include a screenshot if available."),
+                    ("See what happens when the app goes offline","Trace the first network request on iOS. Simulate a timeout in a local test and check that retry restores the screen without duplicate data."),
+                    ("Check the iOS build before opening Xcode","Identify the shared scheme and run a local simulator build without signing. Explain the first actionable error with its file and line."),
+                ] { ideas.push((label.to_string(),format!("In {name}, {task}"))); }
+            }
+            let themes=[
+                (["token","cost","budget","usage"],"Measure the cost of a small task","Use a mock provider to count calls, input size and retries on a small edit. Show where we send redundant context."),
+                (["animat","motion","shimmer","scroll"],"Check animation smoothness","Trace the busiest animation in this project. Look for a redraw that continues after the view closes and verify a fix."),
+                (["queue","crew","agent","thread"],"Test a handoff between tasks","Trace what happens when a follow-up arrives during a run. Check for duplicate execution or messages lost on cancellation."),
+                (["deploy","release","build","install"],"Rehearse a release locally","Use the existing packaging scripts to check versioning and required files. Stop before publishing or installing."),
+                (["sidebar","composer","layout","settings"],"Check layout at small widths","Review the main navigation and input at the smallest supported size. Find a clipped control and verify a fix."),
+                (["memory","lag","slow","performance"],"Check idle resource use","Identify recurring work after a task finishes and measure its impact before suggesting changes."),
+            ];
+            let mut matches=themes.into_iter().map(|(terms,label,task)|{
+                let score=recent.iter().enumerate().filter(|(_,t)|terms.iter().any(|w|t.contains(w))).map(|(i,_)|10-i).sum::<usize>();
+                (score,label,task)
+            }).filter(|(score,_,_)|*score>0).collect::<Vec<_>>();
+            matches.sort_by_key(|(score,_,_)|std::cmp::Reverse(*score));
+            for (_,label,task) in matches.into_iter().take(2){
+                ideas.push((label.to_string(),format!("In {name}: {task}")));
+            }
+        }
+        let role=crate::db::pref("profile_role").filter(|_|crate::memory::enabled()).unwrap_or_default();
+        let tasks=match role.as_str(){
+            Some("designer")=>[("Polish the first screen","Review spacing, typography and keyboard focus in the first screen. Propose one specific improvement."),("Check small windows","Find where controls clip in a narrow window and fix the highest-impact issue.")],
+            Some("researcher")=>[("Check the evidence","Compare the main claims in the docs to the implementation and cite the relevant files."),("Trace a result","Explain how an input becomes an output, with links to the relevant code.")],
+            Some("founder")=>[("Improve the first run","Identify a barrier to completing the first task and suggest a concrete change."),("Prepare a release note","Summarize the latest user-visible changes from the commit history in plain language.")],
+            _=>[("Find what delays the first screen","Trace startup from the entry point. Identify one avoidable file read or slow operation."),("Turn a recent bug fix into a regression test","Inspect a recently changed function and add one focused regression test for an uncovered edge case.")],
+        };
+        for (label,detail) in tasks {ideas.push((format!("{label} in {name}"),format!("In {name}: {detail}")));}
+        ideas.push((format!("Try setting up {name} from the README"),"Compare the README setup steps to the build files. Flag stale commands with replacements.".into()));
+        for (label,detail) in [
+            ("Map a typical user journey","Follow the most common task from entry point to saved result. Note the files involved and one likely failure point."),
+            ("Find expensive background work","Locate polling, uncached reads or repeated network requests. Quantify the most likely source of idle overhead."),
+            ("Plan a safe release","List the shortest build and smoke checks for this project based on the existing scripts."),
+            ("Improve error recovery","Trace the most common failing action and suggest a recovery message that tells the user what to do."),
+            ("Explain the last three commits","Summarize the three most recent commits and identify which user flows they affected."),
+            ("Find a quick accessibility fix","Check visible labels, keyboard focus and contrast on the main screen. Fix one issue and verify it."),
+        ] {ideas.push((format!("{label} · {name}"),format!("In {name}: {detail}")));}
+        let start=self.idea_offset%ideas.len();
+        ideas.rotate_left(start);
+        ideas.truncate(3);
+        ideas
+    }
+
     fn render_composer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *Theme::get(cx);
         let empty = self.input.read(cx).is_empty();
         let has_attachments = !self.attachments.is_empty();
         let running = self.session().is_some_and(|s| s.running);
         let send_on = !empty || has_attachments || running;
+        let compact = crate::config::compact_composer()
+            && !has_attachments && !self.input.read(cx).text().contains('\n');
         let slash = self.slash_menu(cx).or_else(|| self.mention_menu(cx));
         let progress = self.render_progress(cx);
         let is_img = |p: &str| {
@@ -1461,23 +1736,75 @@ impl VouyApp {
             .flex_col()
             .gap(px(6.))
             .children(progress)
-            .child(
+            .when_some(self.dictation.error.clone(), |d, message| d.child(
+                div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.muted)
+                    .when(message.starts_with("On-device speech recognition unavailable") && crate::i18n::code() != "en", |row| {
+                        row.child(crate::ui::button("dictate-english", "English".to_string(), false, cx)
+                            .on_click(cx.listener(|app, _, window, cx| { window.focus(&app.input.focus_handle(cx), cx); app.toggle_dictation("en", cx) })))
+                    })
+                    .child(message)
+                    .child(icon_button("dismiss-dictation", "close", 12., cx, cx.listener(|app, _, _, cx| {
+                        app.dictation.error = None;
+                        cx.notify();
+                    })))))
+            .children(self.session().and_then(|s| s.queue.front().map(|(text, _)| {
+                div().flex().items_center().gap(px(8.)).px(px(10.)).text_size(px(12.)).text_color(t.muted)
+                    .child(icon("clock", 12., t.muted))
+                    .child(div().flex_1().truncate().child(text.clone()))
+                    .child(pending_count(s.queue.len()))
+                    .child(icon_button("clear-queue", "close", 14., cx, cx.listener(|this, _, _, cx| {
+                        if let Some(s) = this.active.as_ref().and_then(|id| this.sessions.get_mut(id)) { s.queue.pop_front(); }
+                        cx.notify();
+                    })))
+            })))
+            .when(self.dictation.active, |d| {
+                let levels = self.dictation.levels.clone();
+                d.child(div().id("voice-composer").track_focus(&self.input.focus_handle(cx))
+                    .on_key_down(cx.listener(|app, event: &gpui::KeyDownEvent, _, cx| {
+                        let key = event.keystroke.key.as_str();
+                        if matches!(key, "enter" | "escape") {
+                            cx.stop_propagation();
+                            app.finish_dictation(key == "escape", cx);
+                        }
+                    }))
+                    .w_full().h(px(46.)).px(px(9.)).rounded_full().bg(t.composer)
+                    .flex().items_center().gap(px(8.))
+                    .child(icon_button("discard-voice", "close", 16., cx, cx.listener(|app, _, _, cx| app.finish_dictation(true, cx))).rounded_full())
+                    .child(div().flex_1().min_w_0().h(px(26.)).child(gpui::canvas(|_,_,_| (), move |bounds, _, window, _| {
+                        let width = f32::from(bounds.size.width);
+                        let count = ((width / 4.).floor() as usize).clamp(1, levels.len());
+                        let pitch = width / count as f32;
+                        for (idx,level) in levels[levels.len()-count..].iter().enumerate() {
+                            let h = px(3. + *level as f32);
+                            let x = bounds.left() + px((idx as f32 + 0.5) * pitch - 1.);
+                            let y = bounds.center().y - h * 0.5;
+                            window.paint_quad(gpui::fill(gpui::Bounds::new(gpui::point(x,y),gpui::size(px(2.),h)),t.soft).corner_radii(px(1.)));
+                        }
+                    }).size_full()))
+                    .child(div().id("accept-voice").size(px(30.)).rounded_full().flex().items_center().justify_center()
+                        .cursor_pointer().bg(t.accent).child(icon("send", 16., t.on_accent))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.finish_dictation(false, cx);
+                            window.focus(&app.input.focus_handle(cx), cx);
+                        }))))
+            })
+            .when(!self.dictation.active, |d| d.child(
                 div()
                     .id("composer")
                     .relative()
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(18.))
-                    .pl(px(16.))
+                    .gap(px(10.))
+                    .pl(px(15.))
                     .pr(px(10.))
-                    .pt(px(16.))
-                    .pb(px(8.))
-                    .rounded(px(22.))
+                    .pt(px(if compact { 8. } else { 12. }))
+                    .pb(px(if compact { 8. } else { 7. }))
+                    .rounded(px(24.))
                     .bg(t.composer)
                     .children(slash)
                     .when(!files.is_empty(), |d| d.child(div().flex().items_center().flex_wrap().gap(px(8.)).children(files)))
-                    .child(div().pr(px(6.)).min_h(px(22.)).child(self.input.clone()))
+                    .when(!compact, |d| d.child(div().pr(px(6.)).min_h(px(22.)).child(self.input.clone())))
                     .child(
                         div()
                             .flex()
@@ -1485,8 +1812,8 @@ impl VouyApp {
                             .gap(px(2.))
                             .ml(px(-8.))
                             .child(icon_button("attach", "plus", 17., cx, cx.listener(|this, _, _, cx| this.pick_files(cx))))
-                            .children(self.config_chip("mode", cx))
-                            .child(spacer())
+                            .when(compact, |d| d.child(div().flex_1().min_w_0().child(self.input.clone())))
+                            .when(!compact, |d| d.children(self.config_chip("mode", cx)).child(spacer()))
                             .children(self.model_selector(cx).or_else(|| {
                                 (!crate::config::has_connected_provider()).then(|| {
                                     div()
@@ -1508,7 +1835,13 @@ impl VouyApp {
                                         .into_any_element()
                                 })
                             }))
-                            .children(self.context_ring(cx))
+                            .children(self.context_usage(cx))
+                            .when(cfg!(target_os = "macos") && crate::preview::supported(), |d| {
+                                d.child(icon_button("dictate", "mic", 17., cx, cx.listener(|app, _, window, cx| {
+                                    window.focus(&app.input.focus_handle(cx), cx);
+                                    app.toggle_dictation(crate::i18n::code(), cx);
+                                })).rounded_full())
+                            })
                             .child(
                                 div()
                                     .id("send")
@@ -1538,7 +1871,7 @@ impl VouyApp {
                                     })),
                             ),
                     ),
-            )
+            ))
             .when(self.is_empty_thread(), |d| {
                 let open_inst = self.menu.as_deref() == Some("instance");
                 let active_inst = crate::remote_server::active_instance();
@@ -1598,90 +1931,132 @@ impl VouyApp {
             })
     }
 
-    fn render_dither_backdrop(&self, cx: &Context<Self>) -> AnyElement {
-        use gpui::AnimationExt as _;
+    fn render_dither_backdrop(&mut self, width:f32, height:f32, radii:(gpui::Pixels,gpui::Pixels), cx: &Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let dark = t.canvas.l < 0.5;
-        let idx = self.backdrop_idx % 10;
-        let path = SharedString::from(format!("backdrop/oil-{idx}-{}.png", if dark { "dark" } else { "light" }));
+        let origin=self.sky_origin.clone();
+        let cols=((width+128.)/8.4).ceil().clamp(1.,360.) as usize;
+        let h=height*0.90+64.;
+        let rows=(h/18.).ceil().clamp(1.,70.) as usize;
         let mut solid = t.canvas;
         solid.a = 1.0;
         let mut clear = t.canvas;
         clear.a = 0.0;
-        let wave_on = crate::theme::backdrop_shimmer();
-        let wave_hi = if dark { gpui::hsla(0., 0., 1., 0.14) } else { gpui::hsla(0., 0., 1., 0.55) };
-        let wave_mid = if dark { gpui::hsla(0., 0., 0., 0.35) } else { gpui::hsla(0., 0., 0., 0.08) };
-        let wave = wave_on.then(|| {
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .w(gpui::relative(0.48))
-                .bg(gpui::linear_gradient(
-                    118.,
-                    gpui::linear_color_stop(clear, 0.0),
-                    gpui::linear_color_stop(wave_hi, 0.5),
-                ))
-                .child(div().size_full().bg(gpui::linear_gradient(
-                    118.,
-                    gpui::linear_color_stop(wave_mid, 0.55),
-                    gpui::linear_color_stop(clear, 1.0),
-                )))
-                .with_animation(
-                    SharedString::from(format!("dither-wave-{idx}")),
-                    gpui::Animation::new(std::time::Duration::from_millis(4600)).repeat().with_easing(gpui::linear),
-                    |d, p| d.left(gpui::relative(-0.52 + p * 1.56)),
-                )
-        });
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .h(gpui::relative(0.56))
-            .overflow_hidden()
-            .child(gpui::img(path).absolute().top_0().left_0().size_full().object_fit(gpui::ObjectFit::Cover))
-            .children(wave)
-            .child(div().absolute().top_0().left_0().right_0().h(px(70.)).bg(gpui::linear_gradient(180., gpui::linear_color_stop(solid, 0.), gpui::linear_color_stop(clear, 1.))))
-            .child(div().absolute().bottom_0().left_0().right_0().h(px(230.)).bg(gpui::linear_gradient(0., gpui::linear_color_stop(solid, 0.), gpui::linear_color_stop(clear, 1.))))
-            .child(div().absolute().bottom_0().left_0().right_0().h(px(120.)).bg(gpui::linear_gradient(0., gpui::linear_color_stop(solid, 0.), gpui::linear_color_stop(clear, 1.))))
-            .child(div().absolute().top_0().bottom_0().left_0().w(px(160.)).bg(gpui::linear_gradient(90., gpui::linear_color_stop(solid, 0.), gpui::linear_color_stop(clear, 1.))))
-            .child(div().absolute().top_0().bottom_0().right_0().w(px(160.)).bg(gpui::linear_gradient(270., gpui::linear_color_stop(solid, 0.), gpui::linear_color_stop(clear, 1.))))
-            .into_any_element()
+        let elapsed = if self.pixel_active { self.wave_clock.elapsed().as_secs_f64() } else { 0. };
+        let interactive = self.sky_hover.is_some_and(|p|p.2.elapsed().as_secs_f32()<0.7)
+            || self.sky_wave.is_some_and(|p|p.2.elapsed().as_secs_f32()<1.2);
+        let tick = (elapsed * if interactive { 20. } else { 3. }) as usize;
+        let cycle = ((elapsed % 9.) as f32 / 9.).rem_euclid(1.);
+        let idle_tick = (elapsed * 3.) as i32;
+        let phase = (idle_tick % 27) as f32 * std::f32::consts::TAU / 27.;
+        let position = cycle * WAVE_STEPS as f32;
+        let step = position.floor() as usize % WAVE_STEPS;
+        let swell = position.fract();
+        let outgoing = (1. - swell) / (1. - swell * if dark {0.64} else {0.39});
+        if self.pixel_active {
+            static WARM: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+            WARM[dark as usize].call_once(|| {
+                cx.background_executor().spawn(async move {
+                    for offset in 2..WAVE_STEPS {
+                        horizon(dark, (step + offset) % WAVE_STEPS);
+                    }
+                }).detach();
+            });
+        }
+        let glyphs=b" =+xX0S8#@";
+        let key=(cols,rows,tick,idle_tick * 2 + interactive as i32);
+        if self.glyph_cache.key != key {
+        self.glyph_cache.key=key;
+        self.glyph_cache.rows=(0..(rows*64).div_ceil(100)).map(|row|{
+            let v=(row as f32+0.5)/rows as f32;
+            let (_,opacity)=sky(0.,v);
+            let opacity=opacity * (0.25+0.75*smooth((v-0.065)/0.11));
+            let line=(0..cols).map(|col|{
+                let u=(col as f32+0.5)/cols as f32;
+                let (value,fade)=sky(2.*u-1.,v + wave(2.*u-1.,v,phase));
+                let hash=|seed:usize| {
+                    let z=((row*997+col*3719) as u32).wrapping_add((seed as u32).wrapping_mul(773)).wrapping_mul(2654435761);
+                    let z=(z^(z>>16)).wrapping_mul(0x7feb352d);
+                    ((z^(z>>16))%1000) as f32/1000.
+                };
+                if v*h-32. < 20. {return ' ';}
+                if hash(0)>0.78*fade.sqrt()*smooth((0.53+0.10*(2.*u-1.).powi(2)-v)/0.23){return ' ';}
+                let distance=|(a,b,_):(f32,f32,std::time::Instant)| ((u*(width+128.)-64.-a).hypot(v*h-32.-b))/h;
+                let hover=self.sky_hover.is_some_and(|p|distance(p)<0.1*(1.-p.2.elapsed().as_secs_f32()/0.7));
+                let wave=self.sky_wave.is_some_and(|p|{let age=p.2.elapsed().as_secs_f32();age<1.2 && (distance(p)-age*0.75).abs()<0.075});
+                let index=if self.pixel_active && (hover||wave) {1+(hash(tick)*9.) as usize}
+                    else {((value*10.+hash(2)*2.4+hash(3)*0.65-1.).round() as usize).min(9)};
+                glyphs[index] as char
+            }).collect::<String>();
+            (SharedString::from(line),opacity)
+        }).collect();
+        }
+        let lines=self.glyph_cache.rows.iter().enumerate().map(|(row,(line,opacity))|
+            div().absolute().top(gpui::relative(row as f32/rows as f32)).left_0()
+                .opacity(*opacity*if dark {0.39}else{0.24}).child(line.clone()));
+        let scene=div().id("pixel-landscape").absolute().top_0().left_0().right_0()
+            .h(gpui::relative(0.90)).overflow_hidden()
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|app,e: &gpui::MouseDownEvent,_,_| {
+                let pos=e.position-app.sky_origin.get();
+                app.sky_wave=Some((pos.x.into(),pos.y.into(),std::time::Instant::now()));
+            }))
+            .on_mouse_move(cx.listener(|app,e: &gpui::MouseMoveEvent,_,_| {
+                let pos=e.position-app.sky_origin.get();
+                app.sky_hover=Some((pos.x.into(),pos.y.into(),std::time::Instant::now()));
+            }))
+            .child(gpui::img(horizon(dark,step)).opacity(outgoing).absolute().inset_0().size_full().rounded_tl(radii.0).rounded_tr(radii.1).object_fit(gpui::ObjectFit::Fill))
+            .child(gpui::img(horizon(dark,(step+1)%WAVE_STEPS)).absolute().inset_0().size_full().rounded_tl(radii.0).rounded_tr(radii.1).object_fit(gpui::ObjectFit::Fill).opacity(swell))
+            .child(div().absolute().left(px(-64.)).right(px(-64.)).top(px(-32.)).bottom(px(-32.))
+                .child(div().absolute().inset_0().font_family("Geist Mono").text_size(px(14.)).line_height(px(18.))
+                    .whitespace_nowrap().text_color(gpui::rgb(if dark {0xd6f4ff}else{0x14389c})).children(lines)))
+            .child(div().absolute().inset_0().child(gpui::canvas(move |bounds,_,_|origin.set(bounds.origin),|_,_,_,_|{}).size_full()))
+            .child(div().absolute().top_0().left_0().right_0().h(px(92.)).rounded_tl(radii.0).rounded_tr(radii.1).bg(gpui::linear_gradient(180.,
+                gpui::linear_color_stop(solid.opacity(if dark {0.48} else {0.24}),0.),gpui::linear_color_stop(clear,1.))))
+            .child(div().absolute().bottom_0().left_0().right_0().h(gpui::relative(0.29)).bg(gpui::linear_gradient(0., gpui::linear_color_stop(solid, 0.), gpui::linear_color_stop(clear, 1.))));
+        if cx.reduce_motion() || crate::config::reduced_motion_enabled() {
+            scene.into_any_element()
+        } else {
+            let veil = div().rounded_tl(radii.0).rounded_tr(radii.1).absolute().inset_0()
+                .with_animation(("sky-in",self.backdrop_idx),gpui::Animation::new(std::time::Duration::from_millis(950)),
+                    move |d,p| {
+                        let edge = 1. - 1.4 * smooth(p);
+                        d.opacity(1.-smooth((p-0.62)/0.38)).bg(gpui::linear_gradient(180.,
+                            gpui::linear_color_stop(solid,edge.max(0.)),
+                            gpui::linear_color_stop(clear,(edge+0.4).clamp(0.01,1.))))
+                    });
+            scene.child(veil).into_any_element()
+        }
     }
 
-    fn render_welcome(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_welcome(&mut self, available: f32, height:f32, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *Theme::get(cx);
+        let short=height<620.;
+        let friend=crate::companion::selected().is_some();
         div()
+            .id("welcome-scroll")
+            .overflow_y_scroll()
+            .min_h_0()
             .relative()
             .flex_1()
             .flex()
             .flex_col()
             .items_center()
-            .justify_center()
             .px(px(28.))
-            .pb(px(90.))
-            .when(crate::theme::dither_backdrop(), |d| d.child(self.render_dither_backdrop(cx)))
+            .when(friend && !short, |d| d.pb(px(28.)))
+            .when(!friend && !short && !self.projects.is_empty(), |d| d.pt(px(66.)))
             .when(self.projects.is_empty(), |d| {
                 d.child(
                     div()
                         .w_full()
-                        .max_w(px(460.))
+                        .max_w(px(460.)).my_auto().flex_none()
                         .flex()
                         .flex_col()
                         .items_center()
                         .gap(px(10.))
-                        .child(
-                            div().h(px(84.)).flex().items_end().pb(px(10.)).child(
-                                gpui::svg()
-                                    .path("icons/mascot.svg")
-                                    .w(px(84.))
-                                    .h(px(70.))
-                                    .text_color(t.text),
-                            ),
-                        )
-                        .child(div().text_size(px(28.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(tr("Start with a project")))
-                        .child(div().text_center().text_size(px(14.)).text_color(t.muted).child(tr("Vouy works inside a folder. Make a new one or open one you have.")))
+                        .children(crate::view_crew::welcome_friend("first-wave", 146.))
+                        .child(div().text_center().text_size(px(36.)).line_height(px(48.)).child(greeting_type(tr("What shall we make?"), t.text)))
+                        .child(div().max_w(px(340.)).text_center().text_size(px(14.)).line_height(px(21.)).text_color(t.muted)
+                            .child(tr("Open a folder to work on something you love, or start fresh with a new project.")))
                         .child(
                             div()
                                 .pt(px(14.))
@@ -1693,48 +2068,90 @@ impl VouyApp {
                 )
             })
             .when(!self.projects.is_empty(), |d| d.child({
-                self.ensure_greeting(cx);
-                let greeting = self.greeting.as_ref().filter(|(c, _)| c == &self.cwd).map(|(_, g)| g.clone());
-                const FALLBACKS: [&str; 6] = [
-                    "Let's build something",
-                    "What are we shipping?",
-                    "Ready to create",
-                    "Start something new",
-                    "Make it real",
-                    "Design, code, ship",
-                ];
-                let title = greeting
-                    .as_ref()
-                    .map(|g| g.pick(self.backdrop_idx).to_string())
-                    .unwrap_or_else(|| tr(FALLBACKS[self.backdrop_idx % FALLBACKS.len()]));
-                let suggestions = greeting.map(|g| g.suggestions).unwrap_or_default();
+                let title = tr("What shall we work on?");
+                let show_title=crate::theme::show_task_title();
+                let role=crate::db::pref("profile_role").filter(|_|crate::memory::enabled()).unwrap_or_default();
+                let role_line=match role.as_str() {
+                    Some("designer")=>"What should we design today?",
+                    Some("founder")=>"What should we ship today?",
+                    Some("researcher")=>"What should we explore today?",
+                    _=>"What should we build today?",
+                };
+                let personal = if self.backdrop_idx % 4 == 0 && crate::theme::use_account_name() && crate::memory::enabled() {
+                    std::env::var("USER").or_else(|_| std::env::var("USERNAME")).ok()
+                        .filter(|n| (2..=16).contains(&n.chars().count()) && n.chars().all(char::is_alphabetic)
+                            && !matches!(n.as_str(),"root"|"admin"|"user"|"test"))
+                        .map(|n| { let mut c=n.chars(); format!("What’s next, {}{}?",c.next().unwrap().to_uppercase(),c.as_str()) })
+                } else { None };
+                let line=if crate::i18n::code()=="en" {
+                    personal.unwrap_or_else(|| {
+                        let project=self.projects.iter().find(|p|p.path==self.cwd).map(|p|p.name.clone()).unwrap_or_default();
+                        let named=crate::memory::enabled() && !project.is_empty() && project.chars().count()<=22
+                            && !matches!(project.to_lowercase().as_str(),"project"|"untitled"|"dynamic") && !project.contains(['/', '\\', '\n']) && !crate::memory::contains_secret(&project)
+                            && dirs::home_dir().is_none_or(|home|home!=std::path::Path::new(&self.cwd));
+                        match self.backdrop_idx % 10 {
+                            0 | 5 => role_line.into(),
+                            1 | 6 if named => format!("What’s next for {project}?"),
+                            1 | 6 => "Where should we start?".into(),
+                            2 | 7 => "What needs a closer look?".into(),
+                            3 | 8 if named => format!("Back to {project}?"),
+                            3 | 8 => "What’s on your mind?".into(),
+                            _ => "What can we make better?".into(),
+                        }
+                    })
+                } else { title.clone() };
+                let mut suggestions = self.project_suggestions();
+                if short && friend {suggestions.truncate(2);}
                 let hero_color = if t.canvas.l < 0.5 { gpui::white() } else { gpui::black() };
-                let hero = div().text_center().font_family("Syne").text_size(px(34.)).line_height(px(40.)).font_weight(gpui::FontWeight::EXTRA_BOLD).text_color(hero_color).child(title);
+                let size = if short || available < 500. { 29. } else if line.chars().count() > 29 { 33. } else { 38. };
+                let hero = div().max_w(gpui::relative(1.)).text_center().text_size(px(size)).line_height(px(size + 12.))
+                    .child(greeting_type(line.clone(), hero_color));
                 div()
                     .w_full()
-                    .max_w(px(WIDTH - 56.))
+                    .max_w(px(WIDTH - 56.)).my_auto()
+                    .flex_none()
                     .flex()
                     .flex_col()
-                    .gap(px(22.))
-                    .child(hero)
+                    .gap(px(if short {7.} else {13.}))
+                     .children(crate::view_crew::welcome_friend("project-wave", if short {124.} else {156.}).map(|friend| {
+                        let size = if short {124.} else {156.};
+                        let room = available.min(WIDTH - 56.);
+                        let stacked = room < 350.;
+                        let rise = if !show_title {0.} else if stacked {64.} else if short {29.} else {34.};
+                        let offset = if stacked {-124.} else {size * 0.205};
+                        let shift = if show_title && !stacked {(room / 2. - 248. - offset).min(0.)} else {0.};
+                        div().relative().w_full().h(px(size + rise)).flex_none()
+                            .child(div().absolute().bottom_0().left(gpui::relative(0.5)).ml(px(shift - size / 2.)).child(friend))
+                            .when(show_title && self.menu.is_none(), |d| d.child(
+                                div().absolute().top_0().left(gpui::relative(0.5)).ml(px(shift + offset))
+                                    .child(crate::companion::greeting(line,t))
+                            ))
+                    }))
+                    .when(show_title && !friend, |d| d.child(hero))
                     .child(self.render_composer(cx))
                     .when(!suggestions.is_empty(), |d| {
-                        d.child(div().flex().flex_col().gap(px(2.)).px(px(4.)).children(suggestions.into_iter().enumerate().map(|(i, s)| {
-                            let text = s.clone();
+                        d.child(div().flex().flex_col().gap(px(2.)).px(px(4.))
+                            .child(div().flex().items_center().justify_between().px(px(12.)).text_size(px(12.)).text_color(t.faint)
+                                .child(spacer())
+                                .child(div().id("more-ideas").cursor_pointer().hover(|s|s.text_color(t.text)).py(px(4.)).child(tr("More ideas"))
+                                    .on_click(cx.listener(move |app,_,_,cx|{app.idea_offset=app.idea_offset.wrapping_add(if short && friend {2} else {3});cx.notify();}))))
+                            .children(suggestions.into_iter().enumerate().map(|(i, (s,text))| {
                             div()
                                 .id(("greet-sugg", i))
                                 .px(px(12.))
-                                .py(px(8.))
+                                .py(px(6.))
                                 .rounded(px(10.))
                                 .cursor_pointer()
                                 .text_size(px(13.5))
                                 .text_color(t.muted)
                                 .hover(|st| st.bg(t.hover).text_color(t.text))
-                                .child(s)
+                                .flex().items_center().gap(px(12.))
+                                .child(div().flex_1().min_w_0().truncate().child(s))
+                                .child(icon("suggest-up",14.,t.faint))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let text = text.clone();
                                     this.input.update(cx, |i, cx| i.set_text(text, cx));
-                                    let _ = window;
+                                    window.focus(&gpui::Focusable::focus_handle(this.input.read(cx),cx),cx);
                                     cx.notify();
                                 }))
                         })))
@@ -1746,6 +2163,13 @@ impl VouyApp {
 impl Render for VouyApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *Theme::get(cx);
+        if self.dictation.active && (self.settings_open || self.crew.open || self.tides.open || self.glide.open || self.onboarding.is_some()) {
+            self.finish_dictation(false, cx);
+        }
+        self.pixel_active = window.is_window_active() && !cx.reduce_motion() && !crate::config::reduced_motion_enabled()
+            && self.onboarding.is_none() && !self.settings_open && !self.tides.open && !self.crew.open && !self.glide.open
+            && self.menu.is_none() && self.is_empty_thread() && crate::theme::dither_backdrop() && crate::theme::idle_pixel();
+        if self.pixel_active { window.request_animation_frame(); }
         let preview_visible = self.onboarding.is_none()
             && !self.settings_open
             && self.right_panel
@@ -1777,9 +2201,23 @@ impl Render for VouyApp {
         } else if self.glide.open {
             self.render_glide(cx)
         } else if empty {
-            self.render_welcome(cx).into_any_element()
+            let welcome = self.render_welcome(f32::from(window.viewport_size().width) - width.unwrap_or_default() - right_width.unwrap_or_default() - 64., window.viewport_size().height.into(),cx).into_any_element();
+            if cx.reduce_motion() || crate::config::reduced_motion_enabled() {
+                welcome.into_any_element()
+            } else {
+                div().flex().flex_col().flex_1().min_h_0().child(welcome)
+                    .with_animation(("welcome-in", self.backdrop_idx as usize),gpui::Animation::new(std::time::Duration::from_millis(290)).with_easing(gpui::ease_out_quint()),
+                        |d,p|d.opacity(0.4+0.6*p).relative().top(px(8.*(1.-p)))).into_any_element()
+            }
         } else {
-            self.render_transcript(cx)
+            let mut clear = t.canvas;
+            clear.a = 0.;
+            let fade = |angle| gpui::linear_gradient(angle, gpui::linear_color_stop(t.canvas, 0.), gpui::linear_color_stop(clear, 1.));
+            div().relative().flex_1().min_h_0().flex().flex_col()
+                .child(self.render_transcript(cx))
+                .child(div().absolute().top_0().left_0().right_0().h(px(22.)).bg(fade(180.)))
+                .child(div().absolute().bottom_0().left_0().right_0().h(px(32.)).bg(fade(0.)))
+                .into_any_element()
         };
         let hide_crew_sb = self.crew.open && self.crew.bots.is_empty();
         let sidebar = width.filter(|_| !hide_crew_sb).map(|w| div().w(px(w)).h_full().flex_none().overflow_hidden().child(self.render_sidebar(window, cx)));
@@ -1810,7 +2248,10 @@ impl Render for VouyApp {
         let rounded = crate::theme::rounded_canvas();
         let see_through = crate::theme::blur();
         let framed = rounded || see_through;
-        let canvas_radius = px(20.);
+        let radius = if !framed { px(0.) } else if cfg!(any(target_os = "macos", windows)) { px(18.) } else { px(24.) };
+        let native = cfg!(windows) || (cfg!(target_os = "macos") && !window.is_fullscreen());
+        let left = if native && sidebar.is_none() { px(0.) } else { radius };
+        let right = if native && right_sidebar.is_none() { px(0.) } else { radius };
         let round_window = cfg!(target_os = "linux") && !window.is_maximized() && !window.is_fullscreen();
         if cfg!(target_os = "linux") {
             window.set_client_corner_radii(gpui::Corners::all(if round_window { px(14.) } else { px(0.) }));
@@ -1819,7 +2260,10 @@ impl Render for VouyApp {
             .size_full()
             .flex()
             .when(round_window, |d| d.rounded(px(14.)).overflow_hidden())
-            .bg(t.sidebar)
+            .when(!see_through, |d|d.bg(t.sidebar))
+            .when(see_through, |d| d.bg(gpui::linear_gradient(180.,
+                gpui::linear_color_stop(t.sidebar.opacity(0.92),0.),
+                gpui::linear_color_stop(t.sidebar,1.))))
             .text_color(t.text)
             .font(gpui::Font {
                 fallbacks: Some(crate::assets::emoji_fallbacks()),
@@ -1865,15 +2309,18 @@ impl Render for VouyApp {
                     .flex_1()
                     .min_w_0()
                     .when(!framed, |d| d.h_full())
-                    .when(framed, |d| d.my(px(5.)).mr(px(5.)).ml(px(3.)).rounded(canvas_radius).overflow_hidden())
+                    .when(framed, |d| d.rounded_l(left).rounded_r(right).overflow_hidden())
                     .flex()
                     .flex_col()
                     .bg(t.canvas)
                     .when_some(crate::theme::bg_image(), |d, path| {
                         let mut veil = t.canvas;
                         veil.a = 0.78;
-                        d.child(gpui::img(path).absolute().top_0().left_0().size_full().object_fit(gpui::ObjectFit::Cover).when(framed, |img| img.rounded(canvas_radius)))
-                            .child(div().absolute().top_0().left_0().size_full().bg(veil).when(framed, |d| d.rounded(canvas_radius)))
+                        d.child(gpui::img(path).absolute().top_0().left_0().size_full().object_fit(gpui::ObjectFit::Cover).when(framed, |img| img.rounded_l(left).rounded_r(right)))
+                            .child(div().absolute().top_0().left_0().size_full().bg(veil).when(framed, |d| d.rounded_l(left).rounded_r(right)))
+                    })
+                    .when(empty && !self.settings_open && !self.tides.open && !self.crew.open && !self.glide.open && crate::theme::dither_backdrop(), |d| {
+                        d.child(self.render_dither_backdrop(win_w - width.unwrap_or_default() - right_width.unwrap_or_default(), window.viewport_size().height.into(), (left,right), cx))
                     })
                     .child(self.render_topbar(cx))
                     .child(main)
@@ -1913,7 +2360,7 @@ impl Render for VouyApp {
                                 .gap(px(8.))
                                 .rounded(px(12.))
                                 .bg(t.menu)
-                                .shadow_lg()
+                                .shadow_sm()
                                 .cursor_pointer()
                                 .text_size(px(12.5))
                                 .text_color(t.soft)
@@ -1973,7 +2420,7 @@ impl VouyApp {
                     .p(px(20.))
                     .rounded(px(18.))
                     .bg(t.menu)
-                    .shadow_lg()
+                    .shadow_sm()
                     .occlude()
                     .flex()
                     .flex_col()
@@ -2000,16 +2447,6 @@ fn short_tokens(n: u64) -> String {
     } else {
         n.to_string()
     }
-}
-
-fn model_efforts(c: &crate::session::Choice, current: &str, effort: Option<&crate::session::ConfigOption>) -> Option<Vec<(String, String)>> {
-    if let Some(list) = &c.efforts {
-        return Some(list.clone());
-    }
-    if c.value == current {
-        return effort.map(|e| e.options.iter().filter(|o| o.value != "auto").map(|o| (o.value.clone(), o.name.clone())).collect());
-    }
-    None
 }
 
 fn split_followups(text: &str) -> (String, Vec<String>) {
@@ -2110,4 +2547,8 @@ mod activity_tests {
         assert_eq!(super::tool_icon(&call), "desktop-action");
         assert!(!super::is_empty_run(&call));
     }
+}
+
+pub(crate) fn pending_count(count: usize) -> String {
+    if count > 1 { format!("+{}", count - 1) } else { String::new() }
 }

@@ -749,9 +749,9 @@ mod tests {
     #[test]
     fn parses_project_route_prefixes() {
         assert_eq!(
-            parse_project_route("in shiopa-app: build it"),
+            parse_project_route("in sample-app: build it"),
             MessageRoute::Project {
-                name: "shiopa-app".into(),
+                name: "sample-app".into(),
                 task: "build it".into(),
             }
         );

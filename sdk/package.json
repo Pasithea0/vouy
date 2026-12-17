@@ -1,7 +1,7 @@
 {
-  "name": "libvouy",
+  "name": "@vouy/sdk",
   "version": "0.0.0",
-  "description": "Embed vouy agents and terminals in JavaScript hosts",
+  "description": "Build Node and browser tools with Vouy agents and terminals",
   "type": "module",
   "repository": {
     "type": "git",

@@ -66,9 +66,12 @@ impl RateLimiter {
         let mut map = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let window = Duration::from_secs(RATE_LIMIT_WINDOW_SECS);
+        if map.len()>=512 && !map.contains_key(ip) {
+            map.retain(|_,v|v.last().is_some_and(|t|now.saturating_duration_since(*t)<window));
+        }
         let times = map.entry(ip.to_string()).or_default();
         times.retain(|t| now.saturating_duration_since(*t) < window);
-        times.push(now);
+        if times.len()<RATE_LIMIT_MAX_FAILURES {times.push(now);}
     }
 
     pub fn clear(&self, ip: &str) {
@@ -202,7 +205,7 @@ fn run_engine_print(prompt: &str, cwd: &Path) -> Result<String, String> {
         }
     }
     let out = crate::engine::command()
-        .args(["ask", prompt])
+        .args(["ask", "--", prompt])
         .current_dir(cwd)
         .stdin(Stdio::null())
         .output()
@@ -753,16 +756,19 @@ struct HttpRequest {
 
 fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static str)> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let deadline=Instant::now()+Duration::from_secs(15);
     let mut raw = Vec::with_capacity(1024);
     let mut buf = [0u8; 2048];
     let header_end;
     loop {
+        if Instant::now()>=deadline {return Err((408,"Request Timeout"));}
         let n = stream.read(&mut buf).map_err(|_| (400, "Bad Request"))?;
         if n == 0 {
             return Err((400, "Bad Request"));
         }
         raw.extend_from_slice(&buf[..n]);
         if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos+4>MAX_HEADER_BYTES{return Err((431,"Request Header Fields Too Large"));}
             header_end = pos + 4;
             break;
         }
@@ -791,12 +797,14 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'stat
     while body.len() < content_len {
         let remaining = content_len - body.len();
         let to_read = remaining.min(buf.len());
+        if Instant::now()>=deadline {return Err((408,"Request Timeout"));}
         let n = stream.read(&mut buf[..to_read]).map_err(|_| (400, "Bad Request"))?;
         if n == 0 {
             break;
         }
         body.extend_from_slice(&buf[..n]);
     }
+    if body.len()<content_len {return Err((400,"Incomplete request"));}
     body.truncate(content_len);
     Ok(HttpRequest { method, path, headers, body })
 }
@@ -828,9 +836,11 @@ fn status_reason(code: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         500 => "Internal Server Error",
         _ => "Error",
     }
@@ -1075,14 +1085,25 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, rate_limiter: Arc<RateL
 }
 
 fn serve_listener(listener: TcpListener, stop: Arc<AtomicBool>, rate_limiter: Arc<RateLimiter>) {
+    let clients=Arc::new(());
     let _ = listener.set_nonblocking(true);
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, addr)) => {
+            Ok((mut stream, addr)) => {
+                if Arc::strong_count(&clients)>16 {
+                    let _=stream.set_write_timeout(Some(Duration::from_millis(150)));
+                    write_http_response(&mut stream,503,None,None);
+                    continue;
+                }
+                let permit=clients.clone();
+                let _=stream.set_write_timeout(Some(Duration::from_secs(10)));
                 let _ = stream.set_nonblocking(false);
                 let rl = rate_limiter.clone();
                 let ip = addr.ip().to_string();
-                std::thread::spawn(move || handle_client(stream, ip, rl));
+                let _=std::thread::Builder::new().name("vouy-client".into()).spawn(move || {
+                    let _permit=permit;
+                    handle_client(stream,ip,rl);
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(20));
@@ -1376,7 +1397,6 @@ mod tests {
             body.len(),
             body
         );
-        // Blocked with 403 while remote control is disabled
         let (code, _, _) = http_request(addr, &auth_req);
         assert_eq!(code, 403);
 

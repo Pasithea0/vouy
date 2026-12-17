@@ -2,6 +2,7 @@
   "name": "vouy",
   "private": true,
   "scripts": {
+    "check:release": "node scripts/check-release.mjs",
     "build:linux": "bun scripts/build.ts linux",
     "build:windows": "bun scripts/build.ts windows",
     "build:mac": "bun scripts/build.ts mac",

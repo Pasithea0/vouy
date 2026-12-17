@@ -70,14 +70,13 @@ const fn c(name: &'static str, icon: &'static str, cat: &'static str, url: &'sta
 
 const CATS: [&str; 8] = ["Developer", "Design", "Communication", "Business and operations", "Data", "Productivity", "Travel", "Life"];
 
-const CONNECTORS: [Conn; 41] = [
+const CONNECTORS: [Conn; 40] = [
     c("GitHub", "github", "Developer", "https://api.githubcopilot.com/mcp/"),
     c("GitLab", "gitlab", "Developer", ""),
     c("Linear", "linear", "Developer", "https://mcp.linear.app/mcp"),
     c("Atlassian", "atlassian", "Developer", "https://mcp.atlassian.com/v2/mcp"),
     c("Jira", "jira", "Developer", ""),
     c("Sentry", "sentry", "Developer", "https://mcp.sentry.dev/mcp"),
-    c("Vercel", "vercel", "Developer", "https://mcp.vercel.com"),
     c("Cloudflare", "cloudflare", "Developer", "https://bindings.mcp.cloudflare.com/mcp"),
     c("Lovable", "lovable", "Developer", ""),
     c("NVIDIA", "nvidia", "Developer", ""),

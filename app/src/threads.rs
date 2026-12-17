@@ -58,52 +58,26 @@ pub fn cached() -> Vec<Project> {
     build(crate::db::cached_threads().into_iter().map(|r| Thread { id: r.id, title: r.title, workspace: r.cwd, updated: r.updated }).collect())
 }
 
-pub fn persist_title(id: &str, workspace: &str, title: &str) {
-    let clean = title.trim();
-    if id.is_empty() || clean.is_empty() {
-        return;
-    }
-    let Some(home) = dirs::home_dir() else { return };
-    let idx = home.join(".vouy/sessions/v2/index.jsonl");
-    if let Some(parent) = idx.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+pub fn persist_title(id: &str, workspace: &str, title: &str, updated: u64, turns: usize) -> Result<(), String> {
+    use std::io::Write;
+    let root = dirs::home_dir().ok_or("Missing home directory")?.join(".vouy/sessions/v2");
     let line = serde_json::json!({
-        "id": id,
-        "role": "root",
-        "title": clean,
-        "workspace": workspace,
-        "updated": now,
-    })
-    .to_string();
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&idx) {
-        use std::io::Write;
-        let _ = writeln!(f, "{line}");
-    }
-    let mut rows = crate::db::cached_threads();
-    if let Some(existing) = rows.iter_mut().find(|r| r.id == id) {
-        existing.title = clean.to_string();
-        existing.updated = now;
-    } else {
-        rows.push(crate::db::ThreadRow {
-            id: id.to_string(),
-            cwd: workspace.to_string(),
-            title: clean.to_string(),
-            updated: now,
-        });
-    }
-    let _ = crate::db::replace_threads(rows);
+        "op": "put", "id": id, "role": "root", "host": "app", "title": title,
+        "workspace": workspace, "origin": workspace, "created": updated,
+        "updated": updated, "turns": turns, "opened": [0,0,0,0,0]
+    }).to_string();
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(root.join("index.jsonl")).map_err(|e| e.to_string())?;
+    file.write_all(crate::import::format_v2_event(&line[..line.len()-1]).as_bytes()).map_err(|e| e.to_string())
 }
 
 pub fn load() -> Vec<Project> {
     let Some(home) = dirs::home_dir() else { return vec![] };
     let text = match std::fs::read_to_string(home.join(".vouy/sessions/v2/index.jsonl")) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(_) => return cached(),
+        Ok(t) if !t.trim().is_empty() => t,
+        _ => return cached(),
     };
     let mut rows: HashMap<String, Thread> = HashMap::new();
+    let mut has_deletions = false;
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
         let id = v["id"].as_str().unwrap_or_default().to_string();
@@ -111,9 +85,11 @@ pub fn load() -> Vec<Project> {
             continue;
         }
         if v["op"].as_str() == Some("del") {
+            has_deletions = true;
             rows.remove(&id);
             continue;
         }
+        if v["op"] == "opened" { continue; }
         if v["role"].as_str().is_some_and(|r| r != "root") {
             continue;
         }
@@ -136,16 +112,75 @@ pub fn load() -> Vec<Project> {
             },
         );
     }
+    if rows.is_empty() && !has_deletions { return cached(); }
     let all: Vec<Thread> = rows.into_values().collect();
     let _ = crate::db::replace_threads(all.iter().map(|t| crate::db::ThreadRow { id: t.id.clone(), cwd: t.workspace.clone(), title: t.title.clone(), updated: t.updated }).collect());
     build(all)
 }
 
+fn timestamp_ms(raw: u64) -> u64 {
+    match raw {
+        0..=999_999_999 => 0,
+        1_000_000_000..=9_999_999_999 => raw * 1000,
+        1_000_000_000_000_000_000.. => raw / 1_000_000,
+        1_000_000_000_000_000.. => raw / 1000,
+        _ => raw,
+    }
+}
+
+pub fn visible_prompt(raw: &str) -> &str {
+    let mut text = raw.trim();
+    loop {
+        let Some(tag) = ["environment_context", "environmentcontext", "pasted_content", "pastedcontent", "ide_opened_file", "system-reminder", "user_instructions"]
+            .into_iter().find(|tag| text.strip_prefix('<').and_then(|s| s.strip_prefix(tag)).is_some_and(|tail| tail.starts_with(['>', ' ', '\n']))) else { break };
+        let Some((_, rest)) = text.split_once(&format!("</{tag}>")) else { return "" };
+        text = rest.trim();
+    }
+    if let Some((_,tail))=text.split_once("## My request:"){return tail.trim();}
+    if text.starts_with("# AGENTS.md instructions") || text.starts_with("AGENTS.md instructions") {return "";}
+    text
+}
+
+pub fn placeholder(title: &str) -> bool {
+    let text = title.trim();
+    text.is_empty() || text.starts_with('<') || ["untitled", "untitled session", "untitled chat", "untitled task", "untitled conversation"]
+        .iter().any(|label| text.eq_ignore_ascii_case(label))
+}
+
+fn recovered_title(id: &str, updated: u64) -> String {
+    use std::io::{BufRead,BufReader,Read};
+    use std::sync::{Mutex,LazyLock};
+    static CACHE: LazyLock<Mutex<HashMap<String,(u64,String)>>> = LazyLock::new(Default::default);
+    if let Ok(cache)=CACHE.lock() && let Some((stamp,title))=cache.get(id) && *stamp==updated {
+        return title.clone();
+    }
+    let mut title=None;
+    if !id.is_empty() && id.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_'))
+        && let Ok(file)=std::fs::File::open(crate::config::dir().join("sessions/v2").join(id).join("log.jsonl")) {
+        for line in BufReader::new(file.take(96*1024)).lines().map_while(Result::ok){
+            let Ok(msg)=serde_json::from_str::<serde_json::Value>(&line) else{continue};
+            if msg["type"]!="user"{continue;}
+            let prompt=visible_prompt(msg["data"]["text"].as_str().unwrap_or_default());
+            if prompt.is_empty()||prompt.starts_with('<')||crate::memory::contains_secret(prompt){continue;}
+            let short=crate::greet::short_title(prompt);
+            if !placeholder(&short) && short!=crate::i18n::tr("New task"){title=Some(short);break;}
+        }
+    }
+    let name=title.unwrap_or_else(||format!("Session · {}",id.chars().rev().take(5).collect::<String>().chars().rev().collect::<String>()));
+    if let Ok(mut cache)=CACHE.lock(){
+        if cache.len()>=4096{cache.clear();}
+        cache.insert(id.to_owned(),(updated,name.clone()));
+    }
+    name
+}
+
 fn build(threads: Vec<Thread>) -> Vec<Project> {
     let mut by: HashMap<String, Vec<Thread>> = HashMap::new();
     for mut t in threads {
-        if t.title.is_empty() {
-            t.title = crate::i18n::tr("Untitled");
+        t.updated = timestamp_ms(t.updated);
+        t.title = visible_prompt(&t.title).to_owned();
+        if placeholder(&t.title) {
+            t.title = recovered_title(&t.id,t.updated);
         }
         by.entry(t.workspace.clone()).or_default().push(t);
     }
@@ -194,8 +229,9 @@ pub fn search_content(query: &str) -> std::collections::HashSet<String> {
     let Ok(rd) = std::fs::read_dir(home.join(".vouy/sessions/v2")) else { return hits };
     for e in rd.flatten() {
         let log = e.path().join("log.jsonl");
-        let Ok(text) = std::fs::read_to_string(&log) else { continue };
-        for line in text.lines() {
+        use std::io::BufRead;
+        let Ok(file) = std::fs::File::open(&log) else { continue };
+        for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
             if !(line.contains("\"type\":\"user\"") || line.contains("\"type\":\"assistant\"")) {
                 continue;
             }
@@ -231,7 +267,7 @@ pub fn delete(id: &str) -> Result<(), String> {
     let home = dirs::home_dir().ok_or("no home folder")?;
     let line = serde_json::json!({"op": "del", "id": id, "ts": now_ms()}).to_string();
     let mut f = std::fs::OpenOptions::new().append(true).open(home.join(".vouy/sessions/v2/index.jsonl")).map_err(|e| e.to_string())?;
-    f.write_all(format!("{line}\n").as_bytes()).map_err(|e| e.to_string())
+    f.write_all(crate::import::format_v2_event(&line[..line.len()-1]).as_bytes()).map_err(|e| e.to_string())
 }
 
 pub fn now_ms() -> u64 {
@@ -239,12 +275,16 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn ago(ms: u64) -> String {
+    let ms = timestamp_ms(ms);
+    if ms == 0 { return String::new(); }
     let now = now_ms();
     let s = now.saturating_sub(ms) / 1000;
     match s {
         0..60 => crate::i18n::tr("now"),
         60..3600 => crate::tf!("{n}m", n = s / 60),
         3600..86400 => crate::tf!("{n}h", n = s / 3600),
-        _ => crate::tf!("{n}d", n = s / 86400),
+        86400..2592000 => crate::tf!("{n}d", n = s / 86400),
+        2592000..31536000 => format!("{}mo", s / 2592000),
+        _ => format!("{}y", s / 31536000),
     }
 }

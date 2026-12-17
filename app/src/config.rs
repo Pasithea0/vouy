@@ -118,7 +118,6 @@ pub fn add_copilot(token: &str) -> Result<(), String> {
 
 fn settings() -> Value {
     let v = read(&dir().join("settings.json"));
-    // Never force a specific vendor (such as Grok) when no provider is set up yet.
     if v.is_object() { v } else { json!({"models": {}, "providers": {}}) }
 }
 
@@ -398,6 +397,10 @@ pub fn has_connected_provider() -> bool {
     list.iter().any(|p| p.connected)
 }
 
+pub fn compact_composer() -> bool {
+    crate::db::pref("compact_composer").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
 pub fn login(login: &str) -> std::io::Result<std::process::Child> {
     engine::command().args(["login", login]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn()
 }
@@ -624,7 +627,7 @@ pub struct Preset {
     pub key: bool,
 }
 
-pub const PRESETS: [Preset; 31] = [
+pub const PRESETS: [Preset; 36] = [
     Preset { name: "copilot", label: "GitHub Copilot", url: "https://api.githubcopilot.com", protocol: 0, model: "gpt-4.1", key: false },
     Preset { name: "openrouter", label: "OpenRouter", url: "https://openrouter.ai/api/v1", protocol: 0, model: "openrouter/auto", key: true },
     Preset { name: "anthropic", label: "Anthropic (Claude Sonnet, Opus)", url: "https://api.anthropic.com/v1", protocol: 1, model: "claude-sonnet-4-5", key: true },
@@ -642,7 +645,6 @@ pub const PRESETS: [Preset; 31] = [
     Preset { name: "sambanova", label: "SambaNova", url: "https://api.sambanova.ai/v1", protocol: 0, model: "", key: true },
     Preset { name: "cohere", label: "Cohere", url: "https://api.cohere.ai/compatibility/v1", protocol: 0, model: "command-a-03-2025", key: true },
     Preset { name: "perplexity", label: "Perplexity", url: "https://api.perplexity.ai", protocol: 0, model: "sonar-pro", key: true },
-    Preset { name: "vercel", label: "Vercel AI Gateway", url: "https://ai-gateway.vercel.sh/v1", protocol: 0, model: "", key: true },
     Preset { name: "requesty", label: "Requesty", url: "https://router.requesty.ai/v1", protocol: 0, model: "", key: true },
     Preset { name: "moonshot", label: "Moonshot Kimi", url: "https://api.moonshot.ai/v1", protocol: 0, model: "", key: true },
     Preset { name: "kimi-code", label: "Kimi Code", url: "https://api.kimi.com/coding/v1", protocol: 0, model: "kimi-for-coding", key: true },
@@ -653,6 +655,12 @@ pub const PRESETS: [Preset; 31] = [
     Preset { name: "mimo", label: "Xiaomi MiMo", url: "https://api.xiaomimimo.com/v1", protocol: 0, model: "", key: true },
     Preset { name: "github-models", label: "GitHub Models", url: "https://models.github.ai/inference", protocol: 0, model: "openai/gpt-4.1", key: true },
     Preset { name: "opencode-zen", label: "OpenCode Zen", url: "https://opencode.ai/zen/v1", protocol: 0, model: "", key: true },
+    Preset { name: "inception", label: "Inception", url: "https://api.inceptionlabs.ai/v1", protocol: 0, model: "", key: true },
+    Preset { name: "venice", label: "Venice", url: "https://api.venice.ai/api/v1", protocol: 0, model: "", key: true },
+    Preset { name: "novita", label: "Novita AI", url: "https://api.novita.ai/openai", protocol: 0, model: "", key: true },
+    Preset { name: "chutes", label: "Chutes", url: "https://llm.chutes.ai/v1", protocol: 0, model: "", key: true },
+    Preset { name: "baseten", label: "Baseten", url: "https://inference.baseten.co/v1", protocol: 0, model: "", key: true },
+    Preset { name: "siliconflow", label: "SiliconFlow", url: "https://api.siliconflow.com/v1", protocol: 0, model: "", key: true },
     Preset { name: "lmstudio", label: "LM Studio", url: "http://localhost:1234/v1", protocol: 0, model: "", key: false },
     Preset { name: "ollama-local", label: "Ollama", url: "http://localhost:11434/v1", protocol: 0, model: "", key: false },
     Preset { name: "ollama-cloud", label: "Ollama Cloud", url: "http://localhost:11434/v1", protocol: 0, model: "gpt-oss:120b-cloud", key: false },
@@ -848,7 +856,7 @@ pub fn agent_team_enabled() -> bool {
 }
 
 pub fn persistent_mode_enabled() -> bool {
-    crate::db::pref("persistent_mode").and_then(|v| v.as_bool()).unwrap_or(true)
+    crate::db::pref("persistent_mode").and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
 pub fn crew_beta_enabled() -> bool {
@@ -884,7 +892,7 @@ pub fn set_prompt_caching_enabled(v: bool) {
 }
 
 pub fn cache_warming_enabled() -> bool {
-    crate::db::pref("cache_warming").and_then(|v| v.as_bool()).unwrap_or(true)
+    crate::db::pref("cache_warming").and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
 pub fn set_cache_warming_enabled(v: bool) {

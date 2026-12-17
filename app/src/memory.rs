@@ -1,8 +1,3 @@
-//! Persistent global and project-scoped memory system backed by SQLite
-//! (`~/.vouy/vouy.db`), with automatic secret/PII protection and keyword-scored
-//! top-K retrieval so Vouy remembers preferences and project decisions without
-//! bloating every model request.
-
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -20,8 +15,6 @@ pub fn set_enabled(on: bool) {
     let _ = crate::db::set_pref("memory_enabled", json!(on));
 }
 
-/// Migrates legacy `~/.vouy/memory.md` lines into SQLite once without duplicating
-/// entries and filtering out any accidental secrets.
 pub fn ensure_migrated() {
     MIGRATED.get_or_init(|| {
         if crate::db::pref("memory_md_migrated").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -47,8 +40,6 @@ pub fn ensure_migrated() {
     });
 }
 
-/// Detects API keys, tokens, credentials, and PEM private keys so sensitive
-/// information is never persisted into long-term agent memory.
 pub fn contains_secret(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let markers = [
@@ -76,7 +67,6 @@ pub fn contains_secret(text: &str) -> bool {
     if markers.iter().any(|m| lower.contains(m)) {
         return true;
     }
-    // Check standalone high-entropy `sk-...` tokens (>= 24 chars).
     for token in text.split_whitespace() {
         let t = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
         if (t.starts_with("sk-") || t.starts_with("rk-") || t.starts_with("pk_live_")) && t.len() >= 24 {
@@ -110,10 +100,11 @@ pub fn add(scope: &str, project_path: &str, category: &str, content: &str, tags:
     };
     let proj = if scope_norm == "project" { project_path.trim() } else { "" };
     let cat = if category.trim().is_empty() { "note" } else { category.trim() };
+    if let Some(row)=crate::db::list_memories().into_iter().find(|r| r.scope==scope_norm && r.project_path==proj
+        && r.category==cat && r.content.trim().eq_ignore_ascii_case(clean)) {return Ok(row);}
     crate::db::add_memory(scope_norm, proj, cat, clean, tags.trim())
 }
 
-/// Replaces any existing global `Role: ...` profile entry rather than duplicating it.
 pub fn upsert_role(role: &str) -> Result<MemoryRow, String> {
     ensure_migrated();
     let role = role.trim();
@@ -122,9 +113,11 @@ pub fn upsert_role(role: &str) -> Result<MemoryRow, String> {
     }
     for row in crate::db::list_memories() {
         if row.scope == "global"
-            && (row.category == "profile" || row.content.to_ascii_lowercase().starts_with("role:"))
+            && row.content.to_ascii_lowercase().starts_with("role:")
         {
-            let _ = crate::db::delete_memory(row.id);
+            let content=format!("Role: {role}");
+            update(row.id,&content,None,None)?;
+            return Ok(MemoryRow{content,..row});
         }
     }
     add("global", "", "profile", &format!("Role: {role}"), "onboarding,role")
@@ -160,8 +153,6 @@ fn tokenize(text: &str) -> HashSet<String> {
         .collect()
 }
 
-/// Scores and selects up to `max_items` enabled memories relevant to `cwd` and
-/// optional `query`, bounded by `max_bytes` so prompts stay lean.
 pub fn retrieve_relevant(rows: &[MemoryRow], cwd: &str, query: &str, max_items: usize, max_bytes: usize) -> Vec<MemoryRow> {
     let q_tokens = tokenize(query);
     let mut scored: Vec<(i32, &MemoryRow)> = rows
@@ -185,14 +176,15 @@ pub fn retrieve_relevant(rows: &[MemoryRow], cwd: &str, query: &str, max_items: 
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.updated_ms.cmp(&a.1.updated_ms)));
 
     let mut out = Vec::new();
+    let mut seen=HashSet::new();
     let mut bytes = 0usize;
     for (_, row) in scored {
         if out.len() >= max_items {
             break;
         }
         let line_len = row.content.len() + 24;
-        if bytes + line_len > max_bytes && !out.is_empty() {
-            break;
+        if bytes + line_len > max_bytes || !seen.insert(row.content.trim().to_lowercase()) {
+            continue;
         }
         bytes += line_len;
         out.push(row.clone());
@@ -200,7 +192,6 @@ pub fn retrieve_relevant(rows: &[MemoryRow], cwd: &str, query: &str, max_items: 
     out
 }
 
-/// Compact instructions string injected on session initialize when memory is enabled.
 pub fn host_instructions(cwd: &str) -> String {
     if !enabled() {
         return String::new();
@@ -221,7 +212,6 @@ pub fn host_instructions(cwd: &str) -> String {
     s
 }
 
-/// Executes the `memory_manage` host tool called by the agent.
 pub fn run_tool(args: &Value, cwd: &str) -> Result<String, String> {
     let action = args["action"].as_str().unwrap_or("list");
     match action {
@@ -350,7 +340,7 @@ mod tests {
 
         let picked = retrieve_relevant(&rows, "/repo/a", "update sqlite schema in db.rs", 5, 2000);
         assert_eq!(picked.len(), 2);
-        assert_eq!(picked[0].id, 2); // Project + keyword match ranks first
-        assert_eq!(picked[1].id, 1); // Global preference included
+        assert_eq!(picked[0].id, 2);
+        assert_eq!(picked[1].id, 1);
     }
 }

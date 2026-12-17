@@ -489,7 +489,7 @@ pub fn start_listening() {
             return;
         };
 
-        let mut buf = [0u8; 1280]; // 40ms @ 16kHz mono s16le
+        let mut buf = [0u8; 1280];
         let mut utterance: Vec<u8> = Vec::with_capacity(16000 * 2 * 10);
         let mut in_speech = false;
         let mut silence_chunks: u32 = 0;
@@ -527,7 +527,6 @@ pub fn start_listening() {
             } else if in_speech {
                 utterance.extend_from_slice(&buf[..n]);
                 silence_chunks += 1;
-                // 14 * 40ms = 560ms silence -> transcribe immediately for snappy Sky-like feel
                 if silence_chunks >= 14 || utterance.len() > 16000 * 2 * 18 {
                     if speech_chunks >= 4 {
                         let wav_path = crate::config::dir().join("cache/glide-stt.wav");

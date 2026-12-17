@@ -1,33 +1,25 @@
 # Vouy
 
-A fast, native AI coding and task workspace by Woozlit. Built with Rust (GPUI) and an embedded Zig engine in one single binary. No Electron, no web wrapper.
+A lightweight desktop coding agent for macOS, Windows, and Linux. Vouy combines a native interface and a built-in coding engine in one small app. Bring a local model or connect a hosted provider.
 
-## What it does
+## Get started
 
-- **One native app and engine:** Runs on Metal/Vulkan/DirectX with low memory use and the Zig core compiled straight into the executable.
-- **Any model, any provider:** Switch models and reasoning effort across OpenAI, Anthropic, Gemini, Grok, OpenRouter, Ollama, LM Studio, Apple Intelligence on-device, and custom endpoints from one picker.
-- **Built for real work:** Embedded live Browser preview, macOS iOS Simulator preview, Folios, Tides (scheduled tasks), background tasks, Currents (multi-model teams), persistent autonomous mode, and 24/7 macOS iMessage and email updates.
-- **Self-hosted anywhere:** Run `vouy-app remote-serve` on your home server or VPS with salted password auth, 256-bit passkey pairing, AES-256-GCM encryption, and Cloudflare/Tailscale/ngrok tunnel support.
+1. Open **Settings → Providers** and choose a model.
+2. Open a project and describe a change.
+3. Review the diff and run the checks before you commit.
 
-## Building
+Send another request while Vouy works to queue it. Use **Crew** for a shared conversation with multiple agents. Set a run budget in **Settings → Agent & Runtime** to limit how much work a turn can do.
 
-Requires **Zig 0.17.1**, **Rust**, and **Bun**.
+On macOS, click the microphone beside Send to dictate a draft. Press Enter or click the arrow to review the transcript. Press Escape or click × to cancel. Speech recognition stays on your Mac. Sending a message shares its text with your selected model.
 
-```bash
-# macOS (.app and .dmg)
-bun run build:mac
+## Build
 
-# Linux (AppImage)
-bun run build:linux
+Install Zig 0.17.1, stable Rust, and Bun. Run the command for your platform from the repository root.
 
-# Windows (.exe and installer)
-bun run build:windows
-```
+| Platform | Command |
+| --- | --- |
+| macOS | `bun run build:mac` |
+| Windows | `bun run build:windows` |
+| Linux | `bun run build:linux` |
 
-## Self-hosting
-
-See [SERVER.md](SERVER.md) for running your own encrypted Vouy instance on a home server or cloud machine.
-
-## License
-
-Strong copyleft under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. Copyright (C) 2026 Woozlit (Vouy). See [LICENSE](LICENSE).
+[Desktop setup](app/README.md) · [Run limits](docs/run-limits.md) · [SDK](sdk/README.md) · [License](LICENSE)

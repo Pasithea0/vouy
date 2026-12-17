@@ -601,12 +601,17 @@ fn planOrRefuse(
 /// Both steps of a loaded session's pair, which never waits for the team:
 /// a load keeps its saved model or reads its settings, and never takes the
 /// start model. Null once it answered `msg` with the refusal.
+fn savedPair(id: []const u8, prefs: session_codec.DurableSessionPreferences) ?session_codec.ProviderModel {
+    if (prefs.provider == .gateway and std.mem.startsWith(u8, id, "imp-") and std.mem.eql(u8, prefs.model, "vouy-import-default")) return null;
+    return .{ .provider = prefs.provider, .model = prefs.model };
+}
+
 fn loadedPairOrRefuse(
     state: *server.ServerState,
     alloc: Allocator,
     msg: *jsonrpc.Message,
     workspace_root: []const u8,
-    saved: session_codec.ProviderModel,
+    saved: ?session_codec.ProviderModel,
 ) !?server.SessionPair {
     var plan = (try planOrRefuse(state, alloc, msg, workspace_root, saved)) orelse return null;
     defer plan.deinit(alloc);
@@ -924,7 +929,7 @@ fn handleRestoreSession(
             // so a refusal leaves its prompt running (R2.4, R3.8).
             var saved = try active.sink.currentPreferences(alloc);
             defer saved.deinit(alloc);
-            var checked = (try planOrRefuse(state, alloc, msg, workspace_root, .{ .provider = saved.provider, .model = saved.model })) orelse return;
+            var checked = (try planOrRefuse(state, alloc, msg, workspace_root, savedPair(session_id, saved))) orelse return;
             checked.deinit(alloc);
             server.cancelAndReapActivePrompt(state);
             server.stopSubagentsForReopen(state);
@@ -975,7 +980,7 @@ fn handleRestoreSession(
     var sid_owned = true;
     defer if (sid_owned) alloc.free(sid_copy);
     // The refusal comes before the session loads.
-    var run_pair = (try loadedPairOrRefuse(state, alloc, msg, workspace_root, .{ .provider = durable.preferences.provider, .model = durable.preferences.model })) orelse return;
+    var run_pair = (try loadedPairOrRefuse(state, alloc, msg, workspace_root, savedPair(session_id, durable.preferences))) orelse return;
     defer run_pair.deinit(alloc);
     const effective_provider = run_pair.provider;
     const effective_model = run_pair.model;

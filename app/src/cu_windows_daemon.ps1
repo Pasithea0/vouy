@@ -141,6 +141,7 @@ public class VouyBlueOverlay : Form {
             _targetAlpha = 0f;
             _pill = "";
             _callout = RectangleF.Empty;
+            _calloutUntil = DateTime.MinValue;
             if (!_timer.Enabled) _timer.Start();
             return;
         }
@@ -170,6 +171,7 @@ public class VouyBlueOverlay : Form {
     private void TickAnim() {
         if (_targetAlpha > 0f && (DateTime.UtcNow - _lastAction).TotalSeconds > 11.0) _targetAlpha = 0f;
         _alpha += (_targetAlpha - _alpha) * 0.22f;
+        this.Opacity = Math.Min(1.0, _alpha * 0.92);
         _cx += (_tx - _cx) * 0.35f;
         _cy += (_ty - _cy) * 0.35f;
         _pulse = Math.Max(0.0, _pulse - 0.08);
@@ -186,19 +188,23 @@ public class VouyBlueOverlay : Form {
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         int w = this.Width, h = this.Height;
-        int depth = (int)(36 + _pulse * 16);
+
         Color blueBright = Color.FromArgb(255, 59, 130, 246);
         Color blueSky = Color.FromArgb(255, 125, 211, 252);
 
-        // Clean bright-blue + light-sky-blue edge frame (no dark navy, no purple)
-        using (var penOuter = new Pen(blueBright, 4f))
-        using (var penInner = new Pen(blueSky, 2f)) {
-            g.DrawRectangle(penOuter, 2, 2, w - 4, h - 4);
-            g.DrawRectangle(penInner, 5, 5, w - 10, h - 10);
+        for (int i = 0; i < 4; i++) {
+            double phase = DateTime.UtcNow.TimeOfDay.TotalSeconds * 2 - i * Math.PI / 2;
+            int span = (int)(4 + Math.Sin(phase) * 1.5 + _pulse * 2);
+            Rectangle band = i == 0 ? new Rectangle(0,0,w,span) :
+                i == 1 ? new Rectangle(w-span,0,span,h) :
+                i == 2 ? new Rectangle(0,h-span,w,span) : new Rectangle(0,0,span,h);
+            using (var fade = new LinearGradientBrush(band, blueBright,
+                    blueSky, 90f + i * 90f))
+                g.FillRectangle(fade, band);
         }
 
         // Optional Sky-style callout box
-        if (!_callout.IsEmpty && DateTime.UtcNow < _calloutUntil) {
+        if (DateTime.UtcNow < _calloutUntil) {
             using (var pen = new Pen(Color.FromArgb(255, 47, 110, 245), 3f)) {
                 if (_callout.Width > 4 && _callout.Height > 4)
                     g.DrawRectangle(pen, _callout.X, _callout.Y, _callout.Width, _callout.Height);

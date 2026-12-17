@@ -1,18 +1,3 @@
-//! Multi-app & CLI project/session importer.
-//!
-//! Discovers and imports projects, chats, and session transcripts from:
-//! - Claude Code (`~/.claude/projects/`)
-//! - Codex CLI (`~/.codex/sessions/`)
-//! - OpenCode (`~/.local/share/opencode/storage/`)
-//! - Antigravity (`~/.gemini/antigravity/brain/`, `~/.gemini/antigravity-cli/brain/`)
-//! - Gemini CLI (`~/.gemini/tmp/*/chats/`)
-//! - Cursor (`workspaceStorage/*/workspace.json`)
-//! - Aider (`~/.aider.chat.history.md` & project `.aider.chat.history.md`)
-//! - Continue (`~/.continue/sessions/`)
-//!
-//! Writes genuine CRC-32C-verified native Vouy v2 session logs (`~/.vouy/sessions/v2/`)
-//! and registers discovered project folders so imported chats open and continue seamlessly.
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -124,8 +109,6 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Castagnoli CRC-32C (ISCSI, polynomial `0x82F63B78`) matching
-/// `src/core/session_manager/log.zig::crc32c`.
 pub fn crc32c(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in bytes {
@@ -138,7 +121,7 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
     !crc
 }
 
-fn format_v2_event(body_without_closing_brace: &str) -> String {
+pub(crate) fn format_v2_event(body_without_closing_brace: &str) -> String {
     let crc = crc32c(body_without_closing_brace.as_bytes());
     format!("{body_without_closing_brace},\"crc\":\"{crc:08x}\"}}\n")
 }
@@ -205,11 +188,11 @@ fn default_workspace() -> String {
 }
 
 fn clean_title(raw: &str, fallback_prompt: &str) -> String {
-    let t = raw.trim();
+    let t = crate::threads::visible_prompt(raw);
     if t.len() >= 2 && t.len() <= 72 && !t.starts_with('{') {
         t.to_string()
     } else {
-        crate::greet::short_title(fallback_prompt)
+        crate::greet::short_title(crate::threads::visible_prompt(fallback_prompt))
     }
 }
 
@@ -310,6 +293,8 @@ fn parse_codex(home: &Path) -> (Vec<DiscoveredSession>, Vec<String>) {
                     continue;
                 }
                 if role == "user" {
+                    let text = crate::threads::visible_prompt(&text).to_owned();
+                    if text.is_empty() { continue; }
                     if let Some(prev) = pending_user.take() {
                         turns.push(ImportedTurn { user: prev, assistant: String::new() });
                     }
@@ -470,7 +455,6 @@ fn parse_antigravity(home: &Path) -> (Vec<DiscoveredSession>, Vec<String>) {
                 turns.push(ImportedTurn { user: u, assistant: String::new() });
             }
             if turns.is_empty() {
-                // Fallback: import summary from task.md or implementation_plan.md if present.
                 for name in ["task.md", "implementation_plan.md", "upgrade_plan.md"] {
                     let p = dir.join(name);
                     if let Ok(md) = std::fs::read_to_string(&p)
@@ -709,11 +693,12 @@ pub fn scan_all() -> Vec<SourceScan> {
         .collect()
 }
 
-/// Writes a genuine CRC-32C-verified Vouy v2 session log into `sessions_root`.
 pub fn write_vouy_v2_session(sessions_root: &Path, session: &DiscoveredSession) -> Result<String, String> {
     let id = deterministic_session_id(session.source, &session.source_key);
     let dir = sessions_root.join(&id);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir.join("blobs")).map_err(|e| e.to_string())?;
+    std::fs::OpenOptions::new().create(true).append(true).open(dir.join("lock")).map_err(|e| e.to_string())?;
     let log_path = dir.join("log.jsonl");
 
     let ts = session.updated_ms.max(1);
@@ -721,14 +706,22 @@ pub fn write_vouy_v2_session(sessions_root: &Path, session: &DiscoveredSession) 
     let mut out = String::new();
 
     let created = format!(
-        "{{\"v\":1,\"seq\":{seq},\"ts\":{ts},\"kind\":\"session_created\",\"id\":{},\"workspace\":{},\"role\":\"root\",\"host\":\"import\"",
+        "{{\"v\":1,\"seq\":{seq},\"ts\":{ts},\"kind\":\"session_created\",\"id\":{},\"workspace\":{},\"role\":\"root\",\"host\":\"app\"",
         json!(id),
         json!(session.workspace)
     );
     out.push_str(&format_v2_event(&created));
     seq += 1;
 
-    for (idx, turn) in session.turns.iter().take(120).enumerate() {
+    let prefs = json!({"model": "vouy-import-default", "effort": "auto", "fast_mode": false});
+    let permissions = json!({"schema_version": 2, "next_generation": 1, "rules": []});
+    for (key, value) in [("prefs", prefs), ("permissions", permissions), ("language", json!("und"))] {
+        let event = json!({"v": 1, "seq": seq, "ts": ts, "kind": "set", "key": key, "value": value}).to_string();
+        out.push_str(&format_v2_event(&event[..event.len() - 1]));
+        seq += 1;
+    }
+
+    for (idx, turn) in session.turns.iter().enumerate() {
         let turn_num = idx + 1;
         out.push_str(&format_v2_event(&format!(
             "{{\"v\":1,\"seq\":{seq},\"ts\":{ts},\"kind\":\"turn_started\",\"turn\":{turn_num}"
@@ -771,7 +764,9 @@ pub fn write_vouy_v2_session(sessions_root: &Path, session: &DiscoveredSession) 
         "{{\"v\":1,\"seq\":{seq},\"ts\":{ts},\"kind\":\"closed\""
     )));
 
-    std::fs::write(&log_path, out).map_err(|e| e.to_string())?;
+    let pending = dir.join("import.pending");
+    std::fs::write(&pending, out).map_err(|e| e.to_string())?;
+    std::fs::rename(pending, log_path).map_err(|e| e.to_string())?;
     Ok(id)
 }
 
@@ -793,16 +788,25 @@ pub fn import_source(source: Source) -> Result<ImportReport, String> {
 
     for s in sessions {
         let target_id = deterministic_session_id(s.source, &s.source_key);
-        if sessions_root.join(&target_id).join("log.jsonl").is_file() {
-            report.skipped_existing += 1;
-            continue;
+        let existing = sessions_root.join(&target_id).join("log.jsonl");
+        if existing.is_file() {
+            use std::io::BufRead;
+            let file = std::fs::File::open(&existing).map_err(|e| e.to_string())?;
+            let first = std::io::BufReader::new(file).lines().next().transpose().map_err(|e| e.to_string())?;
+            let header = first.and_then(|line| serde_json::from_str::<Value>(&line).ok()).unwrap_or_default();
+            if header["host"] != "import" || header["id"] != target_id {
+                report.skipped_existing += 1;
+                continue;
+            }
+            let backup = existing.with_extension("pre-repair");
+            if !backup.exists() { std::fs::copy(&existing, backup).map_err(|e| e.to_string())?; }
         }
         if Path::new(&s.workspace).is_dir() && seen_projects.insert(s.workspace.clone()) {
             crate::threads::remember(&s.workspace);
             report.imported_projects += 1;
         }
         let id = write_vouy_v2_session(&sessions_root, &s)?;
-        crate::threads::persist_title(&id, &s.workspace, &s.title);
+        crate::threads::persist_title(&id, &s.workspace, &s.title, s.updated_ms, s.turns.len())?;
         report.imported_sessions += 1;
     }
 
@@ -851,7 +855,7 @@ mod tests {
         assert!(id.starts_with("imp-claude-"));
         let log = std::fs::read_to_string(root.join(&id).join("log.jsonl")).unwrap();
         let lines: Vec<&str> = log.lines().collect();
-        assert_eq!(lines.len(), 8);
+        assert_eq!(lines.len(), 11);
         for line in lines {
             let (payload, crc_part) = line.rsplit_once(",\"crc\":\"").unwrap();
             let stored = u32::from_str_radix(&crc_part[..8], 16).unwrap();

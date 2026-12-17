@@ -161,7 +161,7 @@ fn register(port: u16) {
     }
     let window = context_size();
     if window > 0 {
-        let _ = crate::config::set_model_meta("apple", MODEL, window as u64, (window / 2) as u64);
+        let _ = crate::config::set_model_meta("apple", MODEL, window as u64, (window / 4).min(1536) as u64);
     }
 }
 

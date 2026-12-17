@@ -31,9 +31,12 @@ pub struct CrewState {
     pub bots: Vec<BotProfile>,
     pub selected: Option<String>,
     pub messages: Vec<CrewMessage>,
+    pub visible_messages: usize,
     pub busy: bool,
+    pub attachments: Vec<String>,
+    pub queue: std::collections::VecDeque<(BotProfile, String, Vec<String>)>,
     pub stream_text: String,
-    pub stream_thought: String,
+    pub queue_paused: bool,
     pub stream_tools: Vec<(String, String, bool)>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub creating: bool,
@@ -54,7 +57,7 @@ pub struct CrewState {
 impl CrewState {
     pub fn new(cx: &mut Context<VouyApp>) -> (Self, Vec<Subscription>) {
         let search = cx.new(|cx| TextInput::new("Search", cx).translated());
-        let input = cx.new(|cx| TextInput::new("Message your mate...", cx).translated());
+        let input = cx.new(|cx| TextInput::new("Message your mate...", cx).translated().multiline());
         let new_name = cx.new(|cx| TextInput::new("Name (e.g. Alex, Design mate)", cx).translated());
         let new_role = cx.new(|cx| TextInput::new("Role (e.g. Frontend, Research, QA)", cx).translated());
         let new_persona = cx.new(|cx| TextInput::new("How they work and talk with you", cx).translated());
@@ -65,6 +68,10 @@ impl CrewState {
         let mut subs = vec![
             cx.subscribe(&input, |this, _, ev: &InputEvent, cx| match ev {
                 InputEvent::Submit(_) => this.send_crew_message(cx),
+                InputEvent::PastedImage(path) => {
+                    this.crew.attachments.push(path.to_string_lossy().into_owned());
+                    cx.notify();
+                }
                 _ => cx.notify(),
             }),
             cx.subscribe(&edit_tag, |this, _, ev: &InputEvent, cx| match ev {
@@ -82,9 +89,12 @@ impl CrewState {
                 bots: vec![],
                 selected: None,
                 messages: vec![],
+                visible_messages: 60,
                 busy: false,
+                attachments: vec![],
+                queue: Default::default(),
                 stream_text: String::new(),
-                stream_thought: String::new(),
+                queue_paused: false,
                 stream_tools: vec![],
                 cancel_flag: None,
                 creating: false,
@@ -107,22 +117,30 @@ impl CrewState {
 }
 
 fn avatar_path(idx: usize) -> SharedString {
-    SharedString::from(format!("crew/avatar-{}.png", idx % 8))
+    SharedString::from(format!("companion/happy{}.png", idx % crate::pip::NAMES.len()))
 }
 
-fn still_bot(avatar_idx: usize, size: f32) -> AnyElement {
-    div()
-        .size(px(size))
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .child(
-            gpui::img(avatar_path(avatar_idx))
-                .size(px(size))
-                .object_fit(gpui::ObjectFit::Contain),
-        )
-        .into_any_element()
+pub(crate) fn welcome_friend(id: &'static str, size: f32) -> Option<AnyElement> {
+    crate::companion::selected().map(|idx| crate::companion::Companion(id,size,idx).into_any_element())
+}
+
+fn mate_avatar(bot: &BotProfile, size: f32, t: Theme) -> AnyElement {
+    if crate::companion::selected().is_none() {
+        let initials = bot.name.split_whitespace().filter_map(|s|s.chars().next())
+            .take(2).flat_map(char::to_uppercase).take(2).collect::<String>();
+        return div().size(px(size)).flex_none().rounded_full().bg(t.selected)
+            .flex().justify_center().items_center().text_size(px(size * 0.36))
+            .text_color(t.text).child(initials).into_any_element();
+    }
+    let idx = bot.avatar_idx;
+    let mood = bot.mood.as_str();
+    let expression = match mood {
+        "thinking" | "working" => "busy",
+        "mad" | "sad" => "sad",
+        _ => "happy",
+    };
+    gpui::img(SharedString::from(format!("companion/{expression}{}.png", idx % crate::pip::NAMES.len())))
+        .size(px(size)).object_fit(gpui::ObjectFit::Contain).flex_none().into_any_element()
 }
 
 fn color_swatch(id: impl Into<gpui::ElementId>, c: u32, picked: bool, t: Theme) -> gpui::Stateful<gpui::Div> {
@@ -202,7 +220,6 @@ impl VouyApp {
     pub fn select_crew_bot(&mut self, id: String, cx: &mut Context<Self>) {
         self.crew.creating = false;
         self.crew.selected = Some(id.clone());
-        self.crew.messages = crew::load_messages(&id);
         if self.crew.inspector_open {
             self.sync_crew_inspector_fields(cx);
         }
@@ -249,7 +266,7 @@ impl VouyApp {
     pub fn set_crew_avatar(&mut self, idx: usize, cx: &mut Context<Self>) {
         let Some(id) = self.crew.selected.clone() else { return };
         let Some(mut bot) = self.crew.bots.iter().find(|b| b.id == id).cloned() else { return };
-        bot.avatar_idx = idx % 8;
+        bot.avatar_idx = idx % crate::pip::NAMES.len();
         if let Ok(list) = crew::upsert_bot(bot) {
             self.crew.bots = list;
         }
@@ -318,13 +335,13 @@ impl VouyApp {
             name,
             role: if role.is_empty() { tr("Teammate") } else { role },
             personality: if personality.is_empty() { "Warm, concise, practical coworker.".into() } else { personality },
-            workspace: Some(self.active_cwd()),
+            workspace: None,
             instance_id: inst.clone(),
             pinned: self.crew.bots.len() < 4,
             accent_hex: self.crew.pick_color,
             last_message: String::new(),
             last_time: String::new(),
-            avatar_idx: self.crew.pick_avatar % 8,
+            avatar_idx: self.crew.pick_avatar % crate::pip::NAMES.len(),
             model: self.config("model").map(|c| c.current.clone()).filter(|m| !m.is_empty()),
             status: if inst.is_some() { "Hosted".into() } else { "Idle".into() },
             mood: "idle".into(),
@@ -350,6 +367,8 @@ impl VouyApp {
     pub fn delete_crew_bot(&mut self, id: String, cx: &mut Context<Self>) {
         if let Ok(list) = crew::delete_bot(&id) {
             self.crew.bots = list;
+            self.crew.queue.retain(|(b, _, _)| b.id != id);
+            if self.crew.queue.is_empty() { self.crew.queue_paused = false; }
             self.crew.inspector_open = false;
             if self.crew.selected.as_deref() == Some(id.as_str()) {
                 self.crew.selected = self.crew.bots.first().map(|b| b.id.clone());
@@ -370,6 +389,8 @@ impl VouyApp {
     }
 
     pub fn cancel_crew(&mut self, cx: &mut Context<Self>) {
+        self.crew.queue.clear();
+        self.crew.queue_paused = false;
         if let Some(flag) = self.crew.cancel_flag.take() {
             flag.store(true, Ordering::Relaxed);
         }
@@ -386,19 +407,25 @@ impl VouyApp {
     }
 
     pub fn send_crew_message(&mut self, cx: &mut Context<Self>) {
-        if self.crew.busy {
-            self.cancel_crew(cx);
-            return;
-        }
         let text = self.crew.input.read(cx).text().trim().to_string();
-        let attachments = std::mem::take(&mut self.attachments);
-        if text.is_empty() && attachments.is_empty() {
+        if text.is_empty() && self.crew.attachments.is_empty() {
+            if self.crew.busy { self.cancel_crew(cx); }
             return;
         }
-        let Some(bot) = self.crew.selected.as_deref().and_then(|id| self.crew.bots.iter().find(|b| b.id == id)).cloned() else {
-            return;
-        };
+        let Some(mut bot) = self.crew.selected.as_deref().and_then(|id| self.crew.bots.iter().find(|b| b.id == id)).cloned() else { return };
+        if bot.model.is_none() { bot.model = self.config("model").map(|m| m.current.clone()); }
+        let attachments = std::mem::take(&mut self.crew.attachments);
         self.crew.input.update(cx, |i, cx| i.clear(cx));
+        if self.crew.busy || self.crew.queue_paused {
+            self.crew.queue.push_back((bot, text, attachments));
+            cx.notify();
+            return;
+        }
+        self.start_crew_turn(bot, text, attachments, cx);
+    }
+
+    fn start_crew_turn(&mut self, mut bot: BotProfile, text: String, attachments: Vec<String>, cx: &mut Context<Self>) {
+        bot.workspace = None;
         let display_text = if text.is_empty() {
             format!("Attached {} file(s).", attachments.len())
         } else {
@@ -409,7 +436,6 @@ impl VouyApp {
         self.crew.messages.push(user_msg);
         self.crew.busy = true;
         self.crew.stream_text.clear();
-        self.crew.stream_thought.clear();
         self.crew.stream_tools.clear();
         let cancel = Arc::new(AtomicBool::new(false));
         self.crew.cancel_flag = Some(cancel.clone());
@@ -418,16 +444,17 @@ impl VouyApp {
             b.mood = if b.thinking { "thinking".into() } else { "working".into() };
         }
         cx.notify();
-        let cwd = self.active_cwd();
+        let cwd = dirs::home_dir().unwrap_or_default().to_string_lossy().into_owned();
         let all_bots = self.crew.bots.clone();
         let bid = bot.id.clone();
         let (ev_tx, mut ev_rx) = futures::channel::mpsc::unbounded::<CrewStreamEvent>();
 
-        // Poll streaming events onto the GPUI foreground thread cleanly.
+        let stream_id = cancel.clone();
         cx.spawn(async move |this, cx| {
             use futures::StreamExt;
             while let Some(ev) = ev_rx.next().await {
                 let _ = this.update(cx, |app, cx| {
+                    if !app.crew.cancel_flag.as_ref().is_some_and(|flag|Arc::ptr_eq(flag, &stream_id)) { return; }
                     match ev {
                         CrewStreamEvent::Status(s) => {
                             if let Some(b) = app.crew.bots.iter_mut().find(|b| b.id == bid) {
@@ -435,7 +462,6 @@ impl VouyApp {
                             }
                         }
                         CrewStreamEvent::TextDelta(d) => app.crew.stream_text.push_str(&d),
-                        CrewStreamEvent::ThoughtDelta(d) => app.crew.stream_thought.push_str(&d),
                         CrewStreamEvent::ToolStart { name, detail } => {
                             app.crew.stream_tools.push((name, detail, false));
                         }
@@ -459,17 +485,11 @@ impl VouyApp {
                 });
                 let ok = res.is_ok();
                 let first = res.map(|r| r.text).unwrap_or_else(|e| e);
-                // Collect unique @mentions from BOTH user message and bot reply, run in parallel.
                 let mut mention_ids = crew::extract_mentions(&display_text, &all_bots);
-                for m in crew::extract_mentions(&first, &all_bots) {
-                    if !mention_ids.contains(&m) {
-                        mention_ids.push(m);
-                    }
-                }
                 mention_ids.retain(|id| *id != bot.id);
                 mention_ids.truncate(crew::max_concurrent_agents());
 
-                let handoffs: Vec<(String, String, String)> = if !cancel.load(Ordering::Relaxed) && !mention_ids.is_empty() {
+                let handoffs: Vec<(String, String, String)> = if ok && !cancel.load(Ordering::Relaxed) && !mention_ids.is_empty() {
                     let targets: Vec<BotProfile> = mention_ids
                         .iter()
                         .filter_map(|mid| all_bots.iter().find(|b| b.id == *mid).cloned())
@@ -477,10 +497,11 @@ impl VouyApp {
                     std::thread::scope(|s| {
                         let handles: Vec<_> = targets
                             .into_iter()
-                            .map(|target| {
+                            .map(|mut target| {
+                                target.workspace = None;
                                 let all_ref = &all_bots;
                                 let cwd_ref = &cwd;
-                                let bot_id = bot.id.clone();
+
                                 let bot_name = bot.name.clone();
                                 let first_ref = &first;
                                 let user_ref = &display_text;
@@ -490,11 +511,9 @@ impl VouyApp {
                                         "User asked @{}: {}\n\n{} replied:\n{}\n\nPlease handle your part cleanly.",
                                         bot_name, user_ref, bot_name, first_ref
                                     );
-                                    let _ = crew::append_message(&target.id, crew::new_message(Some(bot_id), Some(target.name.clone()), handoff_prompt.clone()));
                                     let ans = crew::run_bot_turn_stream(&target, &handoff_prompt, cwd_ref, all_ref, &[], cancel_ref, |_| {})
                                         .map(|r| r.text)
                                         .unwrap_or_else(|e| e);
-                                    let _ = crew::append_message(&target.id, crew::new_message(Some(target.id.clone()), None, ans.clone()));
                                     (target.id, target.name, ans)
                                 })
                             })
@@ -523,7 +542,6 @@ impl VouyApp {
                 app.crew.busy = false;
                 app.crew.cancel_flag = None;
                 app.crew.stream_text.clear();
-                app.crew.stream_thought.clear();
                 app.crew.stream_tools.clear();
                 if let Some(b) = app.crew.bots.iter_mut().find(|b| b.id == bid) {
                     b.last_message = clean_first.lines().next().unwrap_or("").chars().take(80).collect();
@@ -532,9 +550,10 @@ impl VouyApp {
                     b.mood = if ok { "happy".into() } else { "mad".into() };
                     let _ = crew::save_bots(&app.crew.bots);
                 }
-                if app.crew.selected.as_deref() == Some(bid.as_str()) {
-                    app.crew.messages.push(first_msg);
-                    app.crew.messages.extend(extra_msgs);
+                app.crew.messages.push(first_msg);
+                app.crew.messages.extend(extra_msgs);
+                if !app.crew.queue_paused && let Some((bot, text, files)) = app.crew.queue.pop_front() {
+                    app.start_crew_turn(bot, text, files, cx);
                 }
                 cx.notify();
             });
@@ -610,7 +629,7 @@ impl VouyApp {
                             .items_center()
                             .gap(px(2.))
                             .cursor_pointer()
-                            .child(gpui::img(avatar_path(b.avatar_idx)).size(px(40.)).object_fit(gpui::ObjectFit::Contain))
+                            .child(mate_avatar(&b, 48., t))
                             .child(
                                 div()
                                     .w_full()
@@ -646,7 +665,7 @@ impl VouyApp {
                         .flex()
                         .items_center()
                         .gap(px(9.))
-                        .child(gpui::img(avatar_path(b.avatar_idx)).size(px(34.)).object_fit(gpui::ObjectFit::Contain).flex_none())
+                        .child(mate_avatar(&b, 40., t))
                         .child(
                             div()
                                 .flex_1()
@@ -723,19 +742,19 @@ impl VouyApp {
                                     .flex_col()
                                     .items_center()
                                     .gap(px(6.))
-                                    .child(still_bot(active.avatar_idx, 72.))
+                                    .child(mate_avatar(&active, 92., t))
                                     .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(active.name.clone()))
                                     .child(div().text_size(px(12.)).text_color(t.muted).child(active.role.clone())),
                             )
-                            .child(
+                            .when(crate::companion::selected().is_some(), |d| d.child(
                                 div()
                                     .flex()
                                     .flex_col()
                                     .gap(px(6.))
                                     .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child(tr("Look")))
                                     .child(
-                                        div().flex().flex_wrap().gap(px(6.)).children((0..8usize).map(|idx| {
-                                            let picked = active.avatar_idx % 8 == idx;
+                                        div().flex().flex_wrap().gap(px(6.)).children((0..crate::pip::NAMES.len()).map(|idx| {
+                                            let picked = active.avatar_idx % crate::pip::NAMES.len() == idx;
                                             div()
                                                 .id(("cr-insp-av", idx))
                                                 .size(px(52.))
@@ -746,11 +765,11 @@ impl VouyApp {
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .child(gpui::img(avatar_path(idx)).size(px(40.)).object_fit(gpui::ObjectFit::Contain))
+                                                .child(gpui::img(avatar_path(idx)).size(px(48.)).object_fit(gpui::ObjectFit::Contain))
                                                 .on_click(cx.listener(move |this, _, _, cx| this.set_crew_avatar(idx, cx)))
                                         })),
                                     ),
-                            )
+                            ))
                             .child(
                                 div()
                                     .flex()
@@ -877,8 +896,8 @@ impl VouyApp {
                         div()
                             .absolute()
                             .top(px(14.))
-                            .left(px(18.))
-                            .child(icon_button("cr-empty-home", "home", 19., cx, cx.listener(|this, _, _, cx| {
+                            .right(px(18.))
+                            .child(icon_button("cr-empty-home", "close", 19., cx, cx.listener(|this, _, _, cx| {
                                 this.crew.open = false;
                                 this.crew.creating = false;
                                 cx.notify();
@@ -894,13 +913,13 @@ impl VouyApp {
                         .flex_col()
                         .gap(px(14.))
                         .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(tr("New mate")))
-                        .child({
+                        .when(crate::companion::selected().is_some(), |d| d.child({
                             let pick_bg = if self.crew.pick_color != 0 {
                                 gpui::Hsla::from(gpui::rgb(self.crew.pick_color)).opacity(0.20)
                             } else {
                                 t.selected
                             };
-                            div().flex().flex_wrap().items_center().gap(px(8.)).children((0..8usize).map(|idx| {
+                            div().flex().flex_wrap().items_center().gap(px(8.)).children((0..crate::pip::NAMES.len()).map(|idx| {
                                 let picked = self.crew.pick_avatar == idx;
                                 div()
                                     .id(("cr-av", idx))
@@ -912,13 +931,13 @@ impl VouyApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(gpui::img(avatar_path(idx)).size(px(42.)).object_fit(gpui::ObjectFit::Contain))
+                                    .child(gpui::img(avatar_path(idx)).size(px(50.)).object_fit(gpui::ObjectFit::Contain))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.crew.pick_avatar = idx;
                                         cx.notify();
                                     }))
                             }))
-                        })
+                        }))
                         .child(
                             div()
                                 .flex()
@@ -1001,8 +1020,8 @@ impl VouyApp {
                     div()
                         .absolute()
                         .top(px(14.))
-                        .left(px(18.))
-                        .child(icon_button("cr-empty-home-btn", "home", 19., cx, cx.listener(|this, _, _, cx| {
+                        .right(px(18.))
+                        .child(icon_button("cr-empty-home-btn", "close", 19., cx, cx.listener(|this, _, _, cx| {
                             this.crew.open = false;
                             cx.notify();
                         }))),
@@ -1015,9 +1034,9 @@ impl VouyApp {
                         .flex_col()
                         .items_center()
                         .gap(px(14.))
-                        .child(still_bot(0, 96.))
+                        .children(welcome_friend("crew-wave", 156.))
                         .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(tr("Create your first crew")))
-                        .child(div().text_center().text_size(px(13.5)).text_color(t.muted).child(tr("AI teammates with their own look, role, tags, and memory that work alongside you.")))
+                        .child(div().text_center().text_size(px(13.5)).text_color(t.muted).child(tr("Give each teammate a role. Work together in one conversation.")))
                         .child(
                             div()
                                 .pt(px(6.))
@@ -1038,7 +1057,14 @@ impl VouyApp {
         };
 
         let mut feed = div().w_full().max_w(px(720.)).mx_auto().px(px(28.)).pt(px(96.)).pb(px(96.)).flex().flex_col().gap(px(12.));
-        for (i, msg) in self.crew.messages.iter().enumerate() {
+        let start = self.crew.messages.len().saturating_sub(self.crew.visible_messages);
+        if start > 0 {
+            feed = feed.child(button("older-crew", tr("Show more"), false, cx).on_click(cx.listener(|this, _, _, cx| {
+                this.crew.visible_messages += 60;
+                cx.notify();
+            })));
+        }
+        for (i, msg) in self.crew.messages.iter().enumerate().skip(start) {
             let is_user = msg.from_bot.is_none();
             let sender_bot = msg.from_bot.as_deref().and_then(|id| self.crew.bots.iter().find(|b| b.id == id));
             let is_handoff = sender_bot.is_some_and(|b| b.id != active.id);
@@ -1083,7 +1109,7 @@ impl VouyApp {
                             .text_size(px(11.5))
                             .text_color(t.muted)
                             .child(crate::tf!("From {name}", name = sb.name.clone()))
-                            .child(gpui::img(avatar_path(sb.avatar_idx)).size(px(18.)).object_fit(gpui::ObjectFit::Contain)),
+                            .child(mate_avatar(&sb, 22., t)),
                     );
                 }
                 feed = feed.child(div().id(("cr-msg", i)).child(col));
@@ -1140,6 +1166,7 @@ impl VouyApp {
         let bot_fade = gpui::linear_gradient(180., gpui::linear_color_stop(clear, 0.), gpui::linear_color_stop(solid, 0.65));
 
         let model_pick = self.model_selector(cx);
+        let expanded = self.crew.input.read(cx).text().contains('\n');
         let composer = div()
             .absolute()
             .bottom_0()
@@ -1154,15 +1181,42 @@ impl VouyApp {
                     .max_w(px(720.))
                     .mx_auto()
                     .px(px(28.))
+                    .when_some(self.crew.queue.front(), |d, (bot, text, files)| {
+                        let summary = if text.is_empty() { format!("{} attached", files.len()) } else { text.clone() };
+                        d.child(div().flex().items_center().text_size(px(12.)).text_color(t.muted)
+                            .child(div().flex_1().truncate().child(format!("{} · {}   {}", bot.name, summary, crate::view_chat::pending_count(self.crew.queue.len()))))
+                            .child(div().id("crew-queue-pause").px(px(8.)).py(px(5.)).cursor_pointer()
+                                .hover(|d| d.text_color(t.text))
+                                .child(if self.crew.queue_paused {tr("Resume")} else {tr("Pause")})
+                                .on_click(cx.listener(|this,_,_,cx|{
+                                    this.crew.queue_paused = !this.crew.queue_paused;
+                                    if !this.crew.queue_paused && !this.crew.busy && let Some((bot,text,files)) = this.crew.queue.pop_front() {
+                                        this.start_crew_turn(bot,text,files,cx);
+                                    }
+                                    cx.notify();
+                                })))
+                            .child(icon_button("crew-clear-queue", "close", 13., cx, cx.listener(|this, _, _, cx| {
+                                this.crew.queue.pop_front();
+                                if this.crew.queue.is_empty() { this.crew.queue_paused = false; }
+                                cx.notify();
+                            }))))
+                    })
+                    .when(!self.crew.attachments.is_empty(), |d| d.child(div().flex().items_center()
+                        .child(div().flex_1().truncate().text_size(px(12.)).child(self.crew.attachments.join(", ")))
+                        .child(icon_button("crew-clear-files", "close", 13., cx, cx.listener(|this, _, _, cx| {
+                            this.crew.attachments.clear();
+                            cx.notify();
+                        })))))
                     .child(
                         div()
                             .w_full()
                             .px(px(10.))
                             .py(px(8.))
-                            .rounded_full()
+                            .rounded(px(24.))
+                            .when(expanded, |d| d.py(px(14.)).items_end())
                             .bg(t.composer)
                             .flex()
-                            .items_center()
+                            .when(!expanded, |d| d.items_center())
                             .gap(px(8.))
                             .child(icon_button("cr-attach", "plus", 16., cx, cx.listener(|this, _, _, cx| this.pick_files(cx))).size(px(28.)).rounded_full())
                             .child(div().flex_1().min_w_0().child(self.crew.input.clone()))
@@ -1179,7 +1233,7 @@ impl VouyApp {
                                     .flex_none()
                                     .items_center()
                                     .justify_center()
-                                    .child(if self.crew.busy {
+                                    .child(if self.crew.busy && self.crew.input.read(cx).is_empty() && self.crew.attachments.is_empty() {
                                         div().size(px(11.)).rounded(px(3.)).bg(t.on_accent).into_any_element()
                                     } else {
                                         icon("send", 15., t.on_accent).into_any_element()
@@ -1213,7 +1267,7 @@ impl VouyApp {
             .flex_col()
             .items_center()
             .gap(px(5.))
-            .child(still_bot(active.avatar_idx, 38.))
+            .child(mate_avatar(&active, 44., t))
             .child(
                 div()
                     .id("cr-name-pill")

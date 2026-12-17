@@ -2,9 +2,18 @@ name: build
 
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        type: choice
+        default: all
+        options: [all, windows, macos, linux]
+
+permissions:
+  contents: read
 
 jobs:
   linux:
+    if: inputs.platform == 'all' || inputs.platform == 'linux'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -18,27 +27,36 @@ jobs:
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype6-dev libssl-dev libasound2-dev pkg-config cmake clang libfuse2t64
       - name: Build
         working-directory: app
-        run: cargo build --release
+        run: cargo build --release --locked
       - name: AppImage
         run: |
           set -e
           D=AppDir
           mkdir -p $D/usr/bin $D/usr/share/icons/hicolor/512x512/apps
           cp app/target/release/vouy-app $D/usr/bin/vouy
+          mkdir -p $D/usr/share/doc/vouy
+          cp LICENSE LICENSES/*.txt app/assets/licenses/*.txt $D/usr/share/doc/vouy/
+          node scripts/check-release.mjs "$D"
           cp app/assets/icon/vouy-full.png $D/vouy.png
           cp app/assets/icon/vouy-full.png $D/usr/share/icons/hicolor/512x512/apps/vouy.png
           printf '[Desktop Entry]\nType=Application\nName=Vouy\nExec=vouy\nIcon=vouy\nCategories=Development;\nTerminal=false\nStartupWMClass=uy.vo.app\n' > $D/uy.vo.app.desktop
-          printf '#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nif [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ -z "$1" ]; }; then\n  exec "$HERE/usr/bin/vouy" --gui\nfi\nexec "$HERE/usr/bin/vouy" "$@"\n' > $D/AppRun
+          cat > "$D/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/vouy" --gui "$@"
+          EOF
           chmod +x $D/AppRun
-          curl -sSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          curl -fsSL --retry 3 -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
           APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 ./appimagetool $D Vouy-x86_64.AppImage
       - uses: actions/upload-artifact@v4
         with:
+          if-no-files-found: error
           name: Vouy-linux
           path: Vouy-x86_64.AppImage
 
   windows:
+    if: inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -48,21 +66,62 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
         working-directory: app
-        run: cargo build --release
+        run: cargo build --release --locked
+      - name: Check Windows engine
+        shell: python
+        run: |
+          import subprocess
+          exe = r"app/target/release/vouy-app.exe"
+          result = subprocess.run([exe, "--version"], capture_output=True, timeout=20, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+          assert result.stdout.strip(), "Missing engine version"
+          print(result.stdout.decode(errors="replace"))
+      - name: Check desktop protocol
+        shell: python
+        run: |
+          import json, os, subprocess, threading
+          os.environ["HOME"] = os.environ["USERPROFILE"]
+          from pathlib import Path
+          profile = Path(os.environ["HOME"]) / ".vouy"
+          profile.mkdir(exist_ok=True)
+          provider = {"protocol":"openai-chat-completions","base_url":"http://127.0.0.1:11434/v1","auth":{"type":"none"},"model_metadata":{"local-model":{}}}
+          settings = {"providers":{"local":provider},"provider":"local","models":{"local":"local-model"}}
+          (profile / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+          p = subprocess.Popen(["app/target/release/vouy-app.exe", "acp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+          timer = threading.Timer(30, p.kill)
+          timer.start()
+          try:
+              request = {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}
+              p.stdin.write((json.dumps(request)+"\n").encode())
+              p.stdin.flush()
+              for line in p.stdout:
+                  response = json.loads(line)
+                  if response.get("id") == 1:
+                      assert response.get("result", {}).get("protocolVersion") == 1, response.get("error")
+                      break
+              else:
+                  raise RuntimeError("No initialize response")
+          finally:
+              timer.cancel()
+              p.kill()
+              p.wait()
       - name: Installer
         shell: pwsh
         run: |
-          choco install innosetup -y --no-progress
+          if (!(Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" app\installer\vouy.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path "app/dist/VouySetup.exe")) { throw "Missing installer" }
       - uses: actions/upload-artifact@v4
         with:
+          if-no-files-found: error
           name: Vouy-windows
           path: |
             app/target/release/vouy-app.exe
             app/dist/VouySetup.exe
 
   macos:
-    runs-on: macos-15
+    if: inputs.platform == 'all' || inputs.platform == 'macos'
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -70,13 +129,17 @@ jobs:
           version: 0.17.1
       - uses: dtolnay/rust-toolchain@stable
       - name: Build bundle
-        run: bash app/bundle.sh
+        run: |
+          bash app/bundle.sh
+          codesign --verify --deep --strict app/dist/Vouy.app
+          node scripts/check-release.mjs app/dist/Vouy.app
       - name: Package unsigned DMG
         run: |
           set -e
           hdiutil create -quiet -volname "Vouy" -srcfolder app/dist/Vouy.app -ov -format UDZO app/dist/Vouy-macos-arm64.dmg
       - uses: actions/upload-artifact@v4
         with:
+          if-no-files-found: error
           name: Vouy-macos
           path: |
             app/dist/Vouy-macos-arm64.dmg

@@ -34,7 +34,9 @@ const nativeAddons = requestedNativeAddons.length
 const files = [
   ["sdk/package.json", "package.json"],
   ["sdk/README.md", "README.md"],
-  ["LICENSE", "LICENSE"],
+  ["LICENSES/Apache-2.0.txt", "LICENSE"],
+  ["LICENSE", "NOTICE"],
+  ["LICENSES/AGPL-3.0-or-later.txt", "LICENSES/AGPL-3.0-or-later.txt"],
   ["sdk/browser.js", "browser.js"],
   ["sdk/browser-agent.js", "browser-agent.js"],
   ["sdk/browser-terminal.js", "browser-terminal.js"],
@@ -115,6 +117,7 @@ if (bundle.status !== 0) process.exit(bundle.status ?? 1);
 const manifest = JSON.parse(await readFile(resolve(outputDir, "package.json"), "utf8"));
 manifest.version = version;
 manifest.files = undefined;
+delete manifest.scripts;
 // Every platform's package at exactly this version; npm installs the one
 // whose os, cpu, and libc match the machine.
 manifest.optionalDependencies = Object.fromEntries(Object.values(nativeTargets).map(({ name }) => [name, version]));
@@ -127,13 +130,14 @@ for (const { path, platform } of nativeAddons) {
   await mkdir(dir, { recursive: true });
   await cp(path, resolve(dir, "libvouy.node"));
   await cp(resolve(repoRoot, "LICENSE"), resolve(dir, "LICENSE"));
+  await cp(resolve(repoRoot, "LICENSES"), resolve(dir, "LICENSES"), {recursive:true});
   await writeFile(resolve(dir, "index.js"), [
     "// libvouy loads this addon itself. Install libvouy, not this package.",
     "// The literal URL lets a bundler copy the addon and trace it.",
     'export default new URL("./libvouy.node", import.meta.url);',
     "",
   ].join("\n"));
-  await writeFile(resolve(dir, "README.md"), `# ${name}\n\nThe libvouy native addon for ${label}. libvouy installs it for you, so install [libvouy](https://www.npmjs.com/package/libvouy) instead of this package.\n\nFor requirements and what to do when it's missing, see [libvouy on Node.js](https://vo.uy/docs/lib/node).\n`);
+  await writeFile(resolve(dir, "README.md"), `# ${name}\n\nThe libvouy native addon for ${label}. Vouy SDK installs it for you, so install @vouy/sdk instead of this package.\n\nFor requirements and what to do when it's missing, see [libvouy on Node.js](https://vo.uy/docs/lib/node).\n`);
   await writeFile(resolve(dir, "package.json"), `${JSON.stringify({
     name,
     version,
@@ -149,11 +153,15 @@ for (const { path, platform } of nativeAddons) {
     sideEffects: false,
     engines: sourceManifest.engines,
     publishConfig: sourceManifest.publishConfig,
-    license: sourceManifest.license,
+    license: "SEE LICENSE IN LICENSE",
   }, null, 2)}\n`);
   nativeDirs.push(dir);
 }
 
+for (const dir of [outputDir, ...nativeDirs]) {
+  const result = spawnSync(process.execPath, [resolve(repoRoot, "scripts/check-release.mjs"), dir], { stdio: "inherit" });
+  if (result.status !== 0) throw new Error("Package path check failed");
+}
 console.log(`packaged ${manifest.name}@${version} in ${outputDir}`);
 for (const [, destination] of files) console.log(`  ${destination}`);
 for (const name of ["local", "woozlit", "world"]) console.log(`  durable/${name}.mjs\n  durable/${name}.mjs.map`);

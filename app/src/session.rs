@@ -173,6 +173,7 @@ pub struct Session {
     pub draft: bool,
     pub commands: Vec<(String, String)>,
     pub recovery: Option<String>,
+    pub queue: std::collections::VecDeque<(String, serde_json::Value)>,
     pub route_tried: Vec<String>,
     pub plan: Vec<PlanEntry>,
     pub turn_user: usize,
@@ -216,7 +217,7 @@ impl Session {
     }
 
     pub fn new(id: String, cwd: String, title: Option<String>, engine: Arc<Engine>) -> Self {
-        Self { id, cwd, title, items: vec![], running: false, loaded: false, config: vec![], usage: None, engine, permission: None, started: None, draft: false, commands: vec![], plan: vec![], turn_user: 0, turn_secs: Default::default(), preview_url: None, recovery: None, route_tried: vec![] }
+        Self { id, cwd, title, items: vec![], running: false, loaded: false, config: vec![], usage: None, engine, permission: None, started: None, draft: false, commands: vec![], plan: vec![], turn_user: 0, turn_secs: Default::default(), preview_url: None, recovery: None, queue: Default::default(), route_tried: vec![] }
     }
 
     pub fn edited_files(&self) -> Vec<EditedFile> {
@@ -317,9 +318,6 @@ impl Session {
             }
             _ => {}
         }
-        // Never start a brand-new phantom blank agent/thought item on
-        // whitespace-only chunks (prevents breaking tool groups and creating
-        // empty "Thought for a moment" rows during long runs).
         if (kind == "agent" || kind == "thought") && text.trim().is_empty() {
             return;
         }
@@ -424,7 +422,7 @@ impl Session {
             }
             "session_info_update" => {
                 if let Some(t) = u["title"].as_str().filter(|t| !t.is_empty()) {
-                    self.title = Some(t.into());
+                    if !crate::threads::visible_prompt(t).is_empty() { self.title = Some(crate::threads::visible_prompt(t).into()); }
                 }
                 let rec = &u["_meta"]["vouy"]["modelResponseRecovery"];
                 if rec.is_object() {

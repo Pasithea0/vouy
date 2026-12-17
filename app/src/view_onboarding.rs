@@ -10,33 +10,19 @@ use crate::ui::{icon, spinner};
 
 const LAST: usize = 6;
 const WIDTH: f32 = 600.;
-const INK: u32 = 0x0b1114;
-const INK_SOFT: u32 = 0x3a4a53;
-
 fn rise<E: Styled + IntoElement + 'static>(id: impl Into<SharedString>, el: E, delay: f32) -> impl IntoElement {
-    let total = 340. + delay * 1000.;
+    let delay = delay.min(0.18);
+    let total = 260. + delay * 1000.;
     let start = delay * 1000. / total;
     el.with_animation(id.into(), Animation::new(Duration::from_millis(total as u64)), move |d, p| {
         let q = ((p - start) / (1. - start)).clamp(0., 1.);
         let e = 1. - (1. - q).powi(4);
-        d.opacity(e).relative().top(px((1. - e) * 18.))
+        if config::reduced_motion_enabled() { d } else { d.opacity(e).relative().top(px((1. - e) * 8.)) }
     })
 }
 
 fn band(h: f32, a: u32, b: u32) -> gpui::Div {
     div().w_full().h(relative(h)).bg(linear_gradient(180., linear_color_stop(rgba(a), 0.), linear_color_stop(rgba(b), 1.)))
-}
-
-fn sky_backdrop() -> AnyElement {
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .bg(rgba(0xf8f8f9cc))
-        .child(gpui::img("backdrop/oil-0-light.png").absolute().top_0().left_0().w_full().h(relative(0.62)).object_fit(gpui::ObjectFit::Cover).opacity(0.72))
-        .child(div().absolute().top_0().left_0().size_full().flex().flex_col().child(band(0.35, 0xf8f8f910, 0xf8f8f944)).child(band(0.35, 0xf8f8f944, 0xf8f8f9d8)).child(div().w_full().flex_1().bg(rgba(0xf8f8f9d8))))
-        .into_any_element()
 }
 
 fn glow_backdrop(t: &Theme) -> AnyElement {
@@ -74,9 +60,9 @@ impl VouyApp {
     fn big_button(&self, id: &'static str, label: String, bg: Hsla, fg: Hsla) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
-            .h(px(44.))
-            .px(px(28.))
-            .min_w(px(180.))
+            .h(px(34.))
+            .px(px(18.))
+            .min_w(px(126.))
             .flex()
             .items_center()
             .justify_center()
@@ -84,8 +70,8 @@ impl VouyApp {
             .cursor_pointer()
             .bg(bg)
             .hover(|s| s.opacity(0.88))
-            .text_size(px(15.))
-            .font_weight(FontWeight::BOLD)
+            .text_size(px(13.5))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(fg)
             .child(label)
     }
@@ -95,14 +81,14 @@ impl VouyApp {
         let t = *Theme::get(cx);
         div()
             .id(id)
-            .h(px(if sub.is_some() { 54. } else { 42. }))
+            .h(px(if sub.is_some() { 48. } else { 36. }))
             .px(px(14.))
             .flex()
             .items_center()
             .gap(px(11.))
             .rounded(px(14.))
             .cursor_pointer()
-            .bg(if on { t.text } else { t.composer })
+            .bg(if on { t.selected } else { t.composer })
             .when(!on, |d| d.hover(|s| s.bg(t.field)))
             .children(lead)
             .child(
@@ -112,9 +98,10 @@ impl VouyApp {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(if on { t.canvas } else { t.text }).child(label))
-                    .children(sub.map(|s| div().truncate().text_size(px(12.)).text_color(if on { t.canvas.opacity(0.62) } else { t.muted }).child(s))),
+                    .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(label))
+                    .children(sub.map(|s| div().truncate().text_size(px(12.)).text_color(t.muted).child(s))),
             )
+            .when(on && !busy, |d| d.child(icon("check", 13., t.text)))
             .when(busy, |d| d.child(spinner("ob-busy", 14., t.muted)))
     }
 
@@ -173,7 +160,7 @@ impl VouyApp {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(rise(format!("ob-q-{step}"), div().text_size(px(30.)).font_weight(FontWeight::BOLD).text_color(t.text).child(title), 0.))
+            .child(rise(format!("ob-q-{step}"), div().text_size(px(30.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title), 0.))
             .children(hint.map(|h| rise(format!("ob-h-{step}"), div().text_size(px(14.5)).line_height(px(22.)).text_color(t.muted).child(h), 0.06)))
             .into_any_element()
     }
@@ -217,7 +204,7 @@ impl VouyApp {
                 .gap(px(10.))
                 .rounded(px(18.))
                 .cursor_pointer()
-                .bg(if on { t.text } else { t.composer })
+                .bg(if on { t.selected } else { t.composer })
                 .when(!on, |d| d.hover(|s| s.bg(t.field)))
                 .child(preview)
                 .child(
@@ -227,8 +214,8 @@ impl VouyApp {
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(if on { t.canvas } else { t.text }).child(tr(label)))
-                        .child(div().text_size(px(12.)).text_color(if on { t.canvas.opacity(0.62) } else { t.muted }).child(tr(sub))),
+                        .child(div().flex().items_center().justify_between().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(tr(label)).when(on, |d|d.child(icon("check",12.,t.text))))
+                        .child(div().text_size(px(12.)).text_color(t.muted).child(tr(sub))),
                 )
                 .on_click(cx.listener(move |_, _, _, cx| Theme::apply(key, cx)));
             grid = grid.child(div().flex_1().child(rise(format!("ob-thr-{key}"), div().child(card), 0.1 + i as f32 * 0.05)));
@@ -266,7 +253,7 @@ impl VouyApp {
                     let on = p.connected;
                     let lead = Some(
                         crate::brand::provider_icon(&p.name, &p.model.clone().unwrap_or_default())
-                            .map(|b| icon(&crate::brand::icon_path(b), 18., if on { t.canvas } else { t.text }).into_any_element())
+                            .map(|b| icon(&crate::brand::icon_path(b), 18., t.text).into_any_element())
                             .unwrap_or_else(|| div().size(px(18.)).into_any_element()),
                     );
                     let sub = Some(if on {
@@ -322,7 +309,7 @@ impl VouyApp {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(rise("ob-n1", div().child(self.option_row("ob-n-on".into(), Some(icon("bell", 18., if on { t.canvas } else { t.text }).into_any_element()), tr("Notify me"), Some(tr("A quiet ping when a task is done")), on, false, cx).on_click(cx.listener(|_, _, _, cx| {
+                    .child(rise("ob-n1", div().child(self.option_row("ob-n-on".into(), Some(icon("bell", 18., t.text).into_any_element()), tr("Notify me"), Some(tr("A quiet ping when a task is done")), on, false, cx).on_click(cx.listener(|_, _, _, cx| {
                         let _ = config::set_notifications(true);
                         cx.notify();
                     }))), 0.1))
@@ -336,34 +323,17 @@ impl VouyApp {
     }
 
     fn sky_page(&self, step: usize, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
         let done = step == LAST;
         let (title, sub) = if done {
-            (tr("You're all set"), tr("Autonomous coding, 6-level Effort & Ultracode, Crew AI, Folios, Memory, and native CLI are ready."))
+            (tr("You're all set"), tr("Open a folder, then ask Vouy to explain it or make your first change."))
         } else {
-            (tr("Welcome to Vouy"), tr("Autonomous AI engineering, Crew multi-agent workflows, interactive Folios, computer use, and native CLI."))
+            (tr("Welcome to Vouy"), tr("Choose your workspace and connect a model to start building together."))
         };
-        let caps_pills = div()
-            .pt(px(8.))
-            .max_w(px(540.))
-            .flex()
-            .flex_wrap()
-            .justify_center()
-            .gap(px(6.))
-            .children(["Autonomous Coding", "Effort & Ultracode", "Crew AI & Glide", "Interactive Folios", "Persistent Memory", "Native CLI"].into_iter().map(|cap| {
-                div()
-                    .px(px(10.))
-                    .py(px(4.))
-                    .rounded_full()
-                    .bg(rgba(0xffffffa8))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(INK))
-                    .child(tr(cap))
-            }));
         div()
             .relative()
             .size_full()
-            .child(sky_backdrop())
+            .bg(t.canvas).child(glow_backdrop(&t))
             .child(
                 div()
                     .absolute()
@@ -376,16 +346,15 @@ impl VouyApp {
                     .items_center()
                     .justify_center()
                     .gap(px(12.))
-                    .when(!done, |d| d.child(rise("ob-mark", div().pb(px(16.)).child(crate::ui::wordmark(52., rgb(INK).into())), 0.)))
-                    .child(rise(format!("ob-t-{step}"), div().text_size(px(44.)).font_weight(FontWeight::BOLD).text_color(rgb(INK)).child(title), 0.08))
-                    .child(rise(format!("ob-s-{step}"), div().max_w(px(560.)).text_center().text_size(px(16.)).text_color(rgb(INK_SOFT)).child(sub), 0.16))
-                    .child(rise(format!("ob-caps-{step}"), caps_pills, 0.2))
+                    .child(rise(format!("ob-brand-{step}"), gpui::img("icon/vouy-full.png").size(px(64.)), 0.))
+                    .child(rise(format!("ob-t-{step}"), div().text_center().text_size(px(30.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title), 0.08))
+                    .child(rise(format!("ob-s-{step}"), div().max_w(px(360.)).text_center().text_size(px(14.)).line_height(px(21.)).text_color(t.muted).child(sub), 0.16))
                     .child(rise(
                         format!("ob-b-{step}"),
-                        div().pt(px(24.)).child(if done {
-                            self.big_button("ob-done", tr("Start building"), rgb(0x111214).into(), rgb(0xffffff).into()).on_click(cx.listener(|this, _, _, cx| this.finish_onboarding(cx)))
+                        div().pt(px(12.)).child(if done {
+                            self.big_button("ob-done", tr("Start building"), t.text, t.canvas).on_click(cx.listener(|this, _, _, cx| this.finish_onboarding(cx)))
                         } else {
-                            self.big_button("ob-start", tr("Get started"), rgb(0x111214).into(), rgb(0xffffff).into()).on_click(cx.listener(|this, _, _, cx| this.onboarding_step(1, cx)))
+                            self.big_button("ob-start", tr("Get started"), t.text, t.canvas).on_click(cx.listener(|this, _, _, cx| this.onboarding_step(1, cx)))
                         }),
                         0.24,
                     ))
@@ -394,12 +363,11 @@ impl VouyApp {
                             "ob-later-r",
                             div()
                                 .id("ob-later")
-                                .pt(px(8.))
+                                .pt(px(3.))
                                 .cursor_pointer()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(INK_SOFT))
-                                .hover(|s| s.text_color(rgb(INK)))
+                                .text_size(px(13.))
+                                .text_color(t.muted)
+                                .hover(|s| s.text_color(t.text))
                                 .child(tr("Set up later"))
                                 .on_click(cx.listener(|this, _, _, cx| this.finish_onboarding(cx))),
                             0.3,
