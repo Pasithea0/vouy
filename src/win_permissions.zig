@@ -13,7 +13,8 @@ pub const Permissions = enum(windows.DWORD) {
     pub const has_executable_bit = false;
 
     pub fn fromMode(mode: u32) @This() {
-        return if (mode & 0o222 == 0) Permissions.default_file.setReadOnly(true) else .default_file;
+        const attrs = Permissions.default_file.setReadOnly(mode & 0o222 == 0);
+        return if (mode & 0o077 == 0) attrs.privateMode(mode & 0o100 != 0) else attrs;
     }
 
     pub fn toMode(self: @This()) u32 {
