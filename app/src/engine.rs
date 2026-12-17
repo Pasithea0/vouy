@@ -83,6 +83,7 @@ fn environment() -> Vec<(String, String)> {
     }
     #[cfg(windows)]
     {
+        env.push(("HOME".into(), home.to_string_lossy().into_owned()));
         let path = std::env::var("PATH").unwrap_or_default();
         let local_bin = home.join(".local").join("bin");
         let prog_bin = dirs::data_local_dir().unwrap_or_else(|| home.clone()).join("Programs").join("vouy").join("bin");

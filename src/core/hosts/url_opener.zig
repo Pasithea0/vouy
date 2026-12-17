@@ -21,6 +21,19 @@ fn openUrlForHost(_: ?*anyopaque, alloc: Allocator, url: []const u8) host.UrlOpe
 }
 
 fn openUrl(alloc: Allocator, url: []const u8) Allocator.Error!bool {
+    if (comptime builtin.os.tag == .windows) {
+        if (!std.mem.startsWith(u8, url, "https://") and !std.mem.startsWith(u8, url, "http://")) return false;
+        if (std.mem.findScalar(u8, url, 0) != null) return false;
+        const wide = std.unicode.utf8ToUtf16LeAllocZ(alloc, url) catch |err| switch (err) {
+            error.InvalidUtf8 => return false,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        defer alloc.free(wide);
+        const shell = struct {
+            extern "shell32" fn ShellExecuteW(hwnd: ?*anyopaque, verb: ?[*:0]const u16, file: [*:0]const u16, params: ?[*:0]const u16, dir: ?[*:0]const u16, show: i32) callconv(.winapi) isize;
+        };
+        return shell.ShellExecuteW(null, null, wide.ptr, null, null, 1) > 32;
+    }
     return launchUrl(alloc, url, builtin.target.os.tag, .{}) == .opened;
 }
 

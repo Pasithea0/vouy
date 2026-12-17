@@ -1643,7 +1643,7 @@ impl VouyApp {
         let has_attachments = !self.attachments.is_empty();
         let running = self.session().is_some_and(|s| s.running);
         let send_on = !empty || has_attachments || running;
-        let compact = crate::db::pref("compact_composer").and_then(|v|v.as_bool()).unwrap_or(false)
+        let compact = crate::config::compact_composer()
             && !has_attachments && !self.input.read(cx).text().contains('\n');
         let slash = self.slash_menu(cx).or_else(|| self.mention_menu(cx));
         let progress = self.render_progress(cx);
@@ -2248,8 +2248,8 @@ impl Render for VouyApp {
         let rounded = crate::theme::rounded_canvas();
         let see_through = crate::theme::blur();
         let framed = rounded || see_through;
-        let radius = if !framed { px(0.) } else if cfg!(target_os = "macos") { px(18.) } else { px(24.) };
-        let native = cfg!(target_os = "macos") && !window.is_fullscreen();
+        let radius = if !framed { px(0.) } else if cfg!(any(target_os = "macos", windows)) { px(18.) } else { px(24.) };
+        let native = cfg!(windows) || (cfg!(target_os = "macos") && !window.is_fullscreen());
         let left = if native && sidebar.is_none() { px(0.) } else { radius };
         let right = if native && right_sidebar.is_none() { px(0.) } else { radius };
         let round_window = cfg!(target_os = "linux") && !window.is_maximized() && !window.is_fullscreen();

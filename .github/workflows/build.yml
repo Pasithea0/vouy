@@ -2,12 +2,18 @@ name: build
 
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        type: choice
+        default: all
+        options: [all, windows, macos, linux]
 
 permissions:
   contents: read
 
 jobs:
   linux:
+    if: inputs.platform == 'all' || inputs.platform == 'linux'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -50,6 +56,7 @@ jobs:
           path: Vouy-x86_64.AppImage
 
   windows:
+    if: inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -60,6 +67,13 @@ jobs:
       - name: Build
         working-directory: app
         run: cargo build --release --locked
+      - name: Check Windows engine
+        shell: python
+        run: |
+          import subprocess
+          exe = r"app/target/release/vouy-app.exe"
+          result = subprocess.run([exe, "--version"], capture_output=True, timeout=20, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+          print(result.stdout.decode(errors="replace"))
       - name: Installer
         shell: pwsh
         run: |
@@ -76,6 +90,7 @@ jobs:
             app/dist/VouySetup.exe
 
   macos:
+    if: inputs.platform == 'all' || inputs.platform == 'macos'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4

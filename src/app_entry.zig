@@ -4,6 +4,10 @@ pub const std_options_FilePermissions: ?type = if (builtin.os.tag == .windows) @
 
 pub const vouy_embedded = true;
 
+export fn vouy_entry_env(argc: c_int, argv: [*][*:0]c_char, envp: [*:null]?[*:0]c_char) c_int {
+    return engine_main.main(argc, argv, envp);
+}
+
 const empty_env = [_:null]?[*:0]c_char{};
 const unix_env = if (builtin.os.tag == .windows) struct {} else struct {
     extern var environ: [*:null]?[*:0]c_char;

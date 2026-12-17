@@ -581,7 +581,7 @@ impl VouyApp {
                     .items_center()
                     .px(px(10.))
                     .map(crate::ui::window_drag)
-                    .when(!cfg!(target_os = "macos"), |d| d.child(div().pl(px(6.)).child(crate::ui::wordmark(13., t.text))))
+                    .when(cfg!(target_os = "linux"), |d| d.child(div().pl(px(6.)).child(crate::ui::wordmark(13., t.text))))
                     .child(div().flex_1())
                     .child(self.nav_arrows(cx))
                     .when(self.crew.open, |d| {
@@ -737,7 +737,7 @@ impl VouyApp {
         let total_files = edit_count.max(self.git_changes.len());
         let has_preview = self.session().and_then(|s| s.detect_preview_url()).is_some();
         let rounded = crate::theme::rounded_canvas();
-        let top_h = if cfg!(target_os = "macos") { 52. } else if rounded { 38. } else { 50. };
+        let top_h = if cfg!(any(target_os = "macos", windows)) { 52. } else if rounded { 38. } else { 50. };
         let in_special_view = self.settings_open || self.tides.open || self.crew.open || self.glide.open;
         let show_thread = !in_special_view && !self.is_empty_thread();
         let task_running = show_thread && self.session().is_some_and(|s| s.running);
@@ -858,7 +858,7 @@ impl VouyApp {
             .when(!self.settings_open, |d| {
                 d.child(icon_button("tb-panel", "panel", 19., cx, cx.listener(|this, _, _, cx| this.toggle_right_panel(cx))))
             })
-            .when(!cfg!(target_os = "macos") && !self.right_panel, |d| d.pr(px(if cfg!(target_os = "windows") { 128. } else { 100. })))
+            .when(!cfg!(target_os = "macos") && !self.right_panel, |d| d.pr(px(if cfg!(target_os = "windows") { 136. } else { 100. })))
     }
 
     pub fn window_controls(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {

@@ -1175,7 +1175,7 @@ impl VouyApp {
         let t = *Theme::get(cx);
         let mut out = vec![self.heading("General", "Choose how you write, work and get notified.", cx)];
         let picker = self.language_picker(cx);
-        let compact=crate::db::pref("compact_composer").and_then(|v|v.as_bool()).unwrap_or(false);
+        let compact=crate::config::compact_composer();
         out.push(self.group("Writing",vec![
             self.icon_row("composer-mini",tr("Compact composer"),Some(tr("Use a single row in new tasks and chats. Shift+Enter expands it.")),Some("Beta"),
                 toggle("beta-composer",compact,cx).on_click(cx.listener(move |_,_,_,cx|{

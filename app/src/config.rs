@@ -397,6 +397,10 @@ pub fn has_connected_provider() -> bool {
     list.iter().any(|p| p.connected)
 }
 
+pub fn compact_composer() -> bool {
+    crate::db::pref("compact_composer").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
 pub fn login(login: &str) -> std::io::Result<std::process::Child> {
     engine::command().args(["login", login]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn()
 }
