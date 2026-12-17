@@ -17,11 +17,19 @@ pub const Permissions = enum(windows.DWORD) {
     }
 
     pub fn toMode(self: @This()) u32 {
+        const bits = @backingInt(self);
+        if (bits & 0x80000000 != 0) return 0o700;
+        if (bits & 0x40000000 != 0) return if (self.readOnly()) 0o400 else 0o600;
         return if (self.readOnly()) 0o444 else 0o666;
     }
 
+    pub fn privateMode(self: @This(), directory: bool) @This() {
+        const marker: windows.DWORD = if (directory) 0x80000000 else 0x40000000;
+        return @fromBackingInt(@backingInt(self) | marker);
+    }
+
     pub fn toAttributes(self: @This()) windows.FILE.ATTRIBUTE {
-        return @bitCast(@backingInt(self));
+        return @bitCast(@backingInt(self) & 0x3fffffff);
     }
 
     pub fn readOnly(self: @This()) bool {

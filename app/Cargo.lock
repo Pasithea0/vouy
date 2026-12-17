@@ -5526,6 +5526,7 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "base64 0.22.1",
+ "cc",
  "dirs 7.0.0",
  "futures",
  "getrandom 0.4.4",

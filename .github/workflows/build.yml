@@ -73,7 +73,31 @@ jobs:
           import subprocess
           exe = r"app/target/release/vouy-app.exe"
           result = subprocess.run([exe, "--version"], capture_output=True, timeout=20, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+          assert result.stdout.strip(), "Missing engine version"
           print(result.stdout.decode(errors="replace"))
+      - name: Check desktop protocol
+        shell: python
+        run: |
+          import json, os, subprocess, threading
+          os.environ["HOME"] = os.environ["USERPROFILE"]
+          p = subprocess.Popen(["app/target/release/vouy-app.exe", "acp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+          timer = threading.Timer(30, p.kill)
+          timer.start()
+          try:
+              request = {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}
+              p.stdin.write((json.dumps(request)+"\n").encode())
+              p.stdin.flush()
+              for line in p.stdout:
+                  response = json.loads(line)
+                  if response.get("id") == 1:
+                      assert response["result"]["protocolVersion"] == 1
+                      break
+              else:
+                  raise RuntimeError("No initialize response")
+          finally:
+              timer.cancel()
+              p.kill()
+              p.wait()
       - name: Installer
         shell: pwsh
         run: |

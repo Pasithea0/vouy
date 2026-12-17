@@ -75,6 +75,7 @@ fn forgetFallbackIoForTest() void {
 }
 
 fn process_io_for(comptime os_tag: std.Target.Os.Tag, zio: std.Io) std.Io {
+    if (comptime os_tag == .windows and @hasDecl(@import("root"), "vouy_embedded")) return @import("windows_io.zig").wrap(zio);
     return if (os_tag == .macos) darwin_process_spawn.wrap(zio) else zio;
 }
 
@@ -1729,7 +1730,7 @@ fn verifyPrivateDirectory(dir: std.Io.Dir) !void {
 /// The handle must come from an `openDir` that requested iteration. Linux returns an
 /// `O_PATH` descriptor otherwise, and `fsync` rejects those with `EBADF`.
 pub fn syncVerifiedDir(dir: std.Io.Dir) !void {
-    if (comptime builtin.target.os.tag == .windows) return error.OperationUnsupported;
+    if (comptime builtin.target.os.tag == .windows) return;
     while (true) {
         const rc = std.c.fsync(dir.handle);
         if (rc == 0) return;
