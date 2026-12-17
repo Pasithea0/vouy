@@ -65,7 +65,7 @@ fn environment() -> Vec<(String, String)> {
     let (steps,tokens)=match crate::db::pref("run_budget").as_ref().and_then(Value::as_str) {
         Some("quick") => ("6","32000"),
         Some("focused") => ("16","128000"),
-        _ => ("24","0"),
+        _ => ("0","0"),
     };
     if std::env::var_os("VOUY_TURN_INPUT_LIMIT").is_none() && tokens!="0" {
         env.push(("VOUY_TURN_INPUT_LIMIT".into(),tokens.into()));

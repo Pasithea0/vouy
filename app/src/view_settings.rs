@@ -1789,6 +1789,8 @@ impl VouyApp {
     fn page_about(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
         let changelog: &[(&str, &str)] = &[
+            ("0.1.20", "Aligned window corners, transparent window controls and the original thinking icon."),
+            ("0.1.19", "Standard run budget now has no step or input token limit."),
             ("0.1.16", "Characters are now opt-in under Alpha testing. New privacy, motion and Crew controls."),
             ("0.1.15", "Round glasses, upright naps and clearer sidebar labels."),
             ("0.1.14", "Circular context usage, an animated effort slider and an optional new task title."),
@@ -2076,7 +2078,7 @@ impl VouyApp {
         let detail=match budget.as_str(){
             Some("quick")=>"6 steps and 32k estimated input tokens per turn.",
             Some("focused")=>"16 steps and 128k estimated input tokens per turn.",
-            _=>"24 steps per turn. No input token limit.",
+            _=>"No step limit and no input token limit per turn.",
         };
         out.push(self.group("Run budget",vec![
             self.row(tr("Agent limits"),Some(tr(detail)),limits.into_any_element(),cx).into_any_element(),

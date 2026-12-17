@@ -1,20 +1,18 @@
-# Vouy
+# Vouy: AI coding agent for your desktop
 
-A lightweight desktop coding agent for macOS, Windows, and Linux. Vouy combines a native interface and a built-in coding engine in one small app. Bring a local model or connect a hosted provider.
+Vouy is an AI coding agent for macOS, Windows, and Linux. Ask it to fix a bug, write tests, or refactor code in your project. See what changed before you commit, and choose whether to use a local model or a hosted provider.
 
 ## Get started
 
-1. Open **Settings → Providers** and choose a model.
-2. Open a project and describe a change.
-3. Review the diff and run the checks before you commit.
+1. Open Vouy and choose a model in **Settings → Providers**.
+2. Open your project and ask for a change. Try “Add a test for empty input.”
+3. Review the diff and run your tests before you commit.
 
-Send another request while Vouy works to queue it. Use **Crew** for a shared conversation with multiple agents. Set a run budget in **Settings → Agent & Runtime** to limit how much work a turn can do.
+Use **Crew** to work with several agents in one conversation. You can also queue another request while Vouy works.
 
-On macOS, click the microphone beside Send to dictate a draft. Press Enter or click the arrow to review the transcript. Press Escape or click × to cancel. Speech recognition stays on your Mac. Sending a message shares its text with your selected model.
+## Build from source
 
-## Build
-
-Install Zig 0.17.1, stable Rust, and Bun. Run the command for your platform from the repository root.
+Install Zig 0.17.1, stable Rust, and Bun. From the repository root, run the command for your platform:
 
 | Platform | Command |
 | --- | --- |
@@ -22,4 +20,4 @@ Install Zig 0.17.1, stable Rust, and Bun. Run the command for your platform from
 | Windows | `bun run build:windows` |
 | Linux | `bun run build:linux` |
 
-[Desktop setup](app/README.md) · [Run limits](docs/run-limits.md) · [SDK](sdk/README.md) · [License](LICENSE)
+[Website](https://vo.uy) · [Desktop setup](app/README.md) · [JavaScript SDK](sdk/README.md) · [License](LICENSE)

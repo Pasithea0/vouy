@@ -2247,19 +2247,21 @@ impl Render for VouyApp {
         let win_w = f32::from(window.viewport_size().width);
         let rounded = crate::theme::rounded_canvas();
         let see_through = crate::theme::blur();
-        let framed = rounded || see_through;
-        let radius = if !framed { px(0.) } else if cfg!(any(target_os = "macos", windows)) { px(18.) } else { px(24.) };
+        let linux = cfg!(target_os = "linux");
+        let round_window = linux && !window.is_maximized() && !window.is_fullscreen();
+        let outer = if round_window { px(14.) } else { px(0.) };
+        let framed = rounded || see_through || round_window;
+        let radius = if !rounded && !see_through { px(0.) } else if linux { px(24.) } else { px(18.) };
         let native = cfg!(windows) || (cfg!(target_os = "macos") && !window.is_fullscreen());
-        let left = if native && sidebar.is_none() { px(0.) } else { radius };
-        let right = if native && right_sidebar.is_none() { px(0.) } else { radius };
-        let round_window = cfg!(target_os = "linux") && !window.is_maximized() && !window.is_fullscreen();
-        if cfg!(target_os = "linux") {
-            window.set_client_corner_radii(gpui::Corners::all(if round_window { px(14.) } else { px(0.) }));
+        let left = if (linux || native) && sidebar.is_none() { outer } else { radius };
+        let right = if (linux || native) && right_sidebar.is_none() { outer } else { radius };
+        if linux {
+            window.set_client_corner_radii(gpui::Corners::all(outer));
         }
         div()
             .size_full()
             .flex()
-            .when(round_window, |d| d.rounded(px(14.)).overflow_hidden())
+            .when(round_window, |d| d.rounded(outer).overflow_hidden())
             .when(!see_through, |d|d.bg(t.sidebar))
             .when(see_through, |d| d.bg(gpui::linear_gradient(180.,
                 gpui::linear_color_stop(t.sidebar.opacity(0.92),0.),

@@ -861,19 +861,18 @@ impl VouyApp {
             .when(!cfg!(target_os = "macos") && !self.right_panel, |d| d.pr(px(if cfg!(target_os = "windows") { 136. } else { 100. })))
     }
 
-    pub fn window_controls(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+    pub fn window_controls(&self, _window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let t = *Theme::get(cx);
         let win = cfg!(target_os = "windows");
         let button = |id: &'static str, ic: &'static str, area: gpui::WindowControlArea, danger: bool| {
             let base = div().id(id).flex().items_center().justify_center().cursor_pointer().window_control_area(area);
-            let base = if win { base.w(px(38.)).h(px(26.)).rounded(px(6.)) } else { base.size(px(22.)).rounded_full().bg(t.hover) };
-            base.hover(move |s| if danger && win { s.bg(gpui::rgb(0xc42b1c)) } else { s.bg(t.selected) }).child(icon(ic, if win { 10. } else { 9. }, t.soft))
+            let base = if win { base.w(px(38.)).h(px(26.)).rounded(px(6.)) } else { base.size(px(24.)).rounded(px(6.)) };
+            base.hover(move |s| if danger && win { s.bg(gpui::rgb(0xc42b1c)) } else if win { s.bg(t.selected) } else { s.bg(t.hover) }).child(icon(ic, 10., t.soft))
         };
-        let _ = window.is_maximized();
         div()
             .flex()
             .items_center()
-            .gap(px(if win { 0. } else { 8. }))
+            .gap(px(if win { 0. } else { 6. }))
             .child(button("win-min", "win-min", gpui::WindowControlArea::Min, false).on_click(|_, window, _| window.minimize_window()))
             .child(button("win-max", "win-max", gpui::WindowControlArea::Max, false).on_click(|_, window, _| window.zoom_window()))
             .child(button("win-close", "win-close", gpui::WindowControlArea::Close, true).on_click(|_, window, _| window.remove_window()))
