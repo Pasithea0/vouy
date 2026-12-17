@@ -1,0 +1,22 @@
+{
+\unset -f builtin
+\builtin printf 'FXSNAP:@NONCE@:ENV\0'
+/usr/bin/env -0
+\builtin printf 'FXSNAP:@NONCE@:NAMES\0'
+\builtin printf '%s\0' $(\builtin compgen -a) $(\builtin compgen -A function)
+\builtin printf 'FXSNAP:@NONCE@:REPLAY\0'
+for __vouy_snapshot_name in extglob nullglob dotglob globstar nocaseglob failglob nocasematch globasciiranges; do
+  \builtin shopt -p "$__vouy_snapshot_name" 2>/dev/null
+done
+\builtin trap - DEBUG
+\builtin shopt -s extdebug
+__vouy_snapshot_sources=$(\builtin declare -F $(\builtin compgen -A function))
+\builtin shopt -u extdebug
+while \builtin read -r __vouy_snapshot_name __vouy_snapshot_line __vouy_snapshot_file; do
+  case $__vouy_snapshot_name in __vouy_snapshot_*|'') continue;; esac
+  case $__vouy_snapshot_name in _*) case $__vouy_snapshot_file in *completion*) continue;; esac;; esac
+  \builtin declare -f -- "$__vouy_snapshot_name"
+done <<< "$__vouy_snapshot_sources"
+\builtin alias -p
+\builtin printf '\0FXSNAP:@NONCE@:END\0'
+} 2>/dev/null

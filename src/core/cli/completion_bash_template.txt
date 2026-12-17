@@ -1,0 +1,83 @@
+# bash completion for vouy. Load it with:
+#   eval "$(vouy completion bash)"
+# bash 3.2, the macOS default, loads nothing through source <(...).
+
+_vouy_words() {
+    case "$1" in
+@@WORDS@@    esac
+}
+
+_vouy_flags() {
+    case "$1" in
+@@FLAGS@@    esac
+}
+
+_vouy_values() {
+    case "$1" in
+@@VALUES@@    esac
+}
+
+_vouy_takes_value() {
+    case "$1" in
+        @@TAKES_VALUE@@) return 0 ;;
+    esac
+    return 1
+}
+
+_vouy_takes_key() {
+    case "$1" in
+        @@TAKES_KEY@@) return 0 ;;
+    esac
+    return 1
+}
+
+_vouy_keys='@@KEYS@@'
+
+_vouy_takes_settable_key() {
+    case "$1" in
+        @@TAKES_SETTABLE_KEY@@) return 0 ;;
+    esac
+    return 1
+}
+
+_vouy_settable_keys='@@SETTABLE_KEYS@@'
+
+_vouy() {
+    local cur="${COMP_WORDS[COMP_CWORD]}" prev='' path='' word words i extra=0 skip=0
+    (( COMP_CWORD > 0 )) && prev="${COMP_WORDS[COMP_CWORD-1]}"
+    for (( i = 1; i < COMP_CWORD; i++ )); do
+        word="${COMP_WORDS[i]}"
+        if (( skip )); then skip=0; continue; fi
+        case "$word" in
+            --*=*) continue ;;
+            -*) _vouy_takes_value "$word" && skip=1; continue ;;
+        esac
+        words=" $(_vouy_words "$path") "
+        if (( extra == 0 )) && [[ "$words" == *" $word "* ]]; then
+            path="${path:+$path }$word"
+        else
+            extra=$((extra + 1))
+        fi
+    done
+    COMPREPLY=()
+    if (( skip )); then
+        words="$(_vouy_values "$prev")"
+        [[ -n "$words" ]] && COMPREPLY=($(compgen -W "$words" -- "$cur"))
+        return 0
+    fi
+    if [[ "$cur" == -* ]]; then
+        COMPREPLY=($(compgen -W "$(_vouy_flags "$path")" -- "$cur"))
+        return 0
+    fi
+    (( extra > 0 )) && return 0
+    if _vouy_takes_settable_key "$path"; then
+        COMPREPLY=($(compgen -W "$_vouy_settable_keys" -- "$cur"))
+    elif _vouy_takes_key "$path"; then
+        COMPREPLY=($(compgen -W "$_vouy_keys" -- "$cur"))
+    else
+        COMPREPLY=($(compgen -W "$(_vouy_words "$path")" -- "$cur"))
+    fi
+    return 0
+}
+
+complete -o default -F _vouy vouy

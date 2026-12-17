@@ -1,0 +1,14 @@
+Vouy licensing notice
+Copyright © 2026 Woozlit (Vouy)
+
+This working tree contains material with different license histories.
+The proposed personal-use terms in docs/personal-use-draft.md are a draft.
+They do not grant new permissions or restrict existing grants.
+
+The previous Vouy license is preserved in LICENSES/AGPL-3.0-or-later.txt.
+The JavaScript SDK declares Apache-2.0 in sdk/package.json. Its license text
+is in LICENSES/Apache-2.0.txt. Bundled engine code and dependencies retain
+their applicable terms. Asset notices are in app/assets/licenses.
+
+Before distributing a new edition, identify the rights holders and applicable
+terms for each component. Do not assume that the draft covers the entire tree.

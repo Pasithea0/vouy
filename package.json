@@ -1,0 +1,14 @@
+{
+  "name": "vouy",
+  "private": true,
+  "scripts": {
+    "check:release": "node scripts/check-release.mjs",
+    "build:linux": "bun scripts/build.ts linux",
+    "build:windows": "bun scripts/build.ts windows",
+    "build:mac": "bun scripts/build.ts mac",
+    "install:linux": "bun scripts/build.ts linux --install",
+    "install:windows": "bun scripts/build.ts windows --install",
+    "install:mac": "bun scripts/build.ts mac --install",
+    "release": "bun scripts/release.ts"
+  }
+}

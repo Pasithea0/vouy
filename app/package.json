@@ -1,0 +1,12 @@
+{
+  "name": "vouy-native-app-build",
+  "private": true,
+  "scripts": {
+    "build:linux": "bun scripts/build.ts linux",
+    "build:windows": "bun scripts/build.ts windows",
+    "build:mac": "bun scripts/build.ts mac",
+    "install:linux": "bun scripts/build.ts install-linux",
+    "install:windows": "bun scripts/build.ts install-windows",
+    "install:mac": "bun scripts/build.ts install-mac"
+  }
+}

@@ -1,0 +1,1786 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const clipboard_protocol = @import("clipboard_protocol.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("../../core/shared/io.zig");
+const mode_rearm = @import("mode_rearm.zig");
+const theme_protocol = @import("theme_protocol.zig");
+
+// OSC 11 shares Escape's prefix: allow fragmented replies without imposing
+// the cursor probe's full 100 ms delay on a standalone Escape key.
+pub const response_idle_timeout_ms: i64 = 75;
+/// How long a read waits for the terminal's answers to its fence and to its
+/// background query. Every terminal answers the fence (DA1), and a read
+/// ends at its answers, so this bounds a terminal that answers nothing, or
+/// one whose link is slow: it must be long next to a slow link's round
+/// trip, as the theme reads model takes it to be
+/// (`tests/tla/theme/ThemeReads.tla` Deadline). A terminal that ignores the
+/// query waits it out, as the report its scheme request asks for comes
+/// after the fence.
+pub const background_response_timeout_ms: i64 = 1_000;
+/// How long a guess waits for a color-scheme report while vouy asks nothing,
+/// as the terminal shows vouy's background. Only a terminal with DEC mode
+/// 2031 sends one, so most terminals never answer, and this wait delays
+/// the guess.
+pub const report_timeout_ms: i64 = 200;
+/// The WebAssembly hosts never ask the terminal for the clipboard, so their
+/// monitor does not look for its replies.
+const clipboard_replies = builtin.target.os.tag != .wasi;
+
+const max_candidate_bytes = 64;
+
+pub const ThemeUpdate = struct {
+    light: bool,
+    rgb: ?theme_protocol.Rgb = null,
+};
+
+pub const ForwardBytes = struct {
+    storage: [max_candidate_bytes + 1]u8 = undefined,
+    len: u8 = 0,
+
+    pub fn slice(self: *const ForwardBytes) []const u8 {
+        return self.storage[0..self.len];
+    }
+};
+
+pub const FeedResult = union(enum) {
+    pending,
+    consumed,
+    forward: ForwardBytes,
+    /// A clipboard reply packet starts (`clipboard_protocol`). Its body and
+    /// terminator follow and belong to the clipboard reader.
+    clipboard_packet,
+    /// The terminal answered the clipboard protocol's mode query.
+    clipboard_mode: clipboard_protocol.ModeSupport,
+};
+
+pub const QueryRequest = enum {
+    response_fence,
+    background,
+};
+
+const BackgroundQuery = struct {
+    deadline_ms: i64,
+    background: ?ThemeUpdate = null,
+};
+
+const QueryState = union(enum) {
+    idle,
+    awaiting_response_fence: i64,
+    background_ready,
+    awaiting_background: BackgroundQuery,
+    /// vouy asks nothing, as the terminal shows its background, and a guess
+    /// (`unanswered_light`) waits until this deadline for a report.
+    awaiting_report: i64,
+};
+
+/// What `startBackgroundRead` asks of the caller.
+pub const BackgroundRead = enum {
+    /// The monitor is not started: nothing reads the terminal.
+    not_started,
+    /// Write the background query now (`theme_background_query_with_fence`).
+    write_query,
+    /// A read already waits; nothing to write.
+    waiting,
+};
+
+pub const Monitor = struct {
+    enabled: bool = false,
+    candidate: [max_candidate_bytes]u8 = undefined,
+    candidate_len: u8 = 0,
+    candidate_deadline_ms: i64 = 0,
+    deferred: [max_candidate_bytes]u8 = undefined,
+    deferred_start: u8 = 0,
+    deferred_len: u8 = 0,
+    deferred_input_in_flight: bool = false,
+    query_state: QueryState = .idle,
+    theme_dirty: bool = false,
+    notification_light: ?bool = null,
+    /// The mode a `startBackgroundRead` settles when the terminal answers
+    /// neither its query nor with a report.
+    unanswered_light: ?bool = null,
+    settled_update: ?ThemeUpdate = null,
+    /// The settled update waits, and the trace said so once.
+    settled_hold_traced: bool = false,
+    /// When vouy next turns theme notifications (DEC mode 2031) on again.
+    rearm: mode_rearm.Schedule = .{},
+    /// `poll` dropped the start of a clipboard reply that stalled; the
+    /// clipboard reader must drop its rest (`takeDroppedClipboardStart`).
+    dropped_clipboard_start: bool = false,
+    /// A clipboard request is open, so more reply starts are held
+    /// (`clipboard_protocol.holdsReplyStart`). The input loop sets it before
+    /// each byte (`expectClipboardReply`).
+    clipboard_reply_expected: bool = false,
+    /// The candidate is a clipboard reply start that `poll` drops, not types,
+    /// when it stalls.
+    candidate_holds_clipboard: bool = false,
+    /// The terminal has the background vouy gave it, so an OSC 11 query would
+    /// read vouy's own color back (`noteOwnBackground`).
+    own_background: bool = false,
+    /// The terminal derives its color-scheme report from the background it
+    /// shows, vouy's own included, as tmux does for its pane.
+    report_follows_background: bool = false,
+    /// A switch out of a pin during a paste or the native clear probe held
+    /// its notifications and color-scheme request (`holdSchemeRequest`).
+    scheme_request_held: bool = false,
+    /// A switch during a hold left its read to the loop, which has not
+    /// started it, so the mark stays when an earlier read ends
+    /// (`tests/tla/theme/ThemeReads.tla` ReadDone).
+    read_held: bool = false,
+    /// A frame kept the terminal's background for a read
+    /// (`noteBackgroundKept`), so the theme's still owes the terminal.
+    background_kept: bool = false,
+
+    pub fn start(self: *Monitor) void {
+        self.enabled = true;
+    }
+
+    /// Makes the next `takeRearmRequest` due at once, such as after a
+    /// job-control resume, whose terminal restore turned mode 2031 off.
+    pub fn requestRearm(self: *Monitor) void {
+        self.rearm.requestNow();
+    }
+
+    /// Notes that a switch held its notifications and color-scheme request
+    /// while vouy could not write. The loop sends them before the read the
+    /// switch left to it, and a guess waits until then, so it never settles
+    /// before their report (`tests/tla/theme/ThemeReads.tla` GuessLast).
+    pub fn holdSchemeRequest(self: *Monitor) void {
+        self.scheme_request_held = true;
+    }
+
+    /// Whether the loop should now send the notifications and the
+    /// color-scheme request a switch held, once.
+    pub fn takeHeldSchemeRequest(self: *Monitor) bool {
+        if (!self.enabled) return false;
+        const held = self.scheme_request_held;
+        self.scheme_request_held = false;
+        return held;
+    }
+
+    /// Returns true when vouy should turn theme notifications on again and ask
+    /// for the color scheme. A theme change vouy missed while the mode was off
+    /// then settles; when nothing changed, the answer settles to the current
+    /// theme and vouy redraws nothing. It waits while a theme query is in flight
+    /// or a notification still waits for its query, because that refresh
+    /// already reads the current theme.
+    pub fn takeRearmRequest(self: *Monitor, now_ms: i64) bool {
+        if (!self.enabled) return false;
+        if (self.reportIsOwnEcho()) return false;
+        if (!self.rearm.due(now_ms)) return false;
+        if (self.theme_dirty or self.query_state != .idle) return false;
+        self.rearm.schedule(now_ms);
+        return true;
+    }
+
+    /// Records whether the terminal holds the background vouy gave it, as the
+    /// committed shadow says. While it does, vouy asks the terminal nothing and
+    /// takes a light or dark flip from the color-scheme report alone, or,
+    /// when the report follows the background, drops it. A query sent before
+    /// vouy set its own reads the terminal's own background, since the
+    /// terminal answers in order, so its reply still counts. Once vouy gives
+    /// the background back, it reads the terminal's own again
+    /// (`tests/tla/theme/TerminalColors.tla` NoOwnEcho, Follows).
+    pub fn noteOwnBackground(self: *Monitor, owned: bool) void {
+        if (self.own_background and !owned) {
+            self.theme_dirty = true;
+            // A guess waited for a report only because vouy could not ask.
+            if (self.query_state == .awaiting_report) self.query_state = .idle;
+        }
+        self.own_background = owned;
+    }
+
+    /// Reads the terminal's background now, as a switch out of a pinned
+    /// theme does (`app_render_runtime.zig` `watchTerminalMode`). The caller
+    /// writes the query at once, before a frame can give the terminal vouy's
+    /// own background, so the terminal answers with its own: it answers in
+    /// order (`tests/tla/theme/TerminalColors.tla` ReadOnSwitch). The reply
+    /// settles as an update, and so does a color-scheme report. When the
+    /// read ends at its deadline with neither, `unanswered` settles instead,
+    /// as startup takes `COLORFGBG` when its probe gets no answer; null
+    /// leaves no update. While the terminal already shows vouy's background vouy
+    /// asks nothing, and `unanswered` waits the same deadline for a report.
+    /// When the caller may not write now (`may_ask` false), as during a
+    /// paste, whose bytes a reply would split, the read waits for the loop's
+    /// next query (`takeQueryRequest`).
+    pub fn startBackgroundRead(self: *Monitor, unanswered: ?bool, may_ask: bool, now_ms: i64) BackgroundRead {
+        if (!self.enabled) return .not_started;
+        self.unanswered_light = unanswered;
+        if (!may_ask) {
+            self.theme_dirty = true;
+            self.read_held = true;
+            return .waiting;
+        }
+        // A read that is out answers this one too. Its fence still flushes
+        // the replies ahead of it, and a report that came while it waits is
+        // newer than its reply (`finishResponseFence`), so the mark stays.
+        switch (self.query_state) {
+            .awaiting_background, .awaiting_response_fence => return .waiting,
+            .idle, .background_ready, .awaiting_report => {},
+        }
+        // A waiting report takes this read's answer, as it takes any read's,
+        // and so does a read a hold left to the loop.
+        self.theme_dirty = false;
+        self.read_held = false;
+        if (self.own_background) {
+            self.query_state = .{ .awaiting_report = io_mod.addMillis(now_ms, report_timeout_ms) };
+            return .waiting;
+        }
+        self.query_state = .{ .awaiting_background = .{ .deadline_ms = io_mod.addMillis(now_ms, background_response_timeout_ms) } };
+        return .write_query;
+    }
+
+    /// Whether a frame must keep the background the terminal has, not give
+    /// it the theme's: a read of the terminal's own background is owed, and
+    /// its query is not out yet, as while a paste or the native clear probe
+    /// holds a switch's read and then its fence. The terminal answers in
+    /// order, so once the query is out a frame may give it vouy's background
+    /// (`tests/tla/theme/ThemeReads.tla` FrameBg, ReadsTerminal). A mark
+    /// set while the query is out, as when vouy gives its background back or
+    /// a held switch comes, owes a second read: `finishResponseFence` can
+    /// drop the reply, and the loop asks again. While the terminal already
+    /// shows vouy's background, vouy asks it nothing.
+    pub fn keepsTerminalBackground(self: *const Monitor) bool {
+        if (!self.enabled or self.own_background) return false;
+        return switch (self.query_state) {
+            .idle, .awaiting_background => self.theme_dirty,
+            .awaiting_response_fence, .background_ready => true,
+            .awaiting_report => false,
+        };
+    }
+
+    /// Notes that a frame kept the terminal's background, for a read
+    /// (`keepsTerminalBackground`) or while a hold keeps theme writes
+    /// (`app_render_runtime.zig` `themeWritesHeld`).
+    pub fn noteBackgroundKept(self: *Monitor) void {
+        self.background_kept = true;
+    }
+
+    /// Whether a frame kept the terminal's background for a read that no
+    /// longer needs it, its query out or the read over, so vouy owes the
+    /// terminal a frame with the theme's background. True once for each
+    /// time a frame kept it: a read whose answer changes nothing redraws
+    /// nothing on its own. The caller asks only once no hold keeps theme
+    /// writes.
+    pub fn takeBackgroundRelease(self: *Monitor) bool {
+        if (!self.background_kept or self.keepsTerminalBackground()) return false;
+        self.background_kept = false;
+        return true;
+    }
+
+    fn reportIsOwnEcho(self: *const Monitor) bool {
+        return self.own_background and self.report_follows_background;
+    }
+
+    /// While the terminal has vouy's background, settles a waiting report
+    /// without an OSC 11 query. A guess with no report waits until the
+    /// read's deadline for one, since the report may still answer. False
+    /// when vouy may ask.
+    fn settleWithoutAsking(self: *Monitor, now_ms: i64) bool {
+        if (!self.own_background) return false;
+        self.read_held = false;
+        if (self.notification_light == null and self.unanswered_light != null) {
+            self.theme_dirty = false;
+            self.query_state = .{ .awaiting_report = io_mod.addMillis(now_ms, report_timeout_ms) };
+            return true;
+        }
+        self.settleNotificationFallback();
+        return true;
+    }
+
+    pub fn hasPendingInput(self: *const Monitor) bool {
+        return self.candidate_len > 0 or
+            self.deferred_start < self.deferred_len or
+            self.deferred_input_in_flight;
+    }
+
+    pub fn ownsInput(self: *const Monitor) bool {
+        if (!self.enabled) return false;
+        if (self.hasPendingInput()) return true;
+        return switch (self.query_state) {
+            .awaiting_response_fence, .awaiting_background => true,
+            .idle, .background_ready, .awaiting_report => false,
+        };
+    }
+
+    pub fn expectClipboardReply(self: *Monitor, expected: bool) void {
+        self.clipboard_reply_expected = expected;
+    }
+
+    pub fn feed(self: *Monitor, byte: u8, now_ms: i64) FeedResult {
+        if (!self.enabled) return forwardByte(byte);
+        if (self.candidate_len == 0 and byte != 0x1b) return forwardByte(byte);
+        if (self.candidate_len == 1 and byte == 0x1b) {
+            self.candidate_deadline_ms = io_mod.addMillis(now_ms, response_idle_timeout_ms);
+            return forwardByte(byte);
+        }
+        if (self.candidate_len == self.candidate.len) return self.forwardCandidateWith(byte);
+
+        const clipboard_start = clipboard_replies and
+            clipboard_protocol.replyStartIsCertain(self.candidate[0..self.candidate_len]);
+        self.candidate[self.candidate_len] = byte;
+        self.candidate_len += 1;
+        const candidate = self.candidate[0..self.candidate_len];
+        // The rest of a reply comes before any later key, so a held clipboard
+        // reply start waits through a stall instead of being typed.
+        self.candidate_holds_clipboard = clipboard_replies and
+            clipboard_protocol.holdsReplyStart(candidate, self.clipboard_reply_expected);
+        self.candidate_deadline_ms = io_mod.addMillis(now_ms, if (self.candidate_holds_clipboard)
+            clipboard_protocol.packet_idle_timeout_ms
+        else
+            response_idle_timeout_ms);
+        if (std.mem.eql(u8, candidate, dark_response)) {
+            self.candidate_len = 0;
+            self.queueRefresh(false);
+            return .consumed;
+        }
+        if (std.mem.eql(u8, candidate, light_response)) {
+            self.candidate_len = 0;
+            self.queueRefresh(true);
+            return .consumed;
+        }
+        if (std.mem.startsWith(u8, dark_response, candidate) or
+            std.mem.startsWith(u8, light_response, candidate))
+        {
+            return .pending;
+        }
+
+        // Clipboard replies share the ESC prefix with every other terminal
+        // reply, so the monitor that sees replies first hands them off.
+        if (comptime clipboard_replies) {
+            switch (clipboard_protocol.classifyReplyStart(candidate)) {
+                .none => if (clipboard_start) return self.dropBrokenClipboardStart(byte, now_ms),
+                .pending => return .pending,
+                .packet => {
+                    self.candidate_len = 0;
+                    self.candidate_deadline_ms = 0;
+                    return .clipboard_packet;
+                },
+                .mode => |support| {
+                    self.candidate_len = 0;
+                    self.candidate_deadline_ms = 0;
+                    return .{ .clipboard_mode = support };
+                },
+            }
+        }
+
+        switch (theme_protocol.classifyPrimaryDeviceAttributes(candidate)) {
+            .pending => return .pending,
+            .complete => {
+                self.candidate_len = 0;
+                self.candidate_deadline_ms = 0;
+                self.finishResponseFence();
+                return .consumed;
+            },
+            .invalid => {},
+        }
+
+        // While enabled, own complete parseable OSC 11 replies. Retain only
+        // samples bracketed by response fences; discard every other reply.
+        if (std.mem.startsWith(u8, osc11_prefix, candidate)) return .pending;
+        if (std.mem.startsWith(u8, candidate, osc11_prefix)) {
+            if (!std.mem.endsWith(u8, candidate, "\x07") and
+                !std.mem.endsWith(u8, candidate, "\x1b\\"))
+            {
+                return .pending;
+            }
+            if (theme_protocol.parseOsc11Response(candidate)) |background| {
+                self.candidate_len = 0;
+                self.candidate_deadline_ms = 0;
+                switch (self.query_state) {
+                    .awaiting_background => |*query| {
+                        query.background = .{
+                            .light = background.light,
+                            .rgb = background.rgb,
+                        };
+                    },
+                    else => {},
+                }
+                return .consumed;
+            }
+        }
+        return self.forwardCandidate();
+    }
+
+    /// Whether `poll` acts at `now_ms`: a held reply start or a query has
+    /// reached its deadline.
+    pub fn due(self: *const Monitor, now_ms: i64) bool {
+        if (self.candidate_len > 0 and now_ms >= self.candidate_deadline_ms) return true;
+        return switch (self.query_state) {
+            .awaiting_response_fence, .awaiting_report => |deadline_ms| now_ms >= deadline_ms,
+            .awaiting_background => |query| now_ms >= query.deadline_ms,
+            .idle, .background_ready => false,
+        };
+    }
+
+    pub fn poll(self: *Monitor, now_ms: i64) void {
+        if (!self.due(now_ms)) return;
+        if (self.candidate_len > 0 and now_ms >= self.candidate_deadline_ms) {
+            const candidate = self.candidate[0..self.candidate_len];
+            if (std.mem.startsWith(u8, candidate, osc11_prefix)) {
+                debug_trace.logf(
+                    "theme",
+                    "theme osc11 candidate dropped bytes={d} reason=osc11_idle_timeout",
+                    .{self.candidate_len},
+                );
+                self.candidate_len = 0;
+                self.candidate_deadline_ms = 0;
+            } else if (self.candidate_holds_clipboard) {
+                // The clipboard reader drops the rest when it comes.
+                debug_trace.logf(
+                    "theme",
+                    "theme clipboard reply start dropped bytes={d} reason=idle_timeout",
+                    .{self.candidate_len},
+                );
+                self.candidate_len = 0;
+                self.candidate_deadline_ms = 0;
+                self.dropped_clipboard_start = true;
+            } else {
+                self.deferCandidate();
+            }
+        }
+        const query_deadline = switch (self.query_state) {
+            .awaiting_response_fence, .awaiting_report => |deadline_ms| deadline_ms,
+            .awaiting_background => |query| query.deadline_ms,
+            .idle, .background_ready => return,
+        };
+        if (now_ms >= query_deadline) {
+            debug_trace.logf("theme", "theme_query_timeout phase={s}", .{@tagName(self.query_state)});
+            self.settleNotificationFallback();
+        }
+    }
+
+    pub fn takeQueryRequest(self: *Monitor, now_ms: i64) ?QueryRequest {
+        // Nothing reads the replies of a monitor that is not started.
+        if (!self.enabled) return null;
+        switch (self.query_state) {
+            .idle => {
+                if (!self.theme_dirty) return null;
+                if (self.settleWithoutAsking(now_ms)) return null;
+                self.read_held = false;
+                self.query_state = .{
+                    .awaiting_response_fence = io_mod.addMillis(now_ms, background_response_timeout_ms),
+                };
+                return .response_fence;
+            },
+            .background_ready => {
+                if (self.settleWithoutAsking(now_ms)) return null;
+                // The query reads the terminal now, also for a read a hold
+                // left to the loop since the fence went out.
+                self.theme_dirty = false;
+                self.read_held = false;
+                self.query_state = .{ .awaiting_background = .{
+                    .deadline_ms = io_mod.addMillis(now_ms, background_response_timeout_ms),
+                } };
+                return .background;
+            },
+            .awaiting_response_fence, .awaiting_background, .awaiting_report => return null,
+        }
+    }
+
+    pub fn failQuery(self: *Monitor, now_ms: i64) void {
+        _ = now_ms;
+        if (self.query_state == .idle) return;
+        self.settleNotificationFallback();
+    }
+
+    /// Whether `poll` dropped the start of a clipboard reply since the last
+    /// call. The caller then calls `clipboard_protocol.Reader.dropReplyStart`
+    /// before it reads more input.
+    pub fn takeDroppedClipboardStart(self: *Monitor) bool {
+        const dropped = self.dropped_clipboard_start;
+        self.dropped_clipboard_start = false;
+        return dropped;
+    }
+
+    pub fn takeSettledUpdate(self: *Monitor) ?ThemeUpdate {
+        const update = self.settled_update;
+        self.settled_update = null;
+        self.settled_hold_traced = false;
+        return update;
+    }
+
+    /// Leaves a settled update for a later `takeSettledUpdate`, and traces
+    /// the first time it waits.
+    pub fn holdSettledUpdate(self: *Monitor, reason: []const u8) void {
+        if (self.settled_update == null or self.settled_hold_traced) return;
+        self.settled_hold_traced = true;
+        debug_trace.logf("theme", "theme_update_held reason={s}", .{reason});
+    }
+
+    pub fn takeDeferredByte(self: *Monitor) ?u8 {
+        std.debug.assert(!self.deferred_input_in_flight);
+        if (self.deferred_start >= self.deferred_len) return null;
+        const byte = self.deferred[self.deferred_start];
+        self.deferred_start += 1;
+        if (self.deferred_start == self.deferred_len) {
+            self.deferred_start = 0;
+            self.deferred_len = 0;
+        }
+        self.deferred_input_in_flight = true;
+        return byte;
+    }
+
+    pub fn consumeDeferredInputDispatch(self: *Monitor) bool {
+        const in_flight = self.deferred_input_in_flight;
+        self.deferred_input_in_flight = false;
+        return in_flight;
+    }
+
+    /// Takes a color-scheme report. One that is vouy's own echo changes
+    /// nothing: not an update that waits, not a query in flight, and not the
+    /// mode that waits for it (`tests/tla/theme/TerminalColors.tla` NoOwnEcho).
+    fn queueRefresh(self: *Monitor, light: bool) void {
+        if (self.reportIsOwnEcho()) {
+            debug_trace.logf("theme", "theme_report_dropped reason=own_background", .{});
+            return;
+        }
+        if (self.settled_update) |update| {
+            // The report says what the reply said, so the reply's update
+            // stays: a report that waits can still be dropped as vouy's echo
+            // once vouy holds its background, and the answer would be lost.
+            if (update.light == light) return;
+            debug_trace.logf("theme", "theme_update_dropped reason=newer_notification", .{});
+            self.settled_update = null;
+            self.settled_hold_traced = false;
+        }
+        self.notification_light = light;
+        self.theme_dirty = true;
+        // A guess that waited for a report takes it at once.
+        if (self.query_state == .awaiting_report) self.settleNotificationFallback();
+    }
+
+    fn finishResponseFence(self: *Monitor) void {
+        switch (self.query_state) {
+            .awaiting_response_fence => self.query_state = .background_ready,
+            .awaiting_background => |query| {
+                const update = query.background orelse return;
+                self.query_state = .idle;
+                // A report of the same mode that came first leaves the
+                // reply, with its color, to settle.
+                if (self.theme_dirty and self.notification_light != update.light) {
+                    debug_trace.logf("theme", "theme_sample_dropped reason=newer_notification", .{});
+                    return;
+                }
+                self.theme_dirty = false;
+                // The reply reads the terminal's own background, so it also
+                // ends a read a switch during a hold left to the loop.
+                self.read_held = false;
+                self.notification_light = null;
+                self.unanswered_light = null;
+                self.settled_update = update;
+            },
+            .idle, .background_ready, .awaiting_report => {},
+        }
+    }
+
+    /// Ends the query, and settles the mode of the report that waited for
+    /// it. While a report is vouy's own echo, vouy cannot tell the waiting one
+    /// from an echo of a color it set before, so it drops it as it drops a
+    /// report that comes now (`tests/tla/theme/TerminalColors.tla` VouyGiveUp,
+    /// NoOwnEcho).
+    fn settleNotificationFallback(self: *Monitor) void {
+        self.query_state = .idle;
+        // A switch during a hold left its read to the loop, which has not
+        // started it, so the mark stays whatever settles now
+        // (`tests/tla/theme/ThemeReads.tla` ReadDone).
+        self.theme_dirty = self.read_held;
+        const unanswered = self.unanswered_light;
+        self.unanswered_light = null;
+        const light = self.notification_light orelse {
+            if (unanswered) |guess| {
+                if (self.scheme_request_held or self.read_held) {
+                    // The report the held request asks for can still answer,
+                    // and so can the read a held switch left to the loop, so
+                    // the guess waits for that read: the loop does it once it
+                    // sends the request, also when it sent it before this
+                    // deadline (`tests/tla/theme/ThemeReads.tla` GuessLast).
+                    debug_trace.logf("theme", "theme_guess_held reason={s}", .{if (self.scheme_request_held) "scheme_request_held" else "read_held"});
+                    self.unanswered_light = guess;
+                    return;
+                }
+                debug_trace.logf("theme", "theme_read_unanswered settled=environment light={s}", .{if (guess) "true" else "false"});
+                self.settled_update = .{ .light = guess };
+            }
+            return;
+        };
+        self.notification_light = null;
+        if (self.reportIsOwnEcho()) {
+            debug_trace.logf("theme", "theme_report_dropped reason=own_background", .{});
+            return;
+        }
+        self.settled_update = .{ .light = light };
+    }
+
+    /// A clipboard reply start that stops matching is a broken reply, not
+    /// keys: its bytes are dropped, and `byte`, which broke it, is read on
+    /// its own.
+    fn dropBrokenClipboardStart(self: *Monitor, byte: u8, now_ms: i64) FeedResult {
+        debug_trace.logf(
+            "theme",
+            "theme clipboard reply start dropped bytes={d} reason=broken_reply",
+            .{self.candidate_len - 1},
+        );
+        self.candidate_len = 0;
+        self.candidate_deadline_ms = 0;
+        return self.feed(byte, now_ms);
+    }
+
+    fn deferCandidate(self: *Monitor) void {
+        if (self.candidate_len == 0) return;
+        std.debug.assert(self.deferred_start == self.deferred_len);
+        @memcpy(self.deferred[0..self.candidate_len], self.candidate[0..self.candidate_len]);
+        self.deferred_start = 0;
+        self.deferred_len = self.candidate_len;
+        self.candidate_len = 0;
+        self.candidate_deadline_ms = 0;
+    }
+
+    fn forwardCandidate(self: *Monitor) FeedResult {
+        var forwarded = ForwardBytes{};
+        @memcpy(forwarded.storage[0..self.candidate_len], self.candidate[0..self.candidate_len]);
+        forwarded.len = self.candidate_len;
+        self.candidate_len = 0;
+        self.candidate_deadline_ms = 0;
+        return .{ .forward = forwarded };
+    }
+
+    fn forwardCandidateWith(self: *Monitor, byte: u8) FeedResult {
+        var forwarded = self.forwardCandidate().forward;
+        forwarded.storage[forwarded.len] = byte;
+        forwarded.len += 1;
+        return .{ .forward = forwarded };
+    }
+};
+
+const dark_response = "\x1b[?997;1n";
+const light_response = "\x1b[?997;2n";
+const response_fence = "\x1b[?1;2c";
+const osc11_prefix = "\x1b]11;rgb:";
+
+fn forwardByte(byte: u8) FeedResult {
+    var forwarded = ForwardBytes{};
+    forwarded.storage[0] = byte;
+    forwarded.len = 1;
+    return .{ .forward = forwarded };
+}
+
+fn beginBackgroundSampleForTest(monitor: *Monitor, now_ms: i64) !void {
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(now_ms).?);
+    for (response_fence) |byte| _ = monitor.feed(byte, now_ms + 1);
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(now_ms + 2).?);
+}
+
+test "theme monitor is due when a held reply start reaches its deadline" {
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expect(!monitor.due(std.math.maxInt(i64)));
+    _ = monitor.feed(0x1b, 0);
+    try std.testing.expect(!monitor.due(response_idle_timeout_ms - 1));
+    monitor.poll(response_idle_timeout_ms - 1);
+    try std.testing.expectEqual(@as(usize, 1), monitor.candidate_len);
+    try std.testing.expect(monitor.due(response_idle_timeout_ms));
+    monitor.poll(response_idle_timeout_ms);
+    try std.testing.expectEqual(@as(usize, 0), monitor.candidate_len);
+}
+
+test "theme monitor queues a fenced background sample for a theme notification" {
+    var monitor = Monitor{};
+    monitor.start();
+
+    for (dark_response) |byte| {
+        _ = monitor.feed(byte, 0);
+    }
+
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(0).?);
+    try std.testing.expect(monitor.takeQueryRequest(0) == null);
+    for (response_fence) |byte| _ = monitor.feed(byte, 1);
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(2).?);
+    try std.testing.expect(monitor.takeQueryRequest(2) == null);
+}
+
+test "while the terminal has vouy's background, a flip settles from the color-scheme report and asks nothing" {
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.noteOwnBackground(true);
+    // A dark theme's background, and the terminal turns light.
+    for (light_response) |byte| _ = monitor.feed(byte, 0);
+    try std.testing.expect(monitor.takeQueryRequest(0) == null);
+    const update = monitor.takeSettledUpdate().?;
+    try std.testing.expect(update.light);
+    try std.testing.expect(update.rgb == null);
+    // A rearm's answer settles the same way.
+    for (dark_response) |byte| _ = monitor.feed(byte, 1);
+    try std.testing.expect(monitor.takeQueryRequest(1) == null);
+    try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+}
+
+test "inside tmux, a report while the pane shows vouy's background is vouy's own echo, so it is dropped and vouy does not rearm" {
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.noteOwnBackground(true);
+    monitor.report_follows_background = true;
+    // tmux derives the report from the pane, which vouy's dark color now fills.
+    for (dark_response) |byte| _ = monitor.feed(byte, 0);
+    try std.testing.expect(monitor.takeQueryRequest(0) == null);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+    try std.testing.expect(!monitor.takeRearmRequest(mode_rearm.interval_ms * 2));
+}
+
+test "when vouy gives its background back it reads the terminal's own mode again" {
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.noteOwnBackground(true);
+    try std.testing.expect(monitor.takeQueryRequest(0) == null);
+    monitor.noteOwnBackground(false);
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(1).?);
+    for (response_fence) |byte| _ = monitor.feed(byte, 2);
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(3).?);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| _ = monitor.feed(byte, 4);
+    for (response_fence) |byte| _ = monitor.feed(byte, 5);
+    try std.testing.expect(monitor.takeSettledUpdate().?.light);
+    // Holding it again, or never having held it, asks nothing.
+    monitor.noteOwnBackground(false);
+    try std.testing.expect(monitor.takeQueryRequest(6) == null);
+}
+
+test "a background read is written at once, nothing before start, and waits for a report while vouy holds its background" {
+    // Before start the monitor reads no replies, so a query would type its
+    // reply into the composer.
+    var stopped = Monitor{};
+    try std.testing.expectEqual(BackgroundRead.not_started, stopped.startBackgroundRead(true, true, 0));
+    try std.testing.expect(stopped.takeQueryRequest(0) == null);
+
+    // From #5298's deep review: while the terminal shows vouy's background,
+    // a query would read vouy's color, so vouy asks nothing, and the guess
+    // waits the read's deadline for a report instead of settling at once.
+    var owned = Monitor{};
+    owned.start();
+    owned.noteOwnBackground(true);
+    try std.testing.expectEqual(BackgroundRead.waiting, owned.startBackgroundRead(null, true, 0));
+    try std.testing.expect(owned.takeQueryRequest(0) == null);
+    owned.poll(report_timeout_ms);
+    try std.testing.expect(owned.takeSettledUpdate() == null);
+    try std.testing.expectEqual(BackgroundRead.waiting, owned.startBackgroundRead(true, true, 10));
+    try std.testing.expect(owned.takeQueryRequest(11) == null);
+    owned.poll(10 + report_timeout_ms - 1);
+    try std.testing.expect(owned.takeSettledUpdate() == null);
+    owned.poll(10 + report_timeout_ms);
+    try std.testing.expect(owned.takeSettledUpdate().?.light);
+    // A report that comes while the guess waits settles at once.
+    try std.testing.expectEqual(BackgroundRead.waiting, owned.startBackgroundRead(true, true, 1000));
+    for (dark_response) |byte| _ = owned.feed(byte, 1001);
+    try std.testing.expect(!owned.takeSettledUpdate().?.light);
+    owned.poll(1000 + report_timeout_ms);
+    try std.testing.expect(owned.takeSettledUpdate() == null);
+
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 1));
+    try std.testing.expect(monitor.takeQueryRequest(1) == null);
+    // vouy's background, set after the query went out, leaves the reply the
+    // terminal's own.
+    monitor.noteOwnBackground(true);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 4);
+    try std.testing.expect(monitor.takeSettledUpdate().?.light);
+
+    // A terminal that never answers leaves no update at the deadline.
+    var silent = Monitor{};
+    silent.start();
+    try std.testing.expectEqual(BackgroundRead.write_query, silent.startBackgroundRead(null, true, 5));
+    silent.poll(5 + background_response_timeout_ms);
+    try std.testing.expect(silent.takeSettledUpdate() == null);
+
+    // During a paste the read waits for the loop's next query.
+    var paste = Monitor{};
+    paste.start();
+    try std.testing.expectEqual(BackgroundRead.waiting, paste.startBackgroundRead(true, false, 0));
+    try std.testing.expectEqual(QueryRequest.response_fence, paste.takeQueryRequest(1).?);
+
+    // A read already out takes the new guess instead of a second query.
+    var twice = Monitor{};
+    twice.start();
+    try std.testing.expectEqual(BackgroundRead.write_query, twice.startBackgroundRead(null, true, 0));
+    try std.testing.expectEqual(BackgroundRead.waiting, twice.startBackgroundRead(false, true, 1));
+    twice.poll(background_response_timeout_ms);
+    try std.testing.expect(!twice.takeSettledUpdate().?.light);
+}
+
+test "a report of the reply's mode keeps the reply, in either order, when vouy then sets its background in tmux" {
+    // From #5298's deep review: in a light tmux pane, `/theme holly-dark`
+    // out of a pin got the light reply and tmux's light report. The report
+    // replaced the reply, and once the frame set holly's background the
+    // report settled as vouy's own echo and was dropped, so holly stayed dark.
+    const light_reply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\";
+    const light_report = "\x1b[?997;2n";
+    for ([_]bool{ true, false }) |reply_first| {
+        errdefer std.debug.print("reply first {}\n", .{reply_first});
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.report_follows_background = true;
+        try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
+        if (reply_first) {
+            for (light_reply ++ response_fence ++ light_report) |byte| _ = monitor.feed(byte, 1);
+        } else {
+            for (light_report ++ light_reply ++ response_fence) |byte| _ = monitor.feed(byte, 1);
+        }
+        // From #5329's deep review: the read is done in either order, so the
+        // monitor asks nothing more, before vouy sets its background as after.
+        try std.testing.expect(monitor.takeQueryRequest(2) == null);
+        monitor.noteOwnBackground(true);
+        try std.testing.expect(monitor.takeQueryRequest(2) == null);
+        monitor.poll(2 + background_response_timeout_ms);
+        const update = monitor.takeSettledUpdate() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(update.light);
+        try std.testing.expect(update.rgb != null);
+    }
+
+    // A report of the other mode is newer than the reply and still wins.
+    var flip = Monitor{};
+    flip.start();
+    try std.testing.expectEqual(BackgroundRead.write_query, flip.startBackgroundRead(null, true, 0));
+    for (light_reply ++ response_fence ++ dark_response) |byte| _ = flip.feed(byte, 1);
+    flip.noteOwnBackground(true);
+    try std.testing.expect(flip.takeQueryRequest(2) == null);
+    try std.testing.expect(!flip.takeSettledUpdate().?.light);
+}
+
+test "a report of the reply's mode that comes before the reply leaves one query and an idle monitor" {
+    // From #5329's deep review: the report marked the read dirty, the reply
+    // settled, and the mark stayed, so a theme without its own background
+    // sent a second fence and OSC 11 query.
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
+    for ("\x1b[?997;2n" ++ "\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 1);
+    const update = monitor.takeSettledUpdate().?;
+    try std.testing.expect(update.light);
+    try std.testing.expect(update.rgb != null);
+    try std.testing.expect(monitor.takeQueryRequest(2) == null);
+    try std.testing.expect(monitor.query_state == .idle);
+    try std.testing.expect(!monitor.theme_dirty);
+}
+
+test "a reply that a report of its mode came before also ends the read a paste left to the loop" {
+    // From #5740's deep review (follow-up 2): a read was out when a switch
+    // during a paste left its read to the loop, and a report of the reply's
+    // mode came first. The reply settled and cleared the mark, but the
+    // switch's read stayed owed, with nothing left to start it.
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(null, false, 1));
+    for (light_response ++ "\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 2);
+    const update = monitor.takeSettledUpdate().?;
+    try std.testing.expect(update.light);
+    try std.testing.expect(update.rgb != null);
+    try std.testing.expect(monitor.takeQueryRequest(3) == null);
+    try std.testing.expect(monitor.query_state == .idle);
+    try std.testing.expect(!monitor.theme_dirty);
+    try std.testing.expect(!monitor.read_held);
+}
+
+test "a report of the other mode that comes while a read waits wins over the read's reply" {
+    // From #5329's deep review: a second switch out of a pin, while the
+    // first read waited, cleared the report's mark, so the read's stale
+    // reply settled over the newer report (`tests/tla/theme/TerminalColors.tla`
+    // Follows).
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
+    for (light_response) |byte| _ = monitor.feed(byte, 1);
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(null, true, 2));
+    for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 3);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+    // The loop reads the background again, and its reply settles.
+    try beginBackgroundSampleForTest(&monitor, 4);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 7);
+    try std.testing.expect(monitor.takeSettledUpdate().?.light);
+}
+
+test "a read that starts while a fence is out waits for it, so a reply from before the fence never settles" {
+    // From #5329's deep review: a switch's read replaced the fence that was
+    // out, so an old OSC 11 reply still on the wire before that fence took
+    // the read's place and settled.
+    var monitor = Monitor{};
+    monitor.start();
+    for (dark_response) |byte| _ = monitor.feed(byte, 0);
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(0).?);
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(null, true, 1));
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 2);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(3).?);
+    for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 4);
+    try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+}
+
+test "a read's deadline during a paste keeps a switch's guess until the scheme request it held goes out" {
+    // From the theme reads model (`tests/tla/theme/ThemeReads.tla`
+    // GuessLast): a read was out to a terminal that answers no OSC 11, a
+    // switch during a paste held its scheme request, and the read's deadline
+    // in the paste settled COLORFGBG's guess before the report could answer.
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(true, false, 1));
+    monitor.holdSchemeRequest();
+    monitor.poll(background_response_timeout_ms);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+    // The paste ends: the loop sends the held request, then reads again.
+    try std.testing.expect(monitor.takeHeldSchemeRequest());
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(2).?);
+    for (dark_response ++ response_fence) |byte| _ = monitor.feed(byte, 3);
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(4).?);
+    for (response_fence) |byte| _ = monitor.feed(byte, 5);
+    monitor.poll(4 + background_response_timeout_ms);
+    try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+}
+
+test "a read's deadline during a paste leaves a held switch's read to the loop, also with no guess" {
+    // From #5367's deep review (follow-up 2): with no COLORFGBG, or a mode
+    // vouy already learned, the read's deadline in the paste cleared the mark,
+    // so a terminal that sends no report was never read after the paste.
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(null, false, 1));
+    monitor.holdSchemeRequest();
+    monitor.poll(background_response_timeout_ms);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+    try std.testing.expect(monitor.takeHeldSchemeRequest());
+    try std.testing.expectEqual(@as(?QueryRequest, .response_fence), monitor.takeQueryRequest(2));
+    for (response_fence) |byte| _ = monitor.feed(byte, 3);
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(4).?);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 5);
+    try std.testing.expect(monitor.takeSettledUpdate().?.light);
+}
+
+test "a read's deadline after the loop sent a held switch's request still leaves that switch's read to the loop" {
+    // From the theme reads model (`tests/tla/theme/ThemeReads.tla`
+    // ReadDone): the paste ended and the loop sent the held request while
+    // an earlier read was still out, so its deadline came after the request
+    // and cleared the mark of the switch's read.
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(null, false, 1));
+    monitor.holdSchemeRequest();
+    try std.testing.expect(monitor.takeHeldSchemeRequest());
+    try std.testing.expectEqual(@as(?QueryRequest, null), monitor.takeQueryRequest(2));
+    monitor.poll(background_response_timeout_ms);
+    try std.testing.expectEqual(@as(?QueryRequest, .response_fence), monitor.takeQueryRequest(background_response_timeout_ms + 1));
+}
+
+test "a read's deadline after the loop sent a held switch's request keeps the switch's guess until that read ends" {
+    // From #5740's deep review (B1): the earlier read's deadline came after
+    // the loop sent the held request, while the switch's read was still owed
+    // to the loop, and settled COLORFGBG's dark guess before that read could
+    // find a light terminal.
+    for ([_]bool{ true, false }) |terminal_answers| {
+        errdefer std.debug.print("terminal answers: {}\n", .{terminal_answers});
+        var monitor = Monitor{};
+        monitor.start();
+        try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
+        try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(false, false, 1));
+        monitor.holdSchemeRequest();
+        try std.testing.expect(monitor.takeHeldSchemeRequest());
+        try std.testing.expectEqual(@as(?QueryRequest, null), monitor.takeQueryRequest(2));
+        monitor.poll(background_response_timeout_ms);
+        try std.testing.expectEqual(@as(?ThemeUpdate, null), monitor.takeSettledUpdate());
+        // The loop reads for the held switch.
+        const read_ms = background_response_timeout_ms + 1;
+        try std.testing.expectEqual(@as(?QueryRequest, .response_fence), monitor.takeQueryRequest(read_ms));
+        for (response_fence) |byte| _ = monitor.feed(byte, read_ms);
+        try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(read_ms).?);
+        try std.testing.expectEqual(@as(?ThemeUpdate, null), monitor.takeSettledUpdate());
+        if (terminal_answers) {
+            for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, read_ms);
+            try std.testing.expect(monitor.takeSettledUpdate().?.light);
+        } else {
+            // With no answer, the guess settles at that read's own deadline.
+            monitor.poll(read_ms + background_response_timeout_ms);
+            try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+        }
+    }
+}
+
+test "a monitor that is not started asks nothing when vouy gives its background back" {
+    // From #5367's deep review (follow-up 3): giving the background back
+    // marks the read, and a stopped monitor then wrote a fence whose reply
+    // nothing reads.
+    var stopped = Monitor{};
+    stopped.noteOwnBackground(true);
+    stopped.noteOwnBackground(false);
+    try std.testing.expectEqual(@as(?QueryRequest, null), stopped.takeQueryRequest(0));
+}
+
+test "a terminal that answers a held read's fence and query late is still read" {
+    // From #5441's gate (F2): the fence's reply came 800 ms late, the read
+    // ended at its 200 ms deadline, and a light terminal settled on
+    // COLORFGBG's dark guess.
+    const late_ms: i64 = 800;
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(false, false, 0));
+    monitor.holdSchemeRequest();
+    try std.testing.expect(monitor.takeHeldSchemeRequest());
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(1).?);
+    monitor.poll(1 + late_ms);
+    try std.testing.expectEqual(@as(?ThemeUpdate, null), monitor.takeSettledUpdate());
+    for (response_fence) |byte| _ = monitor.feed(byte, 1 + late_ms);
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(2 + late_ms).?);
+    monitor.poll(2 + 2 * late_ms);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 2 + 2 * late_ms);
+    try std.testing.expect(monitor.takeSettledUpdate().?.light);
+}
+
+test "a guess that waits for a report reads the terminal once vouy gives its background back" {
+    // Before, the deadline settled the guess and dropped the read that the
+    // release asked for, so a stale guess stayed in a terminal, such as
+    // tmux, that sends no report for the release.
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.noteOwnBackground(true);
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(true, true, 0));
+    monitor.noteOwnBackground(false);
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(1).?);
+    for (response_fence) |byte| _ = monitor.feed(byte, 2);
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(3).?);
+    for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 4);
+    try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+    // The guess went with the answer.
+    monitor.poll(3 + background_response_timeout_ms);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+
+    // A terminal that answers nothing: the guess at the new query's deadline.
+    var silent = Monitor{};
+    silent.start();
+    silent.noteOwnBackground(true);
+    _ = silent.startBackgroundRead(true, true, 0);
+    silent.noteOwnBackground(false);
+    try std.testing.expectEqual(QueryRequest.response_fence, silent.takeQueryRequest(1).?);
+    silent.poll(background_response_timeout_ms);
+    try std.testing.expect(silent.takeSettledUpdate() == null);
+    silent.poll(1 + background_response_timeout_ms);
+    try std.testing.expect(silent.takeSettledUpdate().?.light);
+}
+
+test "frames keep the terminal's background until a held read's query is out, then owe one frame" {
+    // From #5367's gate (F1): the frames of a switch held by a paste gave the
+    // terminal vouy's background, so the read after the paste asked nothing
+    // and settled on the guess (`tests/tla/theme/ThemeReads.tla` FrameBg,
+    // ReadsTerminal).
+    var monitor = Monitor{};
+    try std.testing.expect(!monitor.keepsTerminalBackground());
+    monitor.start();
+    try std.testing.expect(!monitor.keepsTerminalBackground());
+
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(true, false, 0));
+    monitor.holdSchemeRequest();
+    try std.testing.expect(monitor.keepsTerminalBackground());
+    monitor.noteBackgroundKept();
+    try std.testing.expect(!monitor.takeBackgroundRelease());
+    try std.testing.expect(monitor.takeHeldSchemeRequest());
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(1).?);
+    try std.testing.expect(monitor.keepsTerminalBackground());
+    for (response_fence) |byte| _ = monitor.feed(byte, 2);
+    try std.testing.expect(monitor.keepsTerminalBackground());
+    try std.testing.expect(!monitor.takeBackgroundRelease());
+    // The query is out, and the terminal answers it before it reads a later
+    // background.
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(3).?);
+    try std.testing.expect(!monitor.keepsTerminalBackground());
+    try std.testing.expect(monitor.takeBackgroundRelease());
+    try std.testing.expect(!monitor.takeBackgroundRelease());
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 4);
+    try std.testing.expect(monitor.takeSettledUpdate().?.light);
+    try std.testing.expect(!monitor.keepsTerminalBackground());
+
+    // While the terminal shows vouy's background, a read asks nothing, so no
+    // frame keeps the terminal's.
+    monitor.noteOwnBackground(true);
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(true, false, 5));
+    try std.testing.expect(!monitor.keepsTerminalBackground());
+    // Once vouy gives it back, the read it owes keeps it until its query.
+    monitor.noteOwnBackground(false);
+    try std.testing.expect(monitor.keepsTerminalBackground());
+}
+
+test "a read owed again while a query is out keeps the terminal's background until the loop asks again" {
+    // From #5441's deep review: vouy gave its background back, or a switch
+    // came during a paste, while a read's query was out. The monitor drops
+    // that query's reply for the read owed since, but a frame gave the
+    // terminal vouy's background first, so the read asked nothing and the
+    // switch kept a theme of the wrong mode (`tests/tla/theme/ThemeReads.tla`
+    // FrameBg, ReadsTerminal).
+    const frame = struct {
+        /// What the app's frame does: keep the terminal's background for a
+        /// read, or give it vouy's.
+        fn run(monitor: *Monitor) void {
+            if (monitor.keepsTerminalBackground()) monitor.noteBackgroundKept() else monitor.noteOwnBackground(true);
+        }
+    }.run;
+    const own_light_reply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\";
+    for ([_]enum { give_back, held_switch }{ .give_back, .held_switch }) |mark| {
+        errdefer std.debug.print("mark {t}\n", .{mark});
+        var monitor = Monitor{};
+        monitor.start();
+        try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
+        switch (mark) {
+            .give_back => {
+                // The query is out, so a frame gives the terminal vouy's
+                // background, and then vouy gives it back.
+                frame(&monitor);
+                try std.testing.expect(monitor.own_background);
+                monitor.noteOwnBackground(false);
+            },
+            .held_switch => try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(null, false, 1)),
+        }
+        try std.testing.expect(monitor.keepsTerminalBackground());
+        frame(&monitor);
+        try std.testing.expect(!monitor.own_background);
+
+        // The terminal answers in order, with its own color, and the read
+        // owed since drops the reply.
+        for (own_light_reply ++ response_fence) |byte| _ = monitor.feed(byte, 2);
+        try std.testing.expect(monitor.takeSettledUpdate() == null);
+        try std.testing.expect(monitor.keepsTerminalBackground());
+        try std.testing.expect(!monitor.takeBackgroundRelease());
+        // The loop asks again, and only then may a frame give the terminal
+        // vouy's background.
+        try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(3).?);
+        for (response_fence) |byte| _ = monitor.feed(byte, 4);
+        try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(5).?);
+        try std.testing.expect(!monitor.keepsTerminalBackground());
+        try std.testing.expect(monitor.takeBackgroundRelease());
+        for (own_light_reply ++ response_fence) |byte| _ = monitor.feed(byte, 6);
+        try std.testing.expect(monitor.takeSettledUpdate().?.light);
+    }
+}
+
+test "a background read settles its guess only when the terminal answers neither its query nor with a report" {
+    // From #5298's gate: a switch out of a pinned theme took COLORFGBG's
+    // mode before the terminal answered, so a stale COLORFGBG drew a theme
+    // that the terminal's reply then changed.
+    const dark_reply = "\x1b]11;rgb:0000/0000/0000\x1b\\";
+    const Case = struct { name: []const u8, replies: []const u8, report: ?[]const u8, light: ?bool };
+    for ([_]Case{
+        // The background reply wins over the guess.
+        .{ .name = "reply", .replies = dark_reply ++ response_fence, .report = null, .light = false },
+        // A color-scheme report wins over it too.
+        .{ .name = "report", .replies = response_fence, .report = dark_response, .light = false },
+        // Only the fence comes back: the guess, at the query's deadline.
+        .{ .name = "fence only", .replies = response_fence, .report = null, .light = true },
+    }) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        var monitor = Monitor{};
+        monitor.start();
+        try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(true, true, 0));
+        if (case.report) |report| {
+            for (report) |byte| _ = monitor.feed(byte, 1);
+        }
+        for (case.replies) |byte| _ = monitor.feed(byte, 3);
+        monitor.poll(background_response_timeout_ms);
+        const settled = monitor.takeSettledUpdate();
+        try std.testing.expectEqual(case.light, if (settled) |update| update.light else null);
+        // Nothing more settles later.
+        monitor.poll(10 * background_response_timeout_ms);
+        try std.testing.expect(monitor.takeSettledUpdate() == null);
+    }
+
+    // No answer at all, not even the fence: the guess at the deadline.
+    var silent = Monitor{};
+    silent.start();
+    try std.testing.expectEqual(BackgroundRead.write_query, silent.startBackgroundRead(false, true, 0));
+    silent.poll(background_response_timeout_ms - 1);
+    try std.testing.expect(silent.takeSettledUpdate() == null);
+    silent.poll(background_response_timeout_ms);
+    try std.testing.expect(!silent.takeSettledUpdate().?.light);
+}
+
+test "a fence answered after vouy set its own background sends no OSC 11 query" {
+    var monitor = Monitor{};
+    monitor.start();
+    for (light_response) |byte| _ = monitor.feed(byte, 0);
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(0).?);
+    monitor.noteOwnBackground(true);
+    for (response_fence) |byte| _ = monitor.feed(byte, 1);
+    try std.testing.expect(monitor.takeQueryRequest(2) == null);
+    try std.testing.expect(monitor.takeSettledUpdate().?.light);
+}
+
+test "the reply to an OSC 11 query sent before vouy set its own background is the terminal's" {
+    var monitor = Monitor{};
+    monitor.start();
+    for (light_response) |byte| _ = monitor.feed(byte, 0);
+    try beginBackgroundSampleForTest(&monitor, 0);
+    // vouy sets its own after the query went out; the terminal answered in order.
+    monitor.noteOwnBackground(true);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| _ = monitor.feed(byte, 3);
+    for (response_fence) |byte| _ = monitor.feed(byte, 4);
+    const update = monitor.takeSettledUpdate().?;
+    try std.testing.expect(update.light);
+    try std.testing.expectEqual(@as(u8, 0xff), update.rgb.?.r);
+}
+
+/// vouy asks for the terminal's background, then sets its own dark one, and
+/// tmux reports the mode its pane now derives from that color while the query
+/// waits.
+fn feedTmuxEchoDuringQueryForTest(monitor: *Monitor) !void {
+    monitor.report_follows_background = true;
+    for (light_response) |byte| _ = monitor.feed(byte, 0);
+    try beginBackgroundSampleForTest(monitor, 0);
+    monitor.noteOwnBackground(true);
+    for (dark_response) |byte| _ = monitor.feed(byte, 3);
+}
+
+test "inside tmux, vouy's own echo during a query from before its background leaves the terminal's reply to settle" {
+    var monitor = Monitor{};
+    monitor.start();
+    try feedTmuxEchoDuringQueryForTest(&monitor);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| _ = monitor.feed(byte, 4);
+    for (response_fence) |byte| _ = monitor.feed(byte, 5);
+    const update = monitor.takeSettledUpdate() orelse return error.TestExpectedTerminalReply;
+    try std.testing.expect(update.light);
+    try std.testing.expectEqual(@as(u8, 0xff), update.rgb.?.r);
+    try std.testing.expect(monitor.takeQueryRequest(6) == null);
+}
+
+test "inside tmux, a query from before vouy's background that times out settles no mode from vouy's own echo" {
+    var monitor = Monitor{};
+    monitor.start();
+    try feedTmuxEchoDuringQueryForTest(&monitor);
+    monitor.poll(background_response_timeout_ms + 2);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+    try std.testing.expect(monitor.takeQueryRequest(background_response_timeout_ms + 3) == null);
+}
+
+test "inside tmux, vouy's own echo leaves an update that waits for the screen" {
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.report_follows_background = true;
+    for (light_response) |byte| _ = monitor.feed(byte, 0);
+    try beginBackgroundSampleForTest(&monitor, 0);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| _ = monitor.feed(byte, 3);
+    for (response_fence) |byte| _ = monitor.feed(byte, 4);
+    monitor.holdSettledUpdate("session_picker_open");
+    monitor.noteOwnBackground(true);
+    for (dark_response) |byte| _ = monitor.feed(byte, 5);
+    const update = monitor.takeSettledUpdate() orelse return error.TestExpectedHeldUpdate;
+    try std.testing.expect(update.light);
+}
+
+test "theme monitor settles a strict OSC 11 response" {
+    var monitor = Monitor{};
+    monitor.start();
+    for (light_response) |byte| _ = monitor.feed(byte, 0);
+    try beginBackgroundSampleForTest(&monitor, 0);
+
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| _ = monitor.feed(byte, 3);
+    for (response_fence) |byte| _ = monitor.feed(byte, 4);
+
+    const update = monitor.takeSettledUpdate().?;
+    try std.testing.expect(update.light);
+    try std.testing.expectEqual(@as(u8, 0xff), update.rgb.?.r);
+}
+
+test "theme monitor trusts terminal background over OS preference" {
+    var monitor = Monitor{};
+    monitor.start();
+    for (light_response) |byte| _ = monitor.feed(byte, 0);
+    try beginBackgroundSampleForTest(&monitor, 0);
+
+    for ("\x1b]11;rgb:1c1c/1c1c/1c1c\x1b\\") |byte| _ = monitor.feed(byte, 3);
+    for (response_fence) |byte| _ = monitor.feed(byte, 4);
+
+    const update = monitor.takeSettledUpdate().?;
+    try std.testing.expect(!update.light);
+    try std.testing.expectEqual(@as(u8, 0x1c), update.rgb.?.r);
+}
+
+test "theme monitor uses the last background before the response fence" {
+    var monitor = Monitor{};
+    monitor.start();
+    for (light_response) |byte| _ = monitor.feed(byte, 0);
+    try beginBackgroundSampleForTest(&monitor, 0);
+
+    for ("\x1b]11;rgb:1c1c/1c1c/1c1c\x1b\\") |byte| _ = monitor.feed(byte, 3);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| _ = monitor.feed(byte, 4);
+    for (response_fence) |byte| _ = monitor.feed(byte, 5);
+
+    const update = monitor.takeSettledUpdate().?;
+    try std.testing.expect(update.light);
+    try std.testing.expectEqual(@as(u8, 0xff), update.rgb.?.r);
+}
+
+test "theme monitor drains stale backgrounds before sampling" {
+    var monitor = Monitor{};
+    monitor.start();
+    for (light_response) |byte| _ = monitor.feed(byte, 0);
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(0).?);
+
+    for ("\x1b]11;rgb:1c1c/1c1c/1c1c\x1b\\") |byte| _ = monitor.feed(byte, 1);
+    for (response_fence) |byte| _ = monitor.feed(byte, 2);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(3).?);
+    for (response_fence) |byte| _ = monitor.feed(byte, 4);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| _ = monitor.feed(byte, 4);
+    for (response_fence) |byte| _ = monitor.feed(byte, 5);
+
+    const update = monitor.takeSettledUpdate().?;
+    try std.testing.expect(update.light);
+    try std.testing.expectEqual(@as(u8, 0xff), update.rgb.?.r);
+}
+
+test "theme monitor settles the notification after a background query timeout" {
+    var monitor = Monitor{};
+    monitor.start();
+    for (light_response) |byte| _ = monitor.feed(byte, 0);
+    try beginBackgroundSampleForTest(&monitor, 0);
+
+    const timed_out_ms = background_response_timeout_ms + 2;
+    monitor.poll(timed_out_ms);
+    const fallback = monitor.takeSettledUpdate().?;
+    try std.testing.expect(fallback.light);
+    try std.testing.expect(fallback.rgb == null);
+
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| {
+        try std.testing.expect(switch (monitor.feed(byte, background_response_timeout_ms + 1)) {
+            .pending, .consumed => true,
+            .forward, .clipboard_packet, .clipboard_mode => false,
+        });
+    }
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+    try std.testing.expect(monitor.takeQueryRequest(timed_out_ms) == null);
+    try std.testing.expect(monitor.takeQueryRequest(timed_out_ms + 10_000) == null);
+}
+
+test "theme monitor settles the notification after a query write failure" {
+    var monitor = Monitor{};
+    monitor.start();
+    for (light_response) |byte| _ = monitor.feed(byte, 0);
+    _ = monitor.takeQueryRequest(0).?;
+
+    monitor.failQuery(1);
+    const fallback = monitor.takeSettledUpdate().?;
+    try std.testing.expect(fallback.light);
+    try std.testing.expect(fallback.rgb == null);
+    try std.testing.expect(monitor.takeQueryRequest(10_000) == null);
+}
+
+test "theme monitor consumes OSC 11 long after query timeout without forwarding" {
+    var monitor = Monitor{};
+    monitor.start();
+    for (dark_response) |byte| _ = monitor.feed(byte, 0);
+    try beginBackgroundSampleForTest(&monitor, 0);
+
+    monitor.poll(background_response_timeout_ms + 2);
+    try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+
+    // Far past any former late-ownership window; still must not forward.
+    const late_ms = background_response_timeout_ms * 5;
+    for ("\x1b]11;rgb:0000/0000/0000\x07") |byte| {
+        try std.testing.expect(switch (monitor.feed(byte, late_ms)) {
+            .pending, .consumed => true,
+            .forward, .clipboard_packet, .clipboard_mode => false,
+        });
+    }
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+}
+
+test "theme monitor forwards a timed out partial candidate exactly once" {
+    var monitor = Monitor{};
+    monitor.start();
+    for ("\x1b[") |byte| _ = monitor.feed(byte, 0);
+    try std.testing.expect(monitor.hasPendingInput());
+
+    monitor.poll(response_idle_timeout_ms);
+    var forwarded: [2]u8 = undefined;
+    for (&forwarded) |*byte| {
+        byte.* = monitor.takeDeferredByte().?;
+        try std.testing.expect(monitor.hasPendingInput());
+        try std.testing.expect(monitor.consumeDeferredInputDispatch());
+    }
+    try std.testing.expectEqualStrings("\x1b[", &forwarded);
+    try std.testing.expect(monitor.takeDeferredByte() == null);
+    try std.testing.expect(!monitor.hasPendingInput());
+}
+
+test "theme monitor separates user escape from an adjacent terminal response" {
+    var monitor = Monitor{};
+    monitor.start();
+    for (dark_response) |byte| _ = monitor.feed(byte, 0);
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(0).?);
+
+    try std.testing.expect(monitor.feed(0x1b, 1) == .pending);
+    const forwarded = monitor.feed(response_fence[0], 1).forward;
+    try std.testing.expectEqualStrings("\x1b", forwarded.slice());
+    for (response_fence[1..]) |byte| _ = monitor.feed(byte, 1);
+
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(2).?);
+}
+
+test "theme monitor forwards malformed primary device attributes" {
+    var monitor = Monitor{};
+    monitor.start();
+
+    var forwarded: [5]u8 = undefined;
+    var forwarded_len: usize = 0;
+    for ("\x1b[?;c") |byte| switch (monitor.feed(byte, 0)) {
+        .forward => |bytes| {
+            @memcpy(forwarded[forwarded_len..][0..bytes.len], bytes.slice());
+            forwarded_len += bytes.len;
+        },
+        .pending => {},
+        .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
+    };
+
+    try std.testing.expectEqualStrings("\x1b[?;c", forwarded[0..forwarded_len]);
+}
+
+test "theme monitor discards incomplete OSC 11 on idle timeout with one trace" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "theme-osc11-idle.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "theme");
+
+    var monitor = Monitor{};
+    monitor.start();
+    const incomplete = "\x1b]11;rgb:ffff";
+    for (incomplete) |byte| _ = monitor.feed(byte, 0);
+
+    monitor.poll(response_idle_timeout_ms);
+    try std.testing.expect(monitor.takeDeferredByte() == null);
+    try std.testing.expectEqual(@as(u8, 0), monitor.candidate_len);
+
+    debug_trace.shutdown();
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    const needle = try alloc.print(
+        "theme osc11 candidate dropped bytes={d} reason=osc11_idle_timeout",
+        .{incomplete.len},
+    );
+    defer alloc.free(needle);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, needle));
+    try std.testing.expect(std.mem.find(u8, trace, "ffff") == null);
+}
+
+test "theme monitor idle discard does not swallow CSI partials" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "theme-csi-idle.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "theme");
+
+    var monitor = Monitor{};
+    monitor.start();
+    for ("\x1b[") |byte| _ = monitor.feed(byte, 0);
+    monitor.poll(response_idle_timeout_ms);
+
+    try std.testing.expect(monitor.takeDeferredByte() != null);
+    _ = monitor.consumeDeferredInputDispatch();
+    try std.testing.expect(monitor.takeDeferredByte() != null);
+    _ = monitor.consumeDeferredInputDispatch();
+
+    debug_trace.shutdown();
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "osc11_idle_timeout") == null);
+}
+
+fn readTraceFileForTest(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
+    defer file.close(io_mod.getIo());
+    return try io_mod.readFileToEnd(alloc, &file, 8192);
+}
+
+test "theme monitor coalesces a notification during a background sample" {
+    var monitor = Monitor{};
+    monitor.start();
+    for (dark_response) |byte| _ = monitor.feed(byte, 0);
+    try beginBackgroundSampleForTest(&monitor, 0);
+
+    for (light_response) |byte| _ = monitor.feed(byte, 3);
+    try std.testing.expect(monitor.takeQueryRequest(3) == null);
+
+    for ("\x1b]11;rgb:0000/0000/0000\x07") |byte| _ = monitor.feed(byte, 4);
+    for (response_fence) |byte| _ = monitor.feed(byte, 5);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+
+    try beginBackgroundSampleForTest(&monitor, 6);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x07") |byte| _ = monitor.feed(byte, 9);
+    for (response_fence) |byte| _ = monitor.feed(byte, 10);
+    try std.testing.expect(monitor.takeSettledUpdate().?.light);
+}
+
+test "theme monitor remains idle without a theme notification" {
+    var monitor = Monitor{};
+    monitor.start();
+
+    try std.testing.expect(monitor.takeQueryRequest(0) == null);
+    try std.testing.expect(monitor.takeQueryRequest(1000) == null);
+    try std.testing.expect(monitor.takeQueryRequest(60_000) == null);
+}
+
+test "theme monitor forwards a full malformed OSC candidate without dropping its next byte" {
+    var monitor = Monitor{};
+    monitor.start();
+    for (dark_response) |byte| _ = monitor.feed(byte, 0);
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(0).?);
+
+    var candidate: [max_candidate_bytes]u8 = undefined;
+    @memcpy(candidate[0..osc11_prefix.len], osc11_prefix);
+    @memset(candidate[osc11_prefix.len..], 'x');
+    for (candidate) |byte| {
+        try std.testing.expect(switch (monitor.feed(byte, 1)) {
+            .pending => true,
+            .consumed, .forward, .clipboard_packet, .clipboard_mode => false,
+        });
+    }
+
+    const forwarded = switch (monitor.feed('y', 1)) {
+        .forward => |bytes| bytes,
+        .pending, .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
+    };
+    try std.testing.expectEqual(@as(usize, max_candidate_bytes + 1), forwarded.slice().len);
+    try std.testing.expectEqual(@as(u8, 'y'), forwarded.slice()[max_candidate_bytes]);
+}
+
+test "theme monitor rearms notifications once per interval after startup" {
+    var monitor = Monitor{};
+    try std.testing.expect(!monitor.takeRearmRequest(0));
+
+    monitor.start();
+    // Startup has just turned notifications on, so the first check only
+    // schedules the next rearm.
+    try std.testing.expect(!monitor.takeRearmRequest(1_000));
+    try std.testing.expect(!monitor.takeRearmRequest(1_000 + mode_rearm.interval_ms - 1));
+    try std.testing.expect(monitor.takeRearmRequest(1_000 + mode_rearm.interval_ms));
+    try std.testing.expect(!monitor.takeRearmRequest(1_000 + mode_rearm.interval_ms + 1));
+}
+
+test "theme monitor rearms at once on request" {
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expect(!monitor.takeRearmRequest(0));
+
+    monitor.requestRearm();
+    try std.testing.expect(monitor.takeRearmRequest(1));
+    try std.testing.expect(!monitor.takeRearmRequest(2));
+    try std.testing.expect(monitor.takeRearmRequest(1 + mode_rearm.interval_ms));
+}
+
+test "theme monitor waits for a running theme refresh before it rearms" {
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.requestRearm();
+
+    for (light_response) |byte| _ = monitor.feed(byte, 0);
+    try std.testing.expect(!monitor.takeRearmRequest(0));
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(0).?);
+    try std.testing.expect(!monitor.takeRearmRequest(1));
+
+    monitor.poll(background_response_timeout_ms);
+    try std.testing.expect(monitor.takeSettledUpdate().?.light);
+    try std.testing.expect(monitor.takeRearmRequest(background_response_timeout_ms));
+}
+
+test "theme monitor settles a rearm answer for an unchanged theme" {
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.requestRearm();
+    try std.testing.expect(monitor.takeRearmRequest(0));
+
+    // The color scheme answer starts the same fenced background sample as a
+    // notification, and settles to the terminal's current colors.
+    for (dark_response) |byte| _ = monitor.feed(byte, 1);
+    try beginBackgroundSampleForTest(&monitor, 1);
+    for ("\x1b]11;rgb:1c1c/1c1c/1c1c\x1b\\") |byte| _ = monitor.feed(byte, 4);
+    for (response_fence) |byte| _ = monitor.feed(byte, 5);
+
+    const update = monitor.takeSettledUpdate().?;
+    try std.testing.expect(!update.light);
+    try std.testing.expectEqual(@as(u8, 0x1c), update.rgb.?.r);
+    try std.testing.expect(monitor.takeQueryRequest(6) == null);
+}
+
+test "theme monitor hands clipboard replies to the clipboard reader" {
+    var monitor = Monitor{};
+    monitor.start();
+
+    const packet_prefix = "\x1b]5522;";
+    for (packet_prefix[0 .. packet_prefix.len - 1]) |byte| {
+        try std.testing.expect(monitor.feed(byte, 0) == .pending);
+    }
+    try std.testing.expect(monitor.feed(packet_prefix[packet_prefix.len - 1], 0) == .clipboard_packet);
+    try std.testing.expect(!monitor.hasPendingInput());
+
+    const mode_report = "\x1b[?5522;2$y";
+    for (mode_report[0 .. mode_report.len - 1]) |byte| {
+        try std.testing.expect(monitor.feed(byte, 1) == .pending);
+    }
+    try std.testing.expectEqual(
+        FeedResult{ .clipboard_mode = .supported },
+        monitor.feed(mode_report[mode_report.len - 1], 1),
+    );
+    try std.testing.expect(!monitor.hasPendingInput());
+}
+
+test "theme monitor keeps forwarding OSC 52 and fencing beside clipboard replies" {
+    var monitor = Monitor{};
+    monitor.start();
+    for (dark_response) |byte| _ = monitor.feed(byte, 0);
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(0).?);
+
+    for ("\x1b[?5522;0$y") |byte| _ = monitor.feed(byte, 1);
+    for (response_fence) |byte| _ = monitor.feed(byte, 2);
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(3).?);
+
+    const osc52 = "\x1b]52;c;dGV4dA==\x07";
+    var forwarded: [osc52.len]u8 = undefined;
+    var forwarded_len: usize = 0;
+    for (osc52) |byte| switch (monitor.feed(byte, 4)) {
+        .forward => |bytes| {
+            @memcpy(forwarded[forwarded_len..][0..bytes.len], bytes.slice());
+            forwarded_len += bytes.len;
+        },
+        .pending => {},
+        .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
+    };
+    try std.testing.expectEqualStrings(osc52, forwarded[0..forwarded_len]);
+}
+
+test "theme monitor holds a stalled clipboard reply start, then drops it" {
+    var monitor = Monitor{};
+    monitor.start();
+
+    // Past the short reply timeout the start is still held, not typed, and
+    // its late rest completes the packet.
+    for ("\x1b]55") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
+    monitor.poll(response_idle_timeout_ms + 1);
+    try std.testing.expect(monitor.hasPendingInput());
+    try std.testing.expect(monitor.takeDeferredByte() == null);
+    for ("22") |byte| try std.testing.expect(monitor.feed(byte, 500) == .pending);
+    try std.testing.expect(monitor.feed(';', 500) == .clipboard_packet);
+    try std.testing.expect(!monitor.takeDroppedClipboardStart());
+
+    // A start that stalls for the whole packet timeout is dropped, not typed.
+    for ("\x1b[?55") |byte| try std.testing.expect(monitor.feed(byte, 1000) == .pending);
+    monitor.poll(1000 + clipboard_protocol.packet_idle_timeout_ms - 1);
+    try std.testing.expect(monitor.hasPendingInput());
+    monitor.poll(1000 + clipboard_protocol.packet_idle_timeout_ms);
+    try std.testing.expect(!monitor.hasPendingInput());
+    try std.testing.expect(monitor.takeDeferredByte() == null);
+    try std.testing.expect(monitor.takeDroppedClipboardStart());
+    try std.testing.expect(!monitor.takeDroppedClipboardStart());
+}
+
+test "theme monitor drops a broken clipboard reply start and reads the next byte" {
+    var monitor = Monitor{};
+    monitor.start();
+    for ("\x1b]55") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
+    const forwarded = switch (monitor.feed('a', 1)) {
+        .forward => |bytes| bytes,
+        .pending, .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
+    };
+    try std.testing.expectEqualStrings("a", forwarded.slice());
+    try std.testing.expect(!monitor.hasPendingInput());
+
+    for ("\x1b[?5522;2$") |byte| try std.testing.expect(monitor.feed(byte, 2) == .pending);
+    try std.testing.expect(monitor.feed(0x1b, 3) == .pending);
+    try std.testing.expectEqual(@as(u8, 1), monitor.candidate_len);
+}
+
+test "theme monitor types a short start that may be a key when no clipboard request is open" {
+    const starts = [_][]const u8{ "\x1b", "\x1b]", "\x1b]5", "\x1b[?", "\x1b[?5" };
+    for (starts) |start| {
+        var monitor = Monitor{};
+        monitor.start();
+        for (start) |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
+        monitor.poll(response_idle_timeout_ms);
+        try std.testing.expect(!monitor.takeDroppedClipboardStart());
+        var typed: usize = 0;
+        while (monitor.takeDeferredByte()) |_| {
+            typed += 1;
+            try std.testing.expect(monitor.consumeDeferredInputDispatch());
+        }
+        try std.testing.expectEqual(start.len, typed);
+    }
+}
+
+test "theme monitor passes an Escape key right before a clipboard reply on once" {
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expect(monitor.feed(0x1b, 0) == .pending);
+    // The reply's ESC comes before the key's timeout: one ESC goes on as the
+    // key, and the other starts the reply.
+    const forwarded = switch (monitor.feed(0x1b, 10)) {
+        .forward => |bytes| bytes,
+        .pending, .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
+    };
+    try std.testing.expectEqualStrings("\x1b", forwarded.slice());
+    for ("]5522") |byte| try std.testing.expect(monitor.feed(byte, 10) == .pending);
+    try std.testing.expect(monitor.feed(';', 10) == .clipboard_packet);
+}
+
+test "theme monitor holds clipboard reply starts but ESC and ESC [ while a request is open" {
+    const held = [_][]const u8{ "\x1b]", "\x1b]5", "\x1b[?", "\x1b[?5" };
+    for (held) |start| {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.expectClipboardReply(true);
+        for (start) |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
+        monitor.poll(response_idle_timeout_ms + 1);
+        try std.testing.expect(monitor.hasPendingInput());
+        monitor.poll(clipboard_protocol.packet_idle_timeout_ms);
+        try std.testing.expect(!monitor.hasPendingInput());
+        try std.testing.expect(monitor.takeDeferredByte() == null);
+        try std.testing.expect(monitor.takeDroppedClipboardStart());
+    }
+
+    // These start the Escape and arrow keys, so they are typed as before.
+    const keys = [_][]const u8{ "\x1b", "\x1b[" };
+    for (keys) |start| {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.expectClipboardReply(true);
+        for (start) |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
+        monitor.poll(response_idle_timeout_ms);
+        try std.testing.expect(!monitor.takeDroppedClipboardStart());
+        var typed: usize = 0;
+        while (monitor.takeDeferredByte()) |_| {
+            typed += 1;
+            try std.testing.expect(monitor.consumeDeferredInputDispatch());
+        }
+        try std.testing.expectEqual(start.len, typed);
+    }
+}
+
+test "theme monitor still reads device attributes while a clipboard request is open" {
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.expectClipboardReply(true);
+    for ("\x1b[?") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
+    monitor.poll(500);
+    try std.testing.expect(monitor.hasPendingInput());
+    const rest = "62;22;52c";
+    for (rest[0 .. rest.len - 1]) |byte| try std.testing.expect(monitor.feed(byte, 500) == .pending);
+    try std.testing.expect(monitor.feed(rest[rest.len - 1], 500) == .consumed);
+    try std.testing.expect(!monitor.takeDroppedClipboardStart());
+}

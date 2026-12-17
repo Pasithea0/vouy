@@ -1,0 +1,680 @@
+const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
+const stream_provider = @import("../core/agent/stream_provider.zig");
+const io_mod = @import("../core/shared/io.zig");
+const secret = @import("../core/auth/secret.zig");
+const gateway_client = @import("client.zig");
+const woozlit_protocol = @import("woozlit_protocol.zig");
+const woozlit_model_policy = @import("woozlit_model_policy.zig");
+const woozlit_failure_diagnostics = @import("woozlit_failure_diagnostics.zig");
+const chat_completions_protocol = @import("chat_completions_protocol.zig");
+
+const Allocator = std.mem.Allocator;
+const max_error_body_bytes = 1024 * 1024;
+const cooperative_pulse_interval_ms = 50;
+
+pub const Transport = struct {
+    context: ?*anyopaque,
+    open_fn: *const fn (?*anyopaque, []const u8, []const u8, []const u8, []const u8) anyerror!i32,
+    status_fn: *const fn (?*anyopaque, i32, *u16) i32,
+    next_fn: *const fn (?*anyopaque, i32, []u8) i32,
+    close_fn: *const fn (?*anyopaque, i32) void,
+    // Optional logical-completion signal, independent of HTTP EOF or close.
+    consumed_fn: ?*const fn (?*anyopaque, i32) void = null,
+    // Optional: an opened response's Retry-After in whole seconds, or -1 when
+    // it has none. Read once its status is ready; a host without it leaves
+    // waits on vouy's own backoff.
+    retry_after_fn: ?*const fn (?*anyopaque, i32) i32 = null,
+
+    fn open(self: Transport, method: []const u8, url: []const u8, headers: []const u8, body: []const u8) !i32 {
+        return self.open_fn(self.context, method, url, headers, body);
+    }
+
+    fn status(self: Transport, handle: i32, status_out: *u16) i32 {
+        return self.status_fn(self.context, handle, status_out);
+    }
+
+    fn next(self: Transport, handle: i32, out: []u8) i32 {
+        return self.next_fn(self.context, handle, out);
+    }
+
+    pub fn close(self: Transport, handle: i32) void {
+        self.close_fn(self.context, handle);
+    }
+
+    fn consumed(self: Transport, handle: i32) void {
+        if (self.consumed_fn) |notify| notify(self.context, handle);
+    }
+};
+
+/// The HTTP status a host reported, or null when `code` is outside 100 to 599.
+/// A host can report any `u16`, and `std.http.Status` cannot hold most of them.
+pub fn httpStatus(code: u16) ?std.http.Status {
+    if (code < 100 or code > 599) return null;
+    return @fromBackingInt(@intCast(code));
+}
+
+pub const ProviderContext = struct {
+    build_fn: *const fn (Allocator, stream_provider.RequestData) anyerror![]u8,
+    endpoint: Endpoint,
+    transport: Transport,
+};
+
+pub const Endpoint = union(enum) {
+    fixed: []const u8,
+    resolve: *const fn () []const u8,
+
+    fn url(self: Endpoint) []const u8 {
+        return switch (self) {
+            .fixed => |fixed| fixed,
+            .resolve => |resolve| resolve(),
+        };
+    }
+};
+
+pub fn provider(context: *ProviderContext) stream_provider.Provider {
+    return .{
+        .context = context,
+        .stream_fn = stream,
+        .build_request_fn = buildRequest,
+        .project_replay_fn = woozlit_protocol.selectReplayParts,
+        // The host writes no compaction block, but its replies bind their
+        // reasoning as the native Gateway's do.
+        .binds_reasoning_fn = woozlit_model_policy.bindsReasoningAnyForm,
+        .from_openai_or_anthropic_fn = woozlit_model_policy.fromOpenAIOrAnthropic,
+        // The host sends the native Gateway's request body, so a GPT-6 turn
+        // keeps the session's first effort and names a change as an update.
+        .effort_updates_fn = woozlit_model_policy.effortUpdates,
+    };
+}
+
+pub fn initContext(
+    build_fn: *const fn (Allocator, stream_provider.RequestData) anyerror![]u8,
+    endpoint: Endpoint,
+    transport: Transport,
+) ProviderContext {
+    return .{ .build_fn = build_fn, .endpoint = endpoint, .transport = transport };
+}
+
+fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
+    if (deadlineExpired(request.deadline)) return error.Timeout;
+    const context: *ProviderContext = @ptrCast(@alignCast(raw.?));
+    const transport = context.transport;
+    const payload = request.prepared_request_body orelse
+        try context.build_fn(alloc, request.data());
+    defer if (request.prepared_request_body == null) alloc.free(payload);
+    const auth = if (request.credential.secret()) |credential|
+        try secret.allocPrint(alloc, "Bearer {s}", .{credential})
+    else
+        null;
+    defer if (auth) |value| secret.zeroAndFree(alloc, value);
+
+    var headers: std.ArrayList(std.http.Header) = .empty;
+    defer headers.deinit(alloc);
+    try headers.appendSlice(alloc, &.{
+        .{ .name = "content-type", .value = "application/json" },
+        .{ .name = "HTTP-Referer", .value = "https://github.com/woozlit/vouy" },
+        .{ .name = "X-Title", .value = "vouy" },
+        .{ .name = "ai-gateway-protocol-version", .value = "0.0.1" },
+        .{ .name = "ai-language-model-specification-version", .value = "4" },
+        .{ .name = "ai-language-model-id", .value = request.model },
+        .{ .name = "ai-language-model-streaming", .value = "true" },
+    });
+    if (auth) |value| try headers.append(alloc, .{ .name = "authorization", .value = value });
+    if (request.credential.tenant()) |team| if (team.len > 0) try headers.append(alloc, .{ .name = "x-woozlit-ai-gateway-team", .value = team });
+    if (request.session_id) |session_id| if (session_id.len > 0) try headers.appendSlice(alloc, &.{
+        .{ .name = "x-session-id", .value = session_id },
+        .{ .name = "x-session-affinity", .value = session_id },
+    });
+    var trace_headers: [gateway_client.agent_trace_headers_max]std.http.Header = undefined;
+    try headers.appendSlice(alloc, gateway_client.agentTraceHeaders(&trace_headers, request.session_id, request.agent_trace));
+
+    const opened = try openPost(alloc, transport, request, context.endpoint.url(), headers.items, payload);
+    defer transport.close(opened.handle);
+    if (opened.status != .ok) {
+        const body = try readErrorBody(alloc, transport, opened.handle, request);
+        // Gateway reports the last provider it tried, so a provider's size
+        // rejection can arrive as a 400 from a later fallback. A 429 whose
+        // body names a used-up quota is not a rate limit a wait outlives.
+        const kind = gateway_client.httpFailureKind(alloc, stream_provider.FailureKind.fromHttpStatus(opened.status), body);
+        const size_rejected = kind == .invalid_request and woozlit_failure_diagnostics.providerRejectedRequestSize(alloc, body);
+        return .{ .failed = .{
+            .kind = if (size_rejected) .request_too_large else kind,
+            .http_status = opened.status,
+            .detail = try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret()),
+            .retry_after_seconds = opened.retry_after_seconds,
+            .ownership = .owned,
+        } };
+    }
+
+    var reader: HostStreamReader = undefined;
+    reader.init(
+        transport,
+        opened.handle,
+        request.cancel_flag,
+        request.deadline,
+        request.cooperative_pulse,
+    );
+    defer reader.deinit();
+    var events = request.events;
+    const completion = gateway_client.consumeGatewaySseStream(
+        alloc,
+        &reader.interface,
+        &events,
+        stream_provider.EventSink.onContentChunk,
+        stream_provider.EventSink.onToolStart,
+        stream_provider.EventSink.onReasoningChunk,
+        stream_provider.EventSink.onReasoningStart,
+        stream_provider.EventSink.onProviderToolResult,
+        request.cancel_flag,
+        request.content_capture_limit,
+        .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
+        request.credential.secret(),
+    ) catch |err| switch (err) {
+        error.ReadFailed => return readFailure(&reader, request.cancel_flag),
+        else => return err,
+    };
+    var completed: stream_provider.Result = .{ .completed = .{
+        .completion = completion,
+        .ownership = .owned,
+    } };
+    // An error event can quote the key this request sent, as an error body
+    // can. A host-managed request carries no key here; the host masks its own.
+    chat_completions_protocol.redactCompletionFailureDetail(alloc, &completed.completed.completion, request.credential.secret()) catch |err| {
+        completed.deinit(alloc);
+        return err;
+    };
+    signalConsumed(transport, opened.handle, request, completed.completed.completion);
+    return completed;
+}
+
+pub const OpenedPost = struct {
+    handle: i32,
+    status: std.http.Status,
+    retry_after_seconds: ?u64 = null,
+};
+
+/// Admits the request, sends one POST through the host and waits for its HTTP
+/// status. On success the caller owns `handle` and must close it with
+/// `transport.close`; on error the handle is already closed. Headers reach the
+/// host as a JSON list of `{name, value}` objects.
+pub fn openPost(
+    alloc: Allocator,
+    transport: Transport,
+    request: stream_provider.ModelRequest,
+    endpoint: []const u8,
+    headers: []const std.http.Header,
+    payload: []const u8,
+) !OpenedPost {
+    // The headers hold the request's `authorization`.
+    var wiping: secret.Wiping = .init(alloc);
+    var headers_json: std.Io.Writer.Allocating = .init(wiping.allocator());
+    defer headers_json.deinit();
+    try text_utils.writeJsonCompact(headers, &headers_json.writer);
+
+    try refuseOnceCancelled(request.cancel_flag, request.cooperative_pulse);
+    try request.admission.admit();
+    request.delivery.markPossiblySent();
+    const handle = try transport.open("POST", endpoint, headers_json.writer.buffered(), payload);
+    if (handle < 0) return error.HostStreamFailed;
+    errdefer transport.close(handle);
+
+    var status_code: u16 = 0;
+    while (true) {
+        if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (deadlineExpired(request.deadline)) return error.Timeout;
+        const status_result = transport.status(handle, &status_code);
+        if (status_result == 1) break;
+        if (status_result == -2) return error.Cancelled;
+        if (status_result < 0) return error.HostStreamFailed;
+        try pulse(request.cooperative_pulse);
+    }
+    const http_status = httpStatus(status_code) orelse return error.HostStreamFailed;
+    const retry_after: ?u64 = if (transport.retry_after_fn) |read| blk: {
+        const seconds = read(transport.context, handle);
+        break :blk if (seconds < 0) null else @intCast(seconds);
+    } else null;
+    return .{ .handle = handle, .status = http_status, .retry_after_seconds = retry_after };
+}
+
+pub const GetResponse = struct {
+    status: std.http.Status,
+    /// Owned by the caller.
+    body: []u8,
+};
+
+/// Sends one GET through the host and reads its whole body, up to
+/// `max_body_bytes`. A body over the limit fails with `error.ResponseTooLarge`,
+/// so a caller can tell a size cap from a failed stream. Checks `cancel_flag`
+/// and `deadline` before every host call, and pulses while the host has nothing
+/// ready, so a single-threaded runtime keeps serving input meanwhile. Headers
+/// reach the host as a JSON list of `{name, value}` objects. The handle is
+/// closed before returning.
+pub fn getBounded(
+    alloc: Allocator,
+    transport: Transport,
+    url: []const u8,
+    headers: []const std.http.Header,
+    max_body_bytes: usize,
+    cancel_flag: *std.atomic.Value(bool),
+    deadline: ?std.Io.Clock.Timestamp,
+    cooperative_pulse: ?stream_provider.CooperativePulse,
+) !GetResponse {
+    // The headers hold the request's `authorization`.
+    var wiping: secret.Wiping = .init(alloc);
+    var headers_json: std.Io.Writer.Allocating = .init(wiping.allocator());
+    defer headers_json.deinit();
+    try text_utils.writeJsonCompact(headers, &headers_json.writer);
+
+    try refuseOnceCancelled(cancel_flag, cooperative_pulse);
+    const handle = try transport.open("GET", url, headers_json.writer.buffered(), "");
+    if (handle < 0) return error.HostStreamFailed;
+    defer transport.close(handle);
+
+    var status_code: u16 = 0;
+    while (true) {
+        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (deadlineExpired(deadline)) return error.Timeout;
+        const status_result = transport.status(handle, &status_code);
+        if (status_result == 1) break;
+        if (status_result == -2) return error.Cancelled;
+        if (status_result < 0) return error.HostStreamFailed;
+        try pulse(cooperative_pulse);
+    }
+    const http_status = httpStatus(status_code) orelse return error.HostStreamFailed;
+    const body = try readBoundedBody(alloc, transport, handle, max_body_bytes, cancel_flag, deadline, cooperative_pulse);
+    return .{ .status = http_status, .body = body };
+}
+
+/// Reads a non-success response body, bounded. The caller owns the bytes.
+pub fn readErrorBody(
+    alloc: Allocator,
+    transport: Transport,
+    handle: i32,
+    request: stream_provider.ModelRequest,
+) ![]u8 {
+    return readBody(alloc, transport, handle, max_error_body_bytes, request.cancel_flag, request.deadline, request.cooperative_pulse);
+}
+
+/// The failure for a request the provider refused, from the `body` that
+/// `readErrorBody` read, which this takes over. The body can quote the
+/// credential the request sent, so the detail masks it as the direct paths'
+/// details do, and the raw body goes back wiped. The result owns the detail.
+pub fn refusedFailure(alloc: Allocator, opened: OpenedPost, request: stream_provider.ModelRequest, body: []u8) Allocator.Error!stream_provider.Result {
+    const kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(opened.status), body);
+    return .{ .failed = .{
+        .kind = kind,
+        .http_status = opened.status,
+        .detail = try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret()),
+        .retry_after_seconds = opened.retry_after_seconds,
+        .ownership = .owned,
+    } };
+}
+
+/// Streams that end on an error event quoting `SECRET_MARK`, plain and as a
+/// JSON escape that only the parse decodes.
+const test_quoting_error_streams = [_][]const u8{
+    "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK\"}}\n\n" ++ test_error_finish,
+    "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK\"}}\n\n" ++ test_error_finish,
+};
+const test_error_finish = "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"error\",\"raw\":\"provider_error\"}}\n\ndata: [DONE]\n\n";
+
+fn refuseTestBuild(_: Allocator, _: stream_provider.RequestData) ![]u8 {
+    return error.UnexpectedRequest;
+}
+
+/// The Gateway client's cut of a failure detail (`client.zig`
+/// `provider_failure_detail_max_bytes`); the tests below check that it stays.
+const test_gateway_detail_cut = 600;
+const test_cut_key = "SECRET_MARK_0123456789";
+
+/// The detail of a completed reply whose error event's message is `message`,
+/// from a request that sent `test_cut_key`. The caller frees it.
+fn testCompletedDetail(alloc: Allocator, message: []const u8) ![]u8 {
+    const wire = try alloc.print("data: {{\"type\":\"error\",\"error\":{{\"code\":\"invalid_api_key\",\"message\":\"{s}\"}}}}\n\n{s}", .{ message, test_error_finish });
+    defer alloc.free(wire);
+    var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 200, .body = wire }} };
+    defer fake.deinit();
+    var context = initContext(refuseTestBuild, .{ .fixed = "https://example.invalid" }, fake.transport());
+    var result = try stream(&context, alloc, fake.request(.{ .direct = .{ .secret_bytes = test_cut_key, .source = .ai_gateway_api_key } }));
+    defer result.deinit(alloc);
+    return alloc.dupe(u8, result.completed.completion.provider_failure_detail.?);
+}
+
+pub const ReadFailure = error{ Timeout, Cancelled, HostStreamFailed };
+
+/// Names why a `HostStreamReader` stopped with `error.ReadFailed`.
+pub fn readFailure(reader: *const HostStreamReader, cancel_flag: *std.atomic.Value(bool)) ReadFailure {
+    if (reader.timed_out) return error.Timeout;
+    if (cancel_flag.load(.seq_cst) or reader.aborted) return error.Cancelled;
+    return error.HostStreamFailed;
+}
+
+/// Tells the host a response was consumed in full, once the completion is valid
+/// and uncancelled, so it may release the response before the stream closes.
+pub fn signalConsumed(
+    transport: Transport,
+    handle: i32,
+    request: stream_provider.ModelRequest,
+    completion: @import("../core/shared/types.zig").ModelCompletion,
+) void {
+    const types = @import("../core/shared/types.zig");
+    if (transport.consumed_fn != null and
+        !request.cancel_flag.load(.seq_cst) and
+        types.classifyProviderCompletion(completion) == .completed and
+        types.authoritativeToolAdmission(completion) == .admitted and
+        completion.provider_failure_cause == null)
+    {
+        transport.consumed(handle);
+    }
+}
+
+fn buildRequest(
+    raw: ?*anyopaque,
+    alloc: Allocator,
+    request: stream_provider.RequestData,
+) anyerror![]u8 {
+    const context: *ProviderContext = @ptrCast(@alignCast(raw.?));
+    return context.build_fn(alloc, request);
+}
+
+/// The check every request through the host makes before it opens, so no
+/// request leaves after a cancel the pulse learns of, as `net_proxy.open`
+/// holds every request once a close saved the turns
+/// (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+fn refuseOnceCancelled(cancel_flag: *std.atomic.Value(bool), cooperative_pulse: ?stream_provider.CooperativePulse) !void {
+    if (try stream_provider.cancelledAfterPulse(cancel_flag, cooperative_pulse)) return error.Cancelled;
+}
+
+fn pulse(value: ?stream_provider.CooperativePulse) !void {
+    if (value) |callback| try callback.pulse();
+}
+
+pub fn deadlineExpired(deadline: ?std.Io.Clock.Timestamp) bool {
+    const value = deadline orelse return false;
+    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    return !std.Io.Clock.Timestamp.compare(now, .lt, value);
+}
+
+/// Reads a response body whole, failing once it exceeds `max_bytes`. The
+/// caller owns the bytes.
+fn readBody(
+    alloc: Allocator,
+    transport: Transport,
+    handle: i32,
+    max_bytes: usize,
+    cancel_flag: *std.atomic.Value(bool),
+    deadline: ?std.Io.Clock.Timestamp,
+    cooperative_pulse: ?stream_provider.CooperativePulse,
+) ![]u8 {
+    return readBoundedBody(alloc, transport, handle, max_bytes, cancel_flag, deadline, cooperative_pulse) catch |err| switch (err) {
+        error.ResponseTooLarge => error.HostStreamFailed,
+        else => |other| other,
+    };
+}
+
+/// `readBody`, but a body over `max_bytes` fails with `error.ResponseTooLarge`.
+fn readBoundedBody(
+    alloc: Allocator,
+    transport: Transport,
+    handle: i32,
+    max_bytes: usize,
+    cancel_flag: *std.atomic.Value(bool),
+    deadline: ?std.Io.Clock.Timestamp,
+    cooperative_pulse: ?stream_provider.CooperativePulse,
+) ![]u8 {
+    // A refusal's body can quote the key; each block it grows out of, and a
+    // partial body on an error, goes back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    const wiped = wiping.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(wiped);
+    var chunk: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &chunk);
+    while (true) {
+        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (deadlineExpired(deadline)) return error.Timeout;
+        const count = transport.next(handle, &chunk);
+        if (count == -3) {
+            try pulse(cooperative_pulse);
+            continue;
+        }
+        if (count == -2) return error.Cancelled;
+        if (count < 0) return error.HostStreamFailed;
+        if (count == 0) break;
+        const len: usize = @intCast(count);
+        if (len > max_bytes - out.items.len) return error.ResponseTooLarge;
+        try out.appendSlice(wiped, chunk[0..len]);
+    }
+    return out.toOwnedSlice(wiped);
+}
+
+/// Adapts one open host response into a `std.Io.Reader` that honors the
+/// request's cancellation, deadline and cooperative pulses.
+pub const HostStreamReader = struct {
+    transport: Transport = undefined,
+    handle: i32 = -1,
+    cancel_flag: *std.atomic.Value(bool) = undefined,
+    deadline: ?std.Io.Clock.Timestamp = null,
+    cooperative_pulse: ?stream_provider.CooperativePulse = null,
+    last_cooperative_pulse: ?std.Io.Clock.Timestamp = null,
+    aborted: bool = false,
+    timed_out: bool = false,
+    buffer: [16 * 1024]u8 = undefined,
+    interface: std.Io.Reader = undefined,
+
+    pub fn init(
+        self: *@This(),
+        transport: Transport,
+        handle: i32,
+        cancel_flag: *std.atomic.Value(bool),
+        deadline: ?std.Io.Clock.Timestamp,
+        cooperative_pulse: ?stream_provider.CooperativePulse,
+    ) void {
+        self.* = .{
+            .transport = transport,
+            .handle = handle,
+            .cancel_flag = cancel_flag,
+            .deadline = deadline,
+            .cooperative_pulse = cooperative_pulse,
+            .last_cooperative_pulse = if (cooperative_pulse != null)
+                std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)
+            else
+                null,
+        };
+        self.interface = .{ .vtable = &.{ .stream = streamReader, .readVec = readVec }, .buffer = &self.buffer, .seek = 0, .end = 0 };
+    }
+
+    /// Wipes the bytes it read: the stream, an error event's too, can quote
+    /// the key the request sent.
+    pub fn deinit(self: *@This()) void {
+        std.crypto.secureZero(u8, &self.buffer);
+    }
+
+    fn readVec(reader: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize {
+        const self: *@This() = @alignCast(@fieldParentPtr("interface", reader));
+        if (self.cancel_flag.load(.seq_cst)) return self.abortRead();
+        for (data) |dest| if (dest.len > 0) return self.readHost(dest);
+        const dest = reader.buffer[reader.end..];
+        if (dest.len == 0) return 0;
+        const count = try self.readHost(dest);
+        reader.end += count;
+        return 0;
+    }
+
+    fn abortRead(self: *@This()) std.Io.Reader.Error {
+        self.aborted = true;
+        return error.ReadFailed;
+    }
+
+    fn abortDeadline(self: *@This()) std.Io.Reader.Error {
+        self.timed_out = true;
+        return error.ReadFailed;
+    }
+
+    fn pulseAt(self: *@This(), now: std.Io.Clock.Timestamp) !void {
+        if (self.cooperative_pulse == null) return;
+        self.last_cooperative_pulse = now;
+        try pulse(self.cooperative_pulse);
+    }
+
+    fn pulseIfDueAt(self: *@This(), now: std.Io.Clock.Timestamp) !void {
+        if (self.cooperative_pulse == null) return;
+        const last_pulse = self.last_cooperative_pulse orelse return;
+        const elapsed_ms = last_pulse.durationTo(now).raw.toMilliseconds();
+        if (elapsed_ms < cooperative_pulse_interval_ms) return;
+        try self.pulseAt(now);
+    }
+
+    fn readHost(self: *@This(), dest: []u8) std.Io.Reader.Error!usize {
+        while (true) {
+            if (self.cancel_flag.load(.seq_cst)) return self.abortRead();
+            if (deadlineExpired(self.deadline)) return self.abortDeadline();
+            if (self.cooperative_pulse != null) {
+                self.pulseIfDueAt(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)) catch return error.ReadFailed;
+            }
+            if (self.cancel_flag.load(.seq_cst)) return self.abortRead();
+            const count = self.transport.next(self.handle, dest);
+            if (count == -3) {
+                if (self.cooperative_pulse != null) {
+                    self.pulseAt(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)) catch return error.ReadFailed;
+                }
+                continue;
+            }
+            if (count == -2) return self.abortRead();
+            if (count < 0) return error.ReadFailed;
+            if (count == 0) return error.EndOfStream;
+            return @intCast(count);
+        }
+    }
+
+    fn streamReader(reader: *std.Io.Reader, writer: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const dest = limit.slice(try writer.writableSliceGreedy(1));
+        var data: [1][]u8 = .{dest};
+        const count = readVec(reader, &data) catch |err| return err;
+        writer.advance(count);
+        return count;
+    }
+};
+
+/// A host whose one response is a 500 with `body`.
+const ErrorBodyTransport = struct {
+    body: []const u8,
+    offset: usize = 0,
+
+    fn transport(self: *ErrorBodyTransport) Transport {
+        return .{ .context = self, .open_fn = open, .status_fn = status, .next_fn = next, .close_fn = close };
+    }
+
+    fn open(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) anyerror!i32 {
+        return 1;
+    }
+
+    fn status(_: ?*anyopaque, _: i32, status_out: *u16) i32 {
+        status_out.* = 500;
+        return 1;
+    }
+
+    fn next(raw: ?*anyopaque, _: i32, out: []u8) i32 {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        const len = @min(out.len, self.body.len - self.offset);
+        if (len == 0) return 0;
+        @memcpy(out[0..len], self.body[self.offset..][0..len]);
+        self.offset += len;
+        return @intCast(len);
+    }
+
+    fn close(_: ?*anyopaque, _: i32) void {}
+};
+
+/// A host that answers one GET as a test scripts it.
+const ScriptedGet = struct {
+    pending_statuses: usize = 0,
+    status_result: i32 = 1,
+    not_ready_reads: usize = 0,
+    chunks: []const []const u8 = &.{},
+    chunk: usize = 0,
+    opens: usize = 0,
+    closes: usize = 0,
+    method: []const u8 = "",
+    headers_buf: [256]u8 = undefined,
+    headers: []const u8 = "",
+    body_len: usize = 0,
+
+    fn transport(self: *ScriptedGet) Transport {
+        return .{ .context = self, .open_fn = open, .status_fn = status, .next_fn = next, .close_fn = close };
+    }
+
+    fn open(raw: ?*anyopaque, method: []const u8, _: []const u8, headers: []const u8, body: []const u8) anyerror!i32 {
+        const self: *ScriptedGet = @ptrCast(@alignCast(raw.?));
+        self.opens += 1;
+        self.method = method;
+        @memcpy(self.headers_buf[0..headers.len], headers);
+        self.headers = self.headers_buf[0..headers.len];
+        self.body_len = body.len;
+        return 7;
+    }
+
+    fn status(raw: ?*anyopaque, _: i32, status_out: *u16) i32 {
+        const self: *ScriptedGet = @ptrCast(@alignCast(raw.?));
+        if (self.pending_statuses > 0) {
+            self.pending_statuses -= 1;
+            return 0;
+        }
+        status_out.* = 200;
+        return self.status_result;
+    }
+
+    fn next(raw: ?*anyopaque, _: i32, out: []u8) i32 {
+        const self: *ScriptedGet = @ptrCast(@alignCast(raw.?));
+        if (self.not_ready_reads > 0) {
+            self.not_ready_reads -= 1;
+            return -3;
+        }
+        if (self.chunk == self.chunks.len) return 0;
+        const bytes = self.chunks[self.chunk];
+        self.chunk += 1;
+        @memcpy(out[0..bytes.len], bytes);
+        return @intCast(bytes.len);
+    }
+
+    fn close(raw: ?*anyopaque, _: i32) void {
+        const self: *ScriptedGet = @ptrCast(@alignCast(raw.?));
+        self.closes += 1;
+    }
+};
+
+/// Counts pulses, and sets `cancel_flag` on pulse number `cancel_at` when a
+/// flag is given.
+const CountingPulse = struct {
+    count: usize = 0,
+    cancel_flag: ?*std.atomic.Value(bool) = null,
+    cancel_at: usize = 1,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *CountingPulse = @ptrCast(@alignCast(raw));
+        self.count += 1;
+        if (self.count != self.cancel_at) return;
+        if (self.cancel_flag) |flag| flag.store(true, .seq_cst);
+    }
+
+    fn callback(self: *CountingPulse) stream_provider.CooperativePulse {
+        return .{ .ctx = self, .run = run };
+    }
+};
+
+/// A pulse whose host loop failed, such as a terminal that hung up.
+const FailingPulse = struct {
+    count: usize = 0,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *FailingPulse = @ptrCast(@alignCast(raw));
+        self.count += 1;
+        return error.TestPulseFailed;
+    }
+
+    fn callback(self: *FailingPulse) stream_provider.CooperativePulse {
+        return .{ .ctx = self, .run = run };
+    }
+};
+
