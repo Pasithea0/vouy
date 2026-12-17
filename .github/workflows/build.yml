@@ -80,6 +80,8 @@ jobs:
         run: |
           import json, os, subprocess, threading
           os.environ["HOME"] = os.environ["USERPROFILE"]
+          os.environ["VOUY_PROVIDER"] = "codex"
+          os.environ["VOUY_MODEL"] = "gpt-5.4"
           p = subprocess.Popen(["app/target/release/vouy-app.exe", "acp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
           timer = threading.Timer(30, p.kill)
           timer.start()
@@ -90,7 +92,7 @@ jobs:
               for line in p.stdout:
                   response = json.loads(line)
                   if response.get("id") == 1:
-                      assert response["result"]["protocolVersion"] == 1
+                      assert response.get("result", {}).get("protocolVersion") == 1, response.get("error")
                       break
               else:
                   raise RuntimeError("No initialize response")
