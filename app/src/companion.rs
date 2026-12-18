@@ -10,27 +10,6 @@ use std::{
 #[derive(IntoElement)]
 pub struct Companion(pub &'static str, pub f32, pub usize);
 
-fn alpha_style(enabled: Option<bool>, style: Option<u64>) -> Option<usize> {
-    if enabled == Some(false) { return None; }
-    Some(style.filter(|n| *n < pip::NAMES.len() as u64).unwrap_or(0) as usize)
-}
-
-pub fn selected() -> Option<usize> {
-    let enabled = crate::db::pref("companion_alpha").and_then(|v| v.as_bool());
-    let style = (enabled != Some(false)).then(|| crate::db::pref("companion_style").and_then(|v| v.as_u64())).flatten();
-    alpha_style(enabled, style)
-}
-
-#[test]
-fn alpha_respects_explicit_opt_out() {
-    for style in [None, Some(0), Some(3), Some(u64::MAX)] {
-        assert_eq!(alpha_style(None, style), alpha_style(Some(true), style));
-        assert_eq!(alpha_style(Some(false), style), None);
-    }
-    assert_eq!(alpha_style(Some(true), Some(3)), Some(3));
-    assert_eq!(alpha_style(Some(true), Some(u64::MAX)), Some(0));
-}
-
 struct Player {
     start: Instant,
     last: Instant,
@@ -257,23 +236,4 @@ impl Render for Player {
             )
             .on_mouse_up_out(MouseButton::Left, cx.listener(|p, _, _, _| p.drag = None))
     }
-}
-
-pub fn greeting(text: String, t: crate::theme::Theme) -> gpui::AnyElement {
-    div()
-        .relative().w(px(248.)).h(px(64.))
-        .child(div().absolute().bottom_0().left_0().size(px(10.)).rounded_full().bg(t.composer))
-        .child(div().absolute().bottom(px(11.)).left(px(12.)).size(px(14.)).rounded_full().bg(t.composer))
-        .child(
-            div()
-                .absolute().top_0().left(px(26.)).max_w(px(222.))
-                .px(px(16.))
-                .py(px(11.))
-                .rounded(px(22.))
-                .bg(t.composer)
-                .text_color(t.text)
-                .text_size(px(14.))
-                .child(text),
-        )
-        .into_any_element()
 }

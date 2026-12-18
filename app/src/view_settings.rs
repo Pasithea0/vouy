@@ -1027,36 +1027,21 @@ impl VouyApp {
             ],
             cx,
         ));
-        let selected = crate::companion::selected();
-        let switch = toggle("enable-companion", selected.is_some(), cx).on_click(cx.listener(move |_,_,_,cx|{
-            let _ = crate::db::set_pref("companion_alpha", serde_json::json!(selected.is_none()));
-            cx.notify();
-        }));
-        let mut rows = vec![self.icon_row("user",tr("Show characters"), Some(tr("Show a companion on new tasks")), Some("Alpha"), switch.into_any_element(), cx).into_any_element()];
+        let mut rows = Vec::new();
         let crew_pets = crate::view_crew::crew_pets_enabled();
         rows.push(self.icon_row("user", tr("Crew pets"), Some(tr("Give each teammate a character")), None,
             toggle("crew-pets", crew_pets, cx).on_click(cx.listener(move |_, _, _, cx| {
                 let _ = crate::db::set_pref("crew_pets", serde_json::json!(!crew_pets));
                 cx.notify();
             })).into_any_element(), cx).into_any_element());
-        if let Some(current) = selected {
+        if crew_pets {
             let glasses=crate::db::pref("companion_glasses").and_then(|v|v.as_bool()).unwrap_or(false);
             rows.push(self.icon_row("round-glasses",tr("Round glasses"),None,None,toggle("glasses",glasses,cx).on_click(cx.listener(move |_,_,_,cx|{
                 let _=crate::db::set_pref("companion_glasses",serde_json::json!(!glasses));
                 cx.notify();
             })).into_any_element(),cx).into_any_element());
-            rows.push(div().py(px(12.)).flex().flex_wrap().gap(px(6.)).children(crate::pip::NAMES.iter().enumerate().map(|(idx,&name)| {
-                div().id(("companion-option",idx)).w(px(66.)).py(px(5.)).flex().flex_col().items_center().rounded(px(10.)).cursor_pointer()
-                    .when(idx == current,|d|d.bg(t.selected)).when(idx != current,|d|d.hover(|s|s.bg(t.hover)))
-                    .child(gpui::img(SharedString::from(format!("companion/happy{idx}.png"))).size(px(54.)))
-                    .child(div().text_size(px(11.)).text_color(t.text).child(name))
-                    .on_click(cx.listener(move|_,_,_,cx|{
-                        let _=crate::db::set_pref("companion_style",serde_json::json!(idx));
-                        cx.notify();
-                    }))
-            })).into_any_element());
         }
-        out.push(self.group("Alpha testing", rows, cx));
+        out.push(self.group("Crew", rows, cx));
         out.push(self.group(
             "Colors",
             vec![self.color_row("accent", "Main color", accent, cx), self.color_row("bg", "Background", bg, cx), self.color_row("text", "Text", text, cx)],
@@ -1816,6 +1801,7 @@ impl VouyApp {
     fn page_about(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
         let changelog: &[(&str, &str)] = &[
+            ("0.1.24", "Characters stay in Crew."),
             ("0.1.23", "Task timing, project menus and faster conversation updates."),
             ("0.1.22", "Meta Muse, provider console shortcuts and clearer API setup."),
             ("0.1.21", "Wrapped messages, compact command output and more reliable task titles."),

@@ -120,10 +120,6 @@ fn avatar_path(idx: usize) -> SharedString {
     SharedString::from(format!("companion/happy{}.png", idx % crate::pip::NAMES.len()))
 }
 
-pub(crate) fn welcome_friend(id: &'static str, size: f32) -> Option<AnyElement> {
-    crate::companion::selected().map(|idx| crate::companion::Companion(id,size,idx).into_any_element())
-}
-
 pub(crate) fn crew_pets_enabled() -> bool {
     crate::db::pref("crew_pets").and_then(|v| v.as_bool()).unwrap_or(true)
 }

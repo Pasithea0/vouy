@@ -1194,7 +1194,7 @@ impl VouyApp {
                         .child(div().text_color(t.text).child(if nickname=="Auto" || nickname=="Effort" || nickname.eq_ignore_ascii_case(&active.name) {active.name.clone()} else {format!("{} · {}",nickname,active.name)})))
                     .child(track)
             });
-            let below = self.is_empty_thread() && !self.crew.open && !self.glide.open && !self.settings_open && !crate::theme::show_task_title() && crate::companion::selected().is_none();
+            let below = self.is_empty_thread() && !self.crew.open && !self.glide.open && !self.settings_open && !crate::theme::show_task_title();
             let panel = div()
                 .w(px(292.))
                 .flex()
@@ -2030,7 +2030,6 @@ impl VouyApp {
     fn render_welcome(&mut self, available: f32, height:f32, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *Theme::get(cx);
         let short=height<620.;
-        let friend=crate::companion::selected().is_some();
         div()
             .id("welcome-scroll")
             .overflow_y_scroll()
@@ -2041,8 +2040,7 @@ impl VouyApp {
             .flex_col()
             .items_center()
             .px(px(28.))
-            .when(friend && !short, |d| d.pb(px(28.)))
-            .when(!friend && !short && !self.projects.is_empty(), |d| d.pt(px(66.)))
+            .when(!short && !self.projects.is_empty(), |d| d.pt(px(66.)))
             .when(self.projects.is_empty(), |d| {
                 d.child(
                     div()
@@ -2052,7 +2050,6 @@ impl VouyApp {
                         .flex_col()
                         .items_center()
                         .gap(px(10.))
-                        .children(crate::view_crew::welcome_friend("first-wave", 146.))
                         .child(div().text_center().text_size(px(36.)).line_height(px(48.)).child(greeting_type(tr("What shall we make?"), t.text)))
                         .child(div().max_w(px(340.)).text_center().text_size(px(14.)).line_height(px(21.)).text_color(t.muted)
                             .child(tr("Open a folder to work on something you love, or start fresh with a new project.")))
@@ -2099,8 +2096,7 @@ impl VouyApp {
                         }
                     })
                 } else { title.clone() };
-                let mut suggestions = self.project_suggestions();
-                if short && friend {suggestions.truncate(2);}
+                let suggestions = self.project_suggestions();
                 let hero_color = if t.canvas.l < 0.5 { gpui::white() } else { gpui::black() };
                 let size = if short || available < 500. { 29. } else if line.chars().count() > 29 { 33. } else { 38. };
                 let hero = div().max_w(gpui::relative(1.)).text_center().text_size(px(size)).line_height(px(size + 12.))
@@ -2112,28 +2108,14 @@ impl VouyApp {
                     .flex()
                     .flex_col()
                     .gap(px(if short {7.} else {13.}))
-                     .children(crate::view_crew::welcome_friend("project-wave", if short {124.} else {156.}).map(|friend| {
-                        let size = if short {124.} else {156.};
-                        let room = available.min(WIDTH - 56.);
-                        let stacked = room < 350.;
-                        let rise = if !show_title {0.} else if stacked {64.} else if short {29.} else {34.};
-                        let offset = if stacked {-124.} else {size * 0.205};
-                        let shift = if show_title && !stacked {(room / 2. - 248. - offset).min(0.)} else {0.};
-                        div().relative().w_full().h(px(size + rise)).flex_none()
-                            .child(div().absolute().bottom_0().left(gpui::relative(0.5)).ml(px(shift - size / 2.)).child(friend))
-                            .when(show_title && self.menu.is_none(), |d| d.child(
-                                div().absolute().top_0().left(gpui::relative(0.5)).ml(px(shift + offset))
-                                    .child(crate::companion::greeting(line,t))
-                            ))
-                    }))
-                    .when(show_title && !friend, |d| d.child(hero))
+                    .when(show_title, |d| d.child(hero))
                     .child(self.render_composer(cx))
                     .when(!suggestions.is_empty(), |d| {
                         d.child(div().flex().flex_col().gap(px(2.)).px(px(4.))
                             .child(div().flex().items_center().justify_between().px(px(12.)).text_size(px(12.)).text_color(t.faint)
                                 .child(spacer())
                                 .child(div().id("more-ideas").cursor_pointer().hover(|s|s.text_color(t.text)).py(px(4.)).child(tr("More ideas"))
-                                    .on_click(cx.listener(move |app,_,_,cx|{app.idea_offset=app.idea_offset.wrapping_add(if short && friend {2} else {3});cx.notify();}))))
+                                    .on_click(cx.listener(move |app,_,_,cx|{app.idea_offset=app.idea_offset.wrapping_add(3);cx.notify();}))))
                             .children(suggestions.into_iter().enumerate().map(|(i, (s,text))| {
                             div()
                                 .id(("greet-sugg", i))
