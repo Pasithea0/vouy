@@ -5,17 +5,59 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-pub const CLIENTS: [(&str, &str); 6] = [
-    ("Claude Code", "claude auth login"),
-    ("Antigravity", "agy login"),
-    ("Codex CLI", "codex login"),
-    ("OpenCode", "opencode auth login"),
-    ("Muse Code", "muse auth set"),
-    ("Grok Build", "grok"),
+pub struct Client {
+    pub name: &'static str,
+    pub binary: &'static str,
+    pub command: &'static str,
+    pub hint: &'static str,
+}
+
+pub const CLIENTS: [Client; 4] = [
+    Client { name: "Claude Code", binary: "claude", command: "claude auth login", hint: "Sign in with the official Claude Code CLI" },
+    Client { name: "Antigravity", binary: "agy", command: "agy login", hint: "Sign in with the official Antigravity CLI" },
+    Client { name: "OpenCode", binary: "opencode", command: "opencode auth login", hint: "Sign in with the official OpenCode CLI" },
+    Client { name: "Muse Code", binary: "muse", command: "muse auth set", hint: "Sign in with the official Muse Code CLI" },
 ];
 
+pub fn resolve_binary(binary: &str) -> Option<std::path::PathBuf> {
+    let candidates = [binary.to_string(), format!("{binary}.exe")];
+    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Some(home) = dirs::home_dir() {
+        for rel in [
+            ".local/bin",
+            ".antigravity/antigravity/bin",
+            ".antigravity/bin",
+            ".npm-global/bin",
+            ".opencode/bin",
+            ".muse/bin",
+        ] {
+            dirs.push(home.join(rel));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(std::path::PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(std::path::PathBuf::from("/usr/local/bin"));
+    }
+    for dir in dirs {
+        for name in &candidates {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+pub fn is_installed(binary: &str) -> bool {
+    resolve_binary(binary).is_some()
+}
+
 pub fn launch(command: &str) -> std::io::Result<()> {
-    if !CLIENTS.iter().any(|(_, c)| *c == command) {
+    if !CLIENTS.iter().any(|c| c.command == command) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     #[cfg(target_os = "macos")]
@@ -196,4 +238,22 @@ fn telegram_owner_only() {
     assert!(incoming(&m, 45, 300).is_none());
     m["chat"]["type"] = json!("group");
     assert!(incoming(&m, 45, 10).is_none());
+}
+
+#[test]
+fn connect_clients_exclude_duplicates() {
+    let names: Vec<&str> = CLIENTS.iter().map(|c| c.name).collect();
+    assert_eq!(names, vec!["Claude Code", "Antigravity", "OpenCode", "Muse Code"]);
+    assert!(!names.contains(&"Codex CLI"));
+    assert!(!names.contains(&"Grok Build"));
+}
+
+#[test]
+fn launch_rejects_unknown_command() {
+    assert!(launch("rm -rf /").is_err());
+}
+
+#[test]
+fn resolve_binary_missing_returns_none() {
+    assert!(resolve_binary("__vouy_nonexistent_cli_binary__").is_none());
 }
