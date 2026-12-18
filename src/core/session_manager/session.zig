@@ -693,7 +693,8 @@ pub const Session = struct {
         // An import that staged blobs already has its folder.
         const dir = if (session.staged) |staged| staged else try session.makeStaging(tmp);
         session.staged = null;
-        errdefer s.closeDir(dir);
+        var staging_open = true;
+        errdefer if (staging_open) s.closeDir(dir);
         {
             const blobs = s.ensureDir(dir, "blobs") catch |io_err| return storage.ioFault(io_err);
             defer s.closeDir(blobs);
@@ -703,7 +704,7 @@ pub const Session = struct {
             }
         }
         var log = Log.create(s, dir, "log.jsonl", .{}) catch |io_err| return storage.ioFault(io_err);
-        errdefer log.close();
+        errdefer if (staging_open) log.close();
         session.writeFramed(&log, 1, .header) catch |io_err| return storage.ioFault(io_err);
 
         const rename_first = env.isPlanted(.rename_before_fsync);
@@ -711,12 +712,51 @@ pub const Session = struct {
         s.sync(log.file) catch |io_err| return storage.ioFault(io_err);
         session.observe(.publish_synced);
         const lock = s.createFile(dir, "lock") catch |io_err| return storage.ioFault(io_err);
-        errdefer s.closeFile(lock);
+        errdefer if (staging_open) s.closeFile(lock);
         if (!(s.tryLock(lock) catch |io_err| return storage.ioFault(io_err))) return error.Io;
         s.writeLockPid(lock, currentPid());
         s.syncDir(dir) catch |io_err| return storage.ioFault(io_err);
+        // Windows refuses a directory rename with open child files. Nothing
+        // in staging is visible to readers, so close before publishing, then
+        // reacquire exclusive ownership and check that no writer raced us.
+        if (builtin.os.tag == .windows and !rename_first) {
+            s.unlock(lock);
+            s.closeFile(lock);
+            s.closeFile(log.file);
+            s.closeDir(dir);
+            staging_open = false;
+            try session.publishRename(tmp);
+            return session.reopenPublished(log);
+        }
         if (!rename_first) try session.publishRename(tmp);
         s.syncDir(env.root) catch |io_err| return storage.ioFault(io_err);
+        session.observe(.published);
+        return .{ .dir = dir, .log = log, .lock = lock };
+    }
+
+    fn reopenPublished(session: *Session, staged_log: Log) AppendError!Live {
+        const s = session.env.s;
+        const dir = s.openDir(session.env.root, session.identity.id) catch |err| return storage.ioFault(err);
+        errdefer s.closeDir(dir);
+        const lock = s.openFile(dir, "lock", .read_write) catch |err| return storage.ioFault(err);
+        errdefer s.closeFile(lock);
+        if (!(s.tryLock(lock) catch |err| return storage.ioFault(err))) return error.Io;
+        const file = s.openFile(dir, "log.jsonl", .read_write) catch |err| return storage.ioFault(err);
+        errdefer s.closeFile(file);
+        const bytes = session.batch.items;
+        if ((s.length(file) catch |err| return storage.ioFault(err)) != bytes.len) return error.Io;
+        var buf: [8192]u8 = undefined;
+        var offset: usize = 0;
+        while (offset < bytes.len) {
+            const n = @min(buf.len, bytes.len - offset);
+            const count = s.readAt(file, buf[0..n], offset) catch |err| return storage.ioFault(err);
+            if (count != n or !std.mem.eql(u8, buf[0..n], bytes[offset..][0..n])) return error.Io;
+            offset += n;
+        }
+        var log = staged_log;
+        log.file = file;
+        s.writeLockPid(lock, currentPid());
+        s.syncDir(session.env.root) catch |err| return storage.ioFault(err);
         session.observe(.published);
         return .{ .dir = dir, .log = log, .lock = lock };
     }

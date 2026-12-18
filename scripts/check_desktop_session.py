@@ -78,11 +78,13 @@ def check(exe, home, workspace, port):
     with engine(exe, home) as call:
         result, _ = call(2, 'session/new', params)
         sid = result['sessionId']
-        call(3, 'session/prompt', {'sessionId': sid, 'prompt': [{'type': 'text', 'text': 'Check persistence'}]})
+        for number, text in enumerate(['Check persistence', 'Append another turn'], start=3):
+            call(number, 'session/prompt', {'sessionId': sid, 'prompt': [{'type': 'text', 'text': text}]})
     with engine(exe, home) as call:
         _, events = call(2, 'session/load', dict(params, sessionId=sid))
         transcript = ''.join(e.get('content', {}).get('text', '') for e in events)
-        assert 'Check persistence' in transcript and 'saved reply' in transcript, events
+        assert 'Check persistence' in transcript and 'Append another turn' in transcript, events
+        assert transcript.count('saved reply') == 2, events
     print('Desktop session saved and reopened after restart')
 
 
