@@ -774,6 +774,7 @@ impl VouyApp {
                                 let cwd = self.cwd.clone();
                                 div()
                                     .id("hdr-project")
+                                    .when(cfg!(windows), |d| d.occlude())
                                     .flex_none()
                                     .px(px(6.))
                                     .py(px(3.))
@@ -800,6 +801,7 @@ impl VouyApp {
                 d.child(
                     div()
                         .id("tb-preview")
+                        .when(cfg!(windows), |d| d.occlude())
                         .h(px(28.))
                         .px(px(8.))
                         .mr(px(2.))
@@ -820,6 +822,7 @@ impl VouyApp {
                 d.child(
                     div()
                         .id("tb-changes")
+                        .when(cfg!(windows), |d| d.occlude())
                         .h(px(28.))
                         .px(px(8.))
                         .mr(px(2.))
@@ -865,7 +868,7 @@ impl VouyApp {
         let t = *Theme::get(cx);
         let win = cfg!(target_os = "windows");
         let button = |id: &'static str, ic: &'static str, area: gpui::WindowControlArea, danger: bool| {
-            let base = div().id(id).flex().items_center().justify_center().cursor_pointer().window_control_area(area);
+            let base = div().id(id).flex().items_center().justify_center().cursor_pointer().occlude().window_control_area(area);
             let base = if win { base.w(px(38.)).h(px(26.)).rounded(px(6.)) } else { base.size(px(24.)).rounded(px(6.)) };
             base.hover(move |s| if danger && win { s.bg(gpui::rgb(0xc42b1c)) } else if win { s.bg(t.selected) } else { s.bg(t.hover) }).child(icon(ic, 10., t.soft))
         };

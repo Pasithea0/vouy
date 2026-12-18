@@ -813,6 +813,8 @@ impl VouyApp {
         self.glide.open = false;
         self.cwd = t.workspace.clone();
         self.active = Some(t.id.clone());
+        self.scroll = ScrollHandle::new();
+        self.scroll.scroll_to_bottom();
         if self.sessions.contains_key(&t.id) {
             self.touch(&t.id.clone());
             self.refresh_git(cx);
@@ -2034,7 +2036,7 @@ impl VouyApp {
                             }
                         }
                         if self.active.as_deref() == Some(s.id.as_str()) {
-                            if s.running {
+                            if s.running && !crate::view_chat::above_latest(self.scroll.max_offset().y, self.scroll.offset().y) {
                                 self.scroll.scroll_to_bottom();
                             }
                             if update_kind == "tool_call_update" && matches!(update_status, "completed" | "failed") {
@@ -2089,7 +2091,9 @@ impl VouyApp {
                     }
                     if self.active.as_ref() == Some(&s.id) {
                         self.answer_input.update(cx, |i, cx| i.clear(cx));
-                        self.scroll.scroll_to_bottom();
+                        if !crate::view_chat::above_latest(self.scroll.max_offset().y, self.scroll.offset().y) {
+                            self.scroll.scroll_to_bottom();
+                        }
                     }
                     if crate::db::pref("sound").and_then(|v| v.as_bool()).unwrap_or(true) {
                         crate::config::play_attention_sound();

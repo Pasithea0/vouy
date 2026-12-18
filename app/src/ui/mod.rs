@@ -112,6 +112,7 @@ pub fn icon_button(id: impl Into<ElementId>, name: &str, size: f32, cx: &App, on
     div()
         .id(id)
         .group(group.clone())
+        .when(cfg!(windows), |d| d.occlude())
         .size(px(28.))
         .flex()
         .flex_none()
@@ -223,6 +224,9 @@ static DRAG_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 pub fn window_drag(d: gpui::Div) -> gpui::Div {
     use gpui::{InteractiveElement, MouseButton, MouseMoveEvent};
     use std::sync::atomic::Ordering;
+    if cfg!(windows) {
+        return d.window_control_area(gpui::WindowControlArea::Drag);
+    }
     if cfg!(target_os = "macos") {
         return d.on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move());
     }

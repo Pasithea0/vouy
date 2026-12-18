@@ -419,6 +419,7 @@ impl VouyApp {
                 let grp = SharedString::from(format!("rtg-{i}"));
                 div()
                     .id(SharedString::from(format!("rt-t-{i}")))
+                    .when(cfg!(windows), |d| d.occlude())
                     .group(grp.clone())
                     .relative()
                     .h(px(28.))

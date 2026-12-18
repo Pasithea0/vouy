@@ -262,6 +262,10 @@ const APP_COMMANDS: [(&str, &str); 5] = [("new", "Start a new task"), ("settings
 
 const SHOWN_TURNS: usize = 12;
 
+pub(crate) fn above_latest(max: gpui::Pixels, offset: gpui::Pixels) -> bool {
+    max > px(0.) && max + offset.min(px(0.)) > px(4.)
+}
+
 fn thought_preview(text: &str) -> Option<String> {
     text.lines().rev().find_map(|line| {
         let line = line.trim().trim_matches(['#', '*', '_', '`', '>', ' ']);
@@ -367,10 +371,10 @@ impl VouyApp {
             .into_any_element()
     }
 
-    fn render_thought(&self, idx: usize, text: &str, done: bool, secs: u64, cx: &mut Context<Self>) -> AnyElement {
+    fn render_thought(&self, session_id: &str, idx: usize, text: &str, done: bool, secs: u64, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
-        let key = format!("th-{idx}");
-        let open = self.open_tools.contains(&key) == done;
+        let key = format!("th-{session_id}-{idx}");
+        let open = self.open_tools.contains(&key);
         let k2 = key.clone();
         let group = SharedString::from(format!("thg-{idx}"));
         let body = text.trim();
@@ -414,11 +418,8 @@ impl VouyApp {
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(&k2, cx))),
             )
             .when(open && !body.is_empty(), |d| {
-                d.child(crate::ui::appear(
-                    SharedString::from(format!("thb-{idx}")),
-                    self.rule(cx).min_w_0().child(markdown::render(body, &t, 13.)),
-                    4.,
-                ))
+                d.child(self.rule(cx).min_w_0().text_size(px(13.)).line_height(px(21.))
+                    .text_color(t.soft).whitespace_normal().child(body.to_owned()))
             })
             .into_any_element()
     }
@@ -710,7 +711,7 @@ impl VouyApp {
                             let end = next_user && !(running && bi + 1 == blocks.len());
                             ("agent", self.render_agent(i, text, end, last_user.clone().filter(|_| bi + 1 == blocks.len()), cx))
                         }
-                        Item::Thought { text, done, secs, .. } => ("tool", self.render_thought(i, text, *done, *secs, cx)),
+                        Item::Thought { text, done, secs, .. } => ("tool", self.render_thought(&s.id, i, text, *done, *secs, cx)),
                         Item::Tool(c) => ("tool", self.render_tool(c, cx)),
                         Item::Plan(e) => ("plan", self.render_plan(e, cx)),
                         Item::Notice { severity, title, detail } => (
@@ -800,6 +801,8 @@ impl VouyApp {
                         };
                         if let Some(end) = end
                             && end > st
+                            // Keep provider summaries directly accessible, not inside a second disclosure.
+                            && !(st..end).any(|k| matches!(&blocks[k], Block::One(j) if matches!(s.items[*j], Item::Thought { .. })))
                             && (st..end).any(|k| !matches!(&blocks[k], Block::One(j) if matches!(s.items[*j], Item::Agent { .. } | Item::Error(_))))
                         {
                             let secs = s.turn_secs.get(&user_idx).copied().or_else(|| {
@@ -2217,6 +2220,17 @@ impl Render for VouyApp {
                 .child(self.render_transcript(cx))
                 .child(div().absolute().top_0().left_0().right_0().h(px(22.)).bg(fade(180.)))
                 .child(div().absolute().bottom_0().left_0().right_0().h(px(32.)).bg(fade(0.)))
+                .when(above_latest(self.scroll.max_offset().y, self.scroll.offset().y), |d| {
+                    d.child(div().absolute().bottom(px(2.)).left_0().right_0().flex().justify_center()
+                        .child(div().id("jump-to-latest").group("jump-to-latest").size(px(32.))
+                            .flex().items_center().justify_center().cursor_pointer().block_mouse_except_scroll()
+                            .child(icon("arrow-down", 19., t.soft).group_hover("jump-to-latest", |s| s.text_color(t.text)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.scroll.set_offset(-this.scroll.max_offset());
+                                this.scroll.scroll_to_bottom();
+                                cx.notify();
+                            }))))
+                })
                 .into_any_element()
         };
         let hide_crew_sb = self.crew.open && self.crew.bots.is_empty();
@@ -2520,6 +2534,16 @@ fn merged_models(options: &[crate::session::Choice], live: &crate::model_catalog
 
 #[cfg(test)]
 mod activity_tests {
+    #[test]
+    fn follow_only_at_the_bottom_of_a_scrollable_chat() {
+        use gpui::px;
+        assert!(!super::above_latest(px(0.), px(15.)));
+        assert!(!super::above_latest(px(100.), px(-100.)));
+        assert!(!super::above_latest(px(100.), px(-105.)));
+        assert!(super::above_latest(px(100.), px(-65.)));
+        assert!(super::above_latest(px(100.), px(0.)));
+    }
+
     #[test]
     fn previews_latest_thought_on_one_short_line() {
         assert_eq!(super::thought_preview("Older thought\n\n**Newest thought**\n"), Some("Newest thought".into()));
