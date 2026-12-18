@@ -10,6 +10,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
+hosted_windows = os.name == 'nt' and os.environ.get('VOUY_TEST_RUNNER') == 'github-hosted'
+
+
 class LocalModel(BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers['Content-Length']))
@@ -25,10 +28,10 @@ class LocalModel(BaseHTTPRequestHandler):
 
 @contextmanager
 def engine(exe, home):
-    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home),
-               VOUY_LOCAL_TITLES='1', NO_PROXY='127.0.0.1', no_proxy='127.0.0.1')
+    env = os.environ.copy()
+    env.update(HOME=str(home), USERPROFILE=str(home), VOUY_LOCAL_TITLES='1', NO_PROXY='127.0.0.1')
     env.pop('VOUY_HOME', None)
-    with subprocess.Popen([exe, 'acp'], env=env, cwd=home, stdin=subprocess.PIPE,
+    with subprocess.Popen([exe, 'acp'], env=env, cwd=None if hosted_windows else home, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as proc:
         timer = threading.Timer(45, proc.kill)
         timer.start()
@@ -58,14 +61,13 @@ def engine(exe, home):
             proc.wait()
 
 
-def check(exe, home, port):
+def check(exe, home, workspace, port):
     profile = home / '.vouy'
     profile.mkdir(mode=0o700)
     provider = {'protocol': 'openai-chat-completions', 'base_url': f'http://127.0.0.1:{port}/v1',
                 'auth': {'type': 'none'}, 'model_metadata': {'local-model': {}}}
     settings = {'providers': {'local': provider}, 'provider': 'local', 'models': {'local': 'local-model'}}
     (profile / 'settings.json').write_text(json.dumps(settings), encoding='utf-8')
-    workspace = home / 'Test project'
     workspace.mkdir()
     params = {'cwd': str(workspace), 'mcpServers': []}
     with engine(exe, home) as call:
@@ -80,11 +82,13 @@ def check(exe, home, port):
 
 
 if __name__ == '__main__':
-    # Windows runner TEMP can inherit shared ACLs, unlike the desktop user's profile.
-    parent = Path.home() if os.name == 'nt' else None
-    with tempfile.TemporaryDirectory(dir=parent) as directory, ThreadingHTTPServer(('127.0.0.1', 0), LocalModel) as server:
+    # Use the native profile only on disposable hosted runners. Exclusive mkdir
+    # above prevents touching an existing profile even if the environment is wrong.
+    port = 11434 if hosted_windows else 0
+    with tempfile.TemporaryDirectory() as directory, ThreadingHTTPServer(('127.0.0.1', port), LocalModel) as server:
+        home = Path(os.environ['USERPROFILE']) if hosted_windows else Path(directory)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            check(Path(sys.argv[1]).resolve(), Path(directory), server.server_port)
+            check(Path(sys.argv[1]).resolve(), home, Path(directory) / 'Test project', server.server_port)
         finally:
             server.shutdown()

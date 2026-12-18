@@ -76,6 +76,8 @@ jobs:
           assert result.stdout.strip(), "Missing engine version"
           print(result.stdout.decode(errors="replace"))
       - name: Check desktop session persistence
+        env:
+          VOUY_TEST_RUNNER: ${{ runner.environment }}
         run: python scripts/check_desktop_session.py app/target/release/vouy-app.exe
       - name: Installer
         shell: pwsh
