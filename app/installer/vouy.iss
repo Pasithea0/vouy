@@ -1,6 +1,6 @@
 [Setup]
 AppName=Vouy
-AppVersion=0.1.25
+AppVersion=0.1.26
 AppPublisher=Woozlit
 DefaultDirName={autopf}\Vouy
 DefaultGroupName=Vouy

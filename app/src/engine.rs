@@ -131,7 +131,6 @@ impl Engine {
     pub fn spawn(tx: mpsc::UnboundedSender<(u64, Incoming)>) -> Result<Arc<Self>, String> {
         let mut child = command()
             .arg("acp")
-            .env("VOUY_LOCAL_TITLES", "1")
             .current_dir(dirs::home_dir().unwrap_or_default())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

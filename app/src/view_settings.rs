@@ -1732,6 +1732,24 @@ impl VouyApp {
                     )
                     .into_any_element(),
                 self.row(
+                    tr("Pair mobile app"),
+                    Some(tr("Copy a vouy://pair link with this server URL and a fresh 256-bit token for iOS, Android, or QR pairing.")),
+                    button("remote-pair-link", tr("Copy pair link"), true, cx)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !crate::remote_server::is_running() {
+                                let _ = crate::remote_server::start_local_background(port);
+                            }
+                            let tok = crate::remote_server::generate_passkey_token();
+                            let url = crate::remote_server::tunnel_url().unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
+                            let pair_uri = format!("vouy://pair?url={url}&token={tok}");
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(pair_uri));
+                            this.done(Ok(()), "Mobile pair link copied", false, cx);
+                        }))
+                        .into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
+                self.row(
                     tr("Passkey pairing token"),
                     Some(tr("256-bit cryptographic token for pairing mobile or web clients (AES-256-GCM + salted auth).")),
                     button("remote-passkey", tr("Generate & copy"), false, cx)

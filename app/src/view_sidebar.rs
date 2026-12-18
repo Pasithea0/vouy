@@ -144,7 +144,7 @@ impl VouyApp {
                                 }))
                                 .size(px(22.))
                                 .rounded(px(7.))
-                                ,
+                                .when(!style_open, |d| d.invisible().group_hover(group.clone(), |s| s.visible())),
                             )
                             .children(style_open.then(|| self.project_style_menu(&p.path, cx)))
                     })
