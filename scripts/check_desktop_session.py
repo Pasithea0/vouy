@@ -25,8 +25,9 @@ class LocalModel(BaseHTTPRequestHandler):
 
 @contextmanager
 def engine(exe, home):
-    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), VOUY_HOME=str(home / '.vouy'),
+    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home),
                VOUY_LOCAL_TITLES='1', NO_PROXY='127.0.0.1', no_proxy='127.0.0.1')
+    env.pop('VOUY_HOME', None)
     with subprocess.Popen([exe, 'acp'], env=env, cwd=home, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as proc:
         timer = threading.Timer(45, proc.kill)
@@ -79,7 +80,9 @@ def check(exe, home, port):
 
 
 if __name__ == '__main__':
-    with tempfile.TemporaryDirectory() as directory, ThreadingHTTPServer(('127.0.0.1', 0), LocalModel) as server:
+    # Windows runner TEMP can inherit shared ACLs, unlike the desktop user's profile.
+    parent = Path.home() if os.name == 'nt' else None
+    with tempfile.TemporaryDirectory(dir=parent) as directory, ThreadingHTTPServer(('127.0.0.1', 0), LocalModel) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             check(Path(sys.argv[1]).resolve(), Path(directory), server.server_port)
