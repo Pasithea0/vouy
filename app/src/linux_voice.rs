@@ -26,6 +26,8 @@ pub struct InstallStatus {
 
 static STATE: OnceLock<Mutex<LinuxVoiceState>> = OnceLock::new();
 static INSTALL: OnceLock<Mutex<InstallStatus>> = OnceLock::new();
+static FINISH: AtomicBool = AtomicBool::new(false);
+static SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LISTEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SPEAK_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
 static DAEMON: OnceLock<Mutex<Option<VoiceDaemon>>> = OnceLock::new();
@@ -108,7 +110,7 @@ def get_whisper():
     global whisper
     if whisper is None:
         from faster_whisper import WhisperModel
-        whisper = WhisperModel("tiny.en", device="cpu", compute_type="int8")
+        whisper = WhisperModel("tiny", device="cpu", compute_type="int8")
     return whisper
 
 def write_wav(path, samples, sr):
@@ -136,7 +138,7 @@ for line in sys.stdin:
         elif cmd == "stt":
             path = req.get("path", "")
             model = get_whisper()
-            segs, _ = model.transcribe(path, beam_size=1, vad_filter=True)
+            segs, _ = model.transcribe(path, language=req.get("language"), beam_size=1, vad_filter=True)
             text = " ".join(s.text.strip() for s in segs).strip()
             print(json.dumps({"ok": True, "text": text}), flush=True)
         elif cmd == "tts":
@@ -415,7 +417,12 @@ pub fn speak(text: &str) {
     });
 }
 
+pub fn finish_capture() {
+    FINISH.store(true, Ordering::SeqCst);
+}
+
 pub fn stop_listening() {
+    SESSION.fetch_add(1, Ordering::SeqCst);
     LISTEN_ACTIVE.store(false, Ordering::SeqCst);
     let mut st = state_lock().lock().unwrap();
     st.listening = false;
@@ -443,15 +450,26 @@ fn write_pcm16_wav(path: &std::path::Path, pcm: &[u8]) -> std::io::Result<()> {
 }
 
 pub fn start_listening() {
+    start_capture(crate::i18n::code(), false);
+}
+
+pub fn start_dictation(code: &str) {
+    start_capture(code, true);
+}
+
+fn start_capture(code: &str, append: bool) {
     if !models_installed() {
         let mut st = state_lock().lock().unwrap();
         st.has_error = true;
-        st.text = "Install the local neural voice models first.".into();
+        st.text = "Open Glide to install the local voice models first.".into();
         return;
     }
     if LISTEN_ACTIVE.swap(true, Ordering::SeqCst) {
         return;
     }
+    FINISH.store(false, Ordering::SeqCst);
+    let session = SESSION.fetch_add(1, Ordering::SeqCst) + 1;
+    let language = code.split('-').next().unwrap_or("en").to_string();
     {
         let mut st = state_lock().lock().unwrap();
         st.listening = true;
@@ -459,8 +477,8 @@ pub fn start_listening() {
         st.text.clear();
         st.last_speech_ms = 0;
     }
-    std::thread::spawn(|| {
-        let _ = daemon_call(json!({"cmd": "warmup"}));
+    std::thread::spawn(move || {
+        let current = || SESSION.load(Ordering::SeqCst) == session;
         let rec = Command::new("parecord")
             .args(["--format=s16le", "--rate=16000", "--channels=1", "--raw"])
             .stdin(Stdio::null())
@@ -476,6 +494,7 @@ pub fn start_listening() {
                     .spawn()
             });
         let Ok(mut child) = rec else {
+            if !current() {return;}
             LISTEN_ACTIVE.store(false, Ordering::SeqCst);
             let mut st = state_lock().lock().unwrap();
             st.listening = false;
@@ -495,7 +514,7 @@ pub fn start_listening() {
         let mut silence_chunks: u32 = 0;
         let mut speech_chunks: u32 = 0;
 
-        while LISTEN_ACTIVE.load(Ordering::SeqCst) {
+        while current() && LISTEN_ACTIVE.load(Ordering::SeqCst) {
             let Ok(n) = stdout.read(&mut buf) else { break };
             if n == 0 {
                 break;
@@ -519,7 +538,7 @@ pub fn start_listening() {
                 continue;
             }
 
-            if rms > 0.018 {
+            if rms > 0.012 {
                 in_speech = true;
                 silence_chunks = 0;
                 speech_chunks += 1;
@@ -527,31 +546,49 @@ pub fn start_listening() {
             } else if in_speech {
                 utterance.extend_from_slice(&buf[..n]);
                 silence_chunks += 1;
-                if silence_chunks >= 14 || utterance.len() > 16000 * 2 * 18 {
-                    if speech_chunks >= 4 {
-                        let wav_path = crate::config::dir().join("cache/glide-stt.wav");
-                        if let Some(p) = wav_path.parent() {
-                            let _ = std::fs::create_dir_all(p);
-                        }
-                        if write_pcm16_wav(&wav_path, &utterance).is_ok()
-                            && let Ok(v) = daemon_call(json!({"cmd": "stt", "path": wav_path.to_string_lossy()}))
-                            && let Some(text) = v["text"].as_str().map(str::trim).filter(|t| !t.is_empty())
-                        {
-                            let mut st = state_lock().lock().unwrap();
-                            st.text = text.to_string();
+            }
+            if FINISH.load(Ordering::SeqCst) || silence_chunks >= 10 || utterance.len() >= 16000 * 2 * 12 {
+                if speech_chunks >= 3 && current() {
+                    let wav_path = crate::config::dir().join(format!("cache/glide-stt-{}-{session}.wav", std::process::id()));
+                    if let Some(p) = wav_path.parent() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                    let result = write_pcm16_wav(&wav_path, &utterance)
+                        .map_err(|e| e.to_string())
+                        .and_then(|_| daemon_call(json!({"cmd":"stt","path":wav_path,"language":language})));
+                    let _ = std::fs::remove_file(&wav_path);
+                    let mut st = state_lock().lock().unwrap();
+                    if !current() { break; }
+                    match result {
+                        Ok(v) => if let Some(text) = v["text"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+                            if !append {st.text.clear();}
+                            if !st.text.is_empty() && !matches!(language.as_str(),"zh"|"ja") {st.text.push(' ');}
+                            st.text.push_str(text);
                             st.last_speech_ms = now_ms();
+                        },
+                        Err(_) => {
+                            st.has_error = true;
+                            st.text = "Local speech recognition failed. Check the voice model installation.".into();
+                            break;
                         }
                     }
-                    utterance.clear();
-                    in_speech = false;
-                    silence_chunks = 0;
-                    speech_chunks = 0;
                 }
+                utterance.clear();
+                in_speech = false;
+                silence_chunks = 0;
+                speech_chunks = 0;
+                if FINISH.load(Ordering::SeqCst) {break;}
             }
         }
         let _ = child.kill();
         let _ = child.wait();
         let mut st = state_lock().lock().unwrap();
+        if !current() {return;}
+        LISTEN_ACTIVE.store(false, Ordering::SeqCst);
+        if !st.has_error && !FINISH.load(Ordering::SeqCst) {
+            st.has_error = true;
+            st.text = "Microphone disconnected or unavailable.".into();
+        }
         st.listening = false;
         st.level = 0.0;
     });

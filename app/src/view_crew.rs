@@ -124,8 +124,18 @@ pub(crate) fn welcome_friend(id: &'static str, size: f32) -> Option<AnyElement> 
     crate::companion::selected().map(|idx| crate::companion::Companion(id,size,idx).into_any_element())
 }
 
+pub(crate) fn crew_pets_enabled() -> bool {
+    crate::db::pref("crew_pets").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
+fn next_pet(bots: &[BotProfile]) -> usize {
+    (0..crate::pip::NAMES.len())
+        .min_by_key(|idx| bots.iter().filter(|bot| bot.avatar_idx == *idx).count())
+        .unwrap_or(0)
+}
+
 fn mate_avatar(bot: &BotProfile, size: f32, t: Theme) -> AnyElement {
-    if crate::companion::selected().is_none() {
+    if !crew_pets_enabled() {
         let initials = bot.name.split_whitespace().filter_map(|s|s.chars().next())
             .take(2).flat_map(char::to_uppercase).take(2).collect::<String>();
         return div().size(px(size)).flex_none().rounded_full().bg(t.selected)
@@ -610,6 +620,7 @@ impl VouyApp {
                             .justify_center()
                             .child(icon("plus", 14., t.text))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.crew.pick_avatar = next_pet(&this.crew.bots);
                                 this.crew.creating = true;
                                 this.crew.inspector_open = false;
                                 cx.notify();
@@ -746,7 +757,7 @@ impl VouyApp {
                                     .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(active.name.clone()))
                                     .child(div().text_size(px(12.)).text_color(t.muted).child(active.role.clone())),
                             )
-                            .when(crate::companion::selected().is_some(), |d| d.child(
+                            .when(crew_pets_enabled(), |d| d.child(
                                 div()
                                     .flex()
                                     .flex_col()
@@ -913,7 +924,7 @@ impl VouyApp {
                         .flex_col()
                         .gap(px(14.))
                         .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(tr("New mate")))
-                        .when(crate::companion::selected().is_some(), |d| d.child({
+                        .when(crew_pets_enabled(), |d| d.child({
                             let pick_bg = if self.crew.pick_color != 0 {
                                 gpui::Hsla::from(gpui::rgb(self.crew.pick_color)).opacity(0.20)
                             } else {
@@ -1034,7 +1045,7 @@ impl VouyApp {
                         .flex_col()
                         .items_center()
                         .gap(px(14.))
-                        .children(welcome_friend("crew-wave", 156.))
+                        .when(crew_pets_enabled(), |d| d.child(crate::companion::Companion("crew-wave", 156., 0)))
                         .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(tr("Create your first crew")))
                         .child(div().text_center().text_size(px(13.5)).text_color(t.muted).child(tr("Give each teammate a role. Work together in one conversation.")))
                         .child(
@@ -1044,6 +1055,7 @@ impl VouyApp {
                                 .items_center()
                                 .gap(px(8.))
                                 .child(button("cr-first", tr("Create crew"), true, cx).h(px(36.)).px(px(20.)).on_click(cx.listener(|this, _, _, cx| {
+                                    this.crew.pick_avatar = next_pet(&this.crew.bots);
                                     this.crew.creating = true;
                                     cx.notify();
                                 })))
@@ -1294,6 +1306,12 @@ impl VouyApp {
             .flex()
             .flex_col()
             .child(div().id("crew-feed").size_full().overflow_y_scroll().child(feed))
+            .when(crew_pets_enabled() && self.crew.messages.is_empty() && !self.crew.busy, |d| {
+                d.child(div().absolute().inset_0().flex().flex_col().items_center().justify_center()
+                    .child(crate::companion::Companion("crew-pet", 184., active.avatar_idx % crate::pip::NAMES.len()))
+                    .child(div().text_size(px(22.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(active.name.clone()))
+                    .child(div().mt(px(6.)).text_size(px(14.)).text_color(t.muted).child(active.role.clone())))
+            })
             .child(top_header)
             .child(composer);
 

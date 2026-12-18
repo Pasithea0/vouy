@@ -184,7 +184,7 @@ pub fn starter_bots() -> Vec<BotProfile> {
             instance_id: None,
             pinned: false,
             accent_hex: 0x8B5CF6,
-            avatar_idx: 0,
+            avatar_idx: 4,
             model: None,
             status: "Idle".into(),
             mood: "idle".into(),

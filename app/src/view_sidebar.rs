@@ -581,8 +581,9 @@ impl VouyApp {
                     .items_center()
                     .px(px(10.))
                     .map(crate::ui::window_drag)
-                    .when(cfg!(any(target_os = "linux", windows)), |d| d.child(div().pl(px(6.)).child(crate::ui::wordmark(13., t.text))))
-                    .child(div().flex_1())
+                    .when(cfg!(windows), |d| d.child(gpui::img("icon/vouy-full.png").size(px(28.)).ml(px(4.))))
+                    .when(cfg!(target_os = "linux"), |d| d.child(div().pl(px(6.)).child(crate::ui::wordmark(13., t.text))))
+                    .child(div().flex_1().h_full().map(crate::ui::titlebar_space))
                     .child(self.nav_arrows(cx))
                     .when(self.crew.open, |d| {
                         d.child(icon_button("crew-home", "home", 18.5, cx, cx.listener(|this, _, _, cx| {
@@ -753,6 +754,7 @@ impl VouyApp {
                 let left_pad = if cfg!(target_os = "macos") { if rounded { 88. } else { 94. } } else { 12. };
                 d.pl(px(left_pad))
                     .gap(px(4.))
+                    .when(cfg!(windows), |d| d.child(gpui::img("icon/vouy-full.png").size(px(28.))))
                     .child(icon_button("expand", "sidebar", 18., cx, cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))))
                     .child(icon_button("new2", "compose", 18., cx, cx.listener(|this, _, _, cx| this.new_thread(cx))))
                     .child(self.nav_arrows(cx))
@@ -787,12 +789,12 @@ impl VouyApp {
                                     .on_click(cx.listener(move |this, _, _, cx| this.new_thread_in(cwd.clone(), cx)))
                             })
                             .child(div().flex_none().text_size(px(14.)).text_color(t.faint).child("/"))
-                            .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(title)),
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).map(crate::ui::titlebar_space).child(title)),
                         4.,
                     )),
                 )
             })
-            .when(!show_thread, |d| d.child(div().flex_1()))
+            .when(!show_thread, |d| d.child(div().flex_1().h_full().map(crate::ui::titlebar_space)))
             .when(show_thread, |d| {
                 let id = self.active.clone().unwrap_or_default();
                 d.child(icon_button("tb-fork", "fork", 16.5, cx, cx.listener(move |this, _, _, cx| this.fork_thread(id.clone(), cx))))

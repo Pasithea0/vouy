@@ -221,6 +221,37 @@ pub fn appear<E: IntoElement + Styled + 'static>(id: impl Into<ElementId>, el: E
 
 static DRAG_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub fn titlebar_space(d: gpui::Div) -> gpui::Div {
+    #[cfg(windows)]
+    {
+        use gpui::{InteractiveElement, MouseButton};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn ReleaseCapture() -> i32;
+            fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+        }
+        const WM_SYSCOMMAND: u32 = 0x0112;
+        const SC_MOVE_CAPTION: usize = 0xf012;
+        return d.window_control_area(gpui::WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |event, window, cx| {
+                if event.click_count == 2 {
+                    window.zoom_window();
+                } else if let Ok(handle) = HasWindowHandle::window_handle(window)
+                    && let RawWindowHandle::Win32(hwnd) = handle.as_raw()
+                {
+                    unsafe {
+                        ReleaseCapture();
+                        PostMessageW(hwnd.hwnd.get(), WM_SYSCOMMAND, SC_MOVE_CAPTION, 0);
+                    }
+                }
+                cx.stop_propagation();
+            });
+    }
+    #[cfg(not(windows))]
+    d
+}
+
 pub fn window_drag(d: gpui::Div) -> gpui::Div {
     use gpui::{InteractiveElement, MouseButton, MouseMoveEvent};
     use std::sync::atomic::Ordering;

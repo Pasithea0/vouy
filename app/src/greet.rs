@@ -14,7 +14,7 @@ pub fn memory_path() -> PathBuf {
 
 pub fn short_title(prompt: &str) -> String {
     let mut in_fence = false;
-    let first = prompt
+    let first = crate::threads::visible_prompt(prompt)
         .lines()
         .map(str::trim)
         .find(|l| {
@@ -22,12 +22,13 @@ pub fn short_title(prompt: &str) -> String {
                 in_fence = !in_fence;
                 return false;
             }
-            !in_fence && !l.is_empty() && !l.starts_with("http://") && !l.starts_with("https://")
+            !in_fence && !l.is_empty() && !l.starts_with('<')
+                && !["hey", "hello", "hi", "okay", "please"].iter().any(|g| l.trim_end_matches([',', '!', '.']).eq_ignore_ascii_case(g)) && !l.starts_with("http://") && !l.starts_with("https://")
         })
         .unwrap_or("")
         .trim_start_matches(['#', '-', '*', '>', '`', ' ']);
     if first.is_empty() {
-        return crate::i18n::tr("New task");
+        return if prompt.contains("```") { crate::i18n::tr("Code review") } else { crate::i18n::tr("Quick chat") };
     }
     let prefixes = [
         "can you please ", "could you please ", "would you please ", "please ", "can you ",
@@ -36,6 +37,12 @@ pub fn short_title(prompt: &str) -> String {
         "hello ", "alr ", "ok ", "okay ",
     ];
     let mut trimmed = first;
+    for greeting in ["hey,", "hi,", "hello,", "okay,", "ok,"] {
+        if trimmed.to_ascii_lowercase().starts_with(greeting) {
+            trimmed = trimmed[greeting.len()..].trim_start();
+            break;
+        }
+    }
     for _ in 0..3 {
         let lower = trimmed.to_lowercase();
         let mut matched = false;
@@ -63,7 +70,7 @@ pub fn short_title(prompt: &str) -> String {
     {
         words.pop();
     }
-    let mut out = words.join(" ").replace(['`', '*', '_'], "");
+    let mut out = words.join(" ").replace(['`', '*'], "");
     out = out.trim_end_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | '?' | '!')).trim().to_string();
     if out.chars().count() > 42 {
         out = out.chars().take(42).collect::<String>().trim_end().to_string();

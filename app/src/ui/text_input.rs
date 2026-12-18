@@ -166,6 +166,16 @@ impl TextInput {
         if self.masked { SharedString::from("*".repeat(self.content.len())) } else { self.content.clone() }
     }
 
+    pub fn fits_compact_row(&self) -> bool {
+        let mut cells = 0;
+        for c in self.content.chars() {
+            if c == '\n' { return false; }
+            cells += if c.is_ascii() { 1 } else { 2 };
+            if cells > 32 { return false; }
+        }
+        true
+    }
+
     pub fn text(&self) -> &str {
         &self.content
     }
@@ -795,9 +805,10 @@ impl Element for TextElement {
             vec![0..display_text.find('\n').unwrap_or(display_text.len())]
         };
         let cursor_row = cursor_row(&rows, cursor);
-        let first = (cursor_row + 1).saturating_sub(MAX_ROWS);
+        let visible_rows = ((f32::from(bounds.size.height) / 22.).round() as usize).clamp(1, MAX_ROWS);
+        let first = (cursor_row + 1).saturating_sub(visible_rows);
         let mut lines = Vec::new();
-        for range in rows.into_iter().skip(first).take(MAX_ROWS) {
+        for range in rows.into_iter().skip(first).take(visible_rows) {
             let offset = range.start;
             let part = &display_text[range];
             let mut runs = vec![];

@@ -97,6 +97,7 @@ pub struct VouyApp {
     pub right_resizing: bool,
     pub git_changes: Vec<GitChange>,
     pub git_cwd: String,
+    git_revision: u64,
     pub file_search: Entity<TextInput>,
     pub expanded_dirs: HashSet<String>,
     pub dir_cache: HashMap<String, Vec<(String, bool)>>,
@@ -368,6 +369,7 @@ impl VouyApp {
             right_resizing: false,
             git_changes: vec![],
             git_cwd: String::new(),
+            git_revision: 0,
             file_search,
             expanded_dirs: HashSet::new(),
             dir_cache: HashMap::new(),
@@ -560,7 +562,20 @@ impl VouyApp {
             let res = async {
                 let engine = startup.await?;
                 let v = engine.request("session/new", json!({"cwd": cwd, "mcpServers": []})).await?;
-                Ok((engine, v))
+                let sid = v["sessionId"].as_str().filter(|v| !v.is_empty())
+                    .ok_or_else(|| "Could not open a new task".to_string())?;
+                let mut config: Vec<_> = v["configOptions"].as_array().into_iter().flatten().map(ConfigOption::parse).collect();
+                let mut desired = config.clone();
+                for (cid, value) in remembered_choices(&mut desired) {
+                    if let Ok(reply) = engine.request("session/set_config_option", json!({"sessionId": sid, "configId": cid, "value": value})).await {
+                        if let Some(options) = reply["configOptions"].as_array().filter(|list| !list.is_empty()) {
+                            config = options.iter().map(ConfigOption::parse).collect();
+                        } else if let Some(option) = config.iter_mut().find(|c| c.id == cid) {
+                            option.current = value;
+                        }
+                    }
+                }
+                Ok((engine, sid.to_owned(), config))
             }
             .await;
             let _ = this.update(cx, |app, cx| {
@@ -572,24 +587,13 @@ impl VouyApp {
                     return;
                 }
                 match res {
-                    Ok((engine, v)) => {
-                        let id = v["sessionId"].as_str().unwrap_or_default().to_string();
+                    Ok((engine, id, config)) => {
                         let mut s = Session::new(id.clone(), cwd.clone(), None, engine.clone());
                         s.draft = true;
                         s.loaded = true;
-                        s.config = v["configOptions"].as_array().into_iter().flatten().map(ConfigOption::parse).collect();
-                        let restore = remembered_choices(&mut s.config);
-                        if !s.config.is_empty() {
+                        s.config = config;
+                        if !s.config.is_empty() && app.active.is_none() {
                             app.last_config = s.config.clone();
-                        }
-                        if !restore.is_empty() {
-                            let (engine, sid) = (engine.clone(), id.clone());
-                            cx.spawn(async move |_, _| {
-                                for (cid, value) in restore {
-                                    let _ = engine.request("session/set_config_option", json!({"sessionId": sid, "configId": cid, "value": value})).await;
-                                }
-                            })
-                            .detach();
                         }
                         app.owners.insert(engine.key, id.clone());
                         let stale: Vec<String> = app.sessions.iter().filter(|(_, s)| s.draft && s.items.is_empty()).map(|(k, _)| k.clone()).collect();
@@ -598,11 +602,14 @@ impl VouyApp {
                         }
                         app.sessions.insert(id.clone(), s);
                         if app.active.is_none() {
-                            app.active = Some(id);
+                            app.active = Some(id.clone());
                         }
-                        app.engine_error = None;
+                        if app.active.as_deref() == Some(id.as_str()) {
+                            app.engine_error = None;
+                        }
                     }
-                    Err(e) => app.engine_error = Some(e),
+                    Err(e) if app.active.is_none() => app.engine_error = Some(e),
+                    Err(_) => {},
                 }
                 cx.notify();
             });
@@ -877,7 +884,7 @@ impl VouyApp {
             return;
         }
         if !crate::config::has_connected_provider() && self.config("model").is_none() {
-            self.engine_error = Some("No AI provider connected yet. Connect a provider or add your own API key / HTTP(S) endpoint in Settings -> Providers.".into());
+            self.engine_error = None;
             self.show_settings(crate::view_settings::Section::Providers, cx);
             cx.notify();
             return;
@@ -954,15 +961,23 @@ impl VouyApp {
         s.running = true;
         s.started = Some(Instant::now());
         s.turn_user = s.items.len().saturating_sub(1);
-        let needs_title = s.title.is_none();
+        let needs_title = s.title.as_deref().is_none_or(|t| threads::placeholder(t) || t == crate::i18n::tr("New task") || t == "Quick chat" || t == crate::i18n::tr("Quick chat"));
         if needs_title {
-            s.title = crate::team::quick_title(&text);
+            s.title = if crate::memory::contains_secret(&text) {
+                Some(crate::i18n::tr("Private task"))
+            } else {
+                crate::team::quick_title(&text)
+            };
         }
         let engine = s.engine.clone();
         let cwd = s.cwd.clone();
         let title = s.title.clone().unwrap_or_default();
         if was_draft {
-            self.insert_thread(&id, &cwd, title);
+            self.insert_thread(&id, &cwd, title.clone());
+        } else if needs_title {
+            for thread in self.projects.iter_mut().flat_map(|p| &mut p.threads).filter(|t| t.id == id) {
+                thread.title.clone_from(&title);
+            }
         }
         if was_draft {
             self.start_draft(cx);
@@ -1036,6 +1051,11 @@ impl VouyApp {
                 if let Some(s) = app.sessions.get_mut(&sid)
                     && let Some((text, prompt)) = s.queue.pop_front()
                 {
+                    if s.title.as_deref().is_none_or(|t| threads::placeholder(t) || t == "Quick chat" || t == crate::i18n::tr("Quick chat"))
+                        && !crate::memory::contains_secret(&text)
+                    {
+                        s.title = crate::team::quick_title(&text);
+                    }
                     s.add_user(text);
                     s.running = true;
                     s.started = Some(Instant::now());
@@ -1706,15 +1726,24 @@ impl VouyApp {
             self.git_changes.clear();
             self.idea_offset=0;
         }
+        let same_workspace = self.git_cwd == cwd;
         self.git_cwd = cwd.clone();
+        self.git_revision = self.git_revision.wrapping_add(1);
+        let revision = self.git_revision;
         let requested=cwd.clone();
         cx.spawn(async move |this, cx| {
+            if same_workspace {
+                cx.background_executor().timer(Duration::from_millis(160)).await;
+                if !this.update(cx, |app, _| app.git_revision == revision).unwrap_or(false) {
+                    return;
+                }
+            }
             let list = cx
                 .background_executor()
                 .spawn(async move { collect_git_changes(&cwd) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.active_cwd() == requested && app.git_cwd == requested {
+                if app.git_revision == revision && app.active_cwd() == requested && app.git_cwd == requested {
                     app.git_changes = list;
                     cx.notify();
                 }
@@ -1746,7 +1775,7 @@ impl VouyApp {
         if let Some(p) = self.projects.iter_mut().find(|p| p.path == cwd) {
             p.threads.insert(0, t);
         } else {
-            let name = std::path::Path::new(cwd).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let name = threads::display_name(cwd);
             self.projects.insert(0, Project { path: cwd.into(), name, threads: vec![t] });
         }
     }
@@ -1901,26 +1930,40 @@ impl VouyApp {
     pub fn set_config(&mut self, config_id: String, value: String, cx: &mut Context<Self>) {
         self.menu = None;
         let Some(s) = self.active.as_ref().and_then(|id| self.sessions.get_mut(id)) else { return };
-        if let Some(c) = s.config.iter_mut().find(|c| c.id == config_id) {
-            c.current = value.clone();
-            if c.category == "model" {
-                let _ = crate::db::set_pref("last_model", json!(value));
-                crate::config::set_default_model(&value);
-            } else if c.category != "thought_level" {
-                let _ = crate::db::set_pref(&format!("last_cfg_{config_id}"), json!(value));
-            }
+        let Some(c) = s.config.iter().find(|c| c.id == config_id) else { return };
+        if c.category == "model" {
+            self.set_model_effort(value, None, cx);
+            return;
         }
-        self.last_config = s.config.clone();
+        let remember = c.category != "thought_level";
         let engine = s.engine.clone();
         let sid = s.id.clone();
+        let reply = engine.call("session/set_config_option", json!({"sessionId": sid, "configId": config_id, "value": value}));
         cx.spawn(async move |this, cx| {
-            let res = engine.request("session/set_config_option", json!({"sessionId": sid, "configId": config_id, "value": value})).await;
+            let result = reply.await.unwrap_or_else(|_| Err(crate::i18n::tr("Session disconnected")));
             let _ = this.update(cx, |app, cx| {
-                if let (Ok(v), Some(s)) = (res, app.sessions.get_mut(&sid))
-                    && let Some(list) = v["configOptions"].as_array().filter(|l| !l.is_empty())
-                {
-                    s.config = list.iter().map(ConfigOption::parse).collect();
-                    app.last_config = s.config.clone();
+                let active = app.active.as_deref() == Some(&sid);
+                let Some(session) = app.sessions.get_mut(&sid).filter(|s| s.engine.key == engine.key) else { return };
+                match result {
+                    Ok(v) => {
+                        if let Some(list) = v["configOptions"].as_array().filter(|l| !l.is_empty()) {
+                            session.config = list.iter().map(ConfigOption::parse).collect();
+                        } else if let Some(option) = session.config.iter_mut().find(|c| c.id == config_id) {
+                            option.current = value;
+                        }
+                        if active {
+                            app.last_config = session.config.clone();
+                        }
+                        if remember && let Some(option) = session.config.iter().find(|c| c.id == config_id) {
+                            match crate::db::set_pref(&format!("last_cfg_{config_id}"), json!(option.current)) {
+                                Ok(()) if active && !session.draft => app.reset_draft(cx),
+                                Err(e) if active => app.engine_error = Some(e),
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(e) if active => app.engine_error = Some(e),
+                    Err(_) => {}
                 }
                 cx.notify();
             });
@@ -1969,11 +2012,17 @@ impl VouyApp {
                 .await;
             let final_result = model_result;
             let _ = this.update(cx, |app, cx| {
+                if !app.sessions.get(&sid).is_some_and(|s| s.engine.key == engine.key && s.config.iter().any(|c| c.category == "model" && c.current == model)) {
+                    return;
+                }
                 match final_result {
                     Ok(value) => {
                         let _ = crate::db::set_pref("last_model", json!(model));
 
                         crate::config::set_default_model(&model);
+                        if app.active.as_deref() == Some(&sid) && app.sessions.get(&sid).is_some_and(|s| !s.draft) {
+                            app.reset_draft(cx);
+                        }
                         if let (Some(session), Some(options)) = (app.sessions.get_mut(&sid), value["configOptions"].as_array().filter(|options| !options.is_empty())) {
                             session.config = options.iter().map(ConfigOption::parse).collect();
                             if app.active.as_deref() == Some(&sid) {
@@ -1994,7 +2043,9 @@ impl VouyApp {
                                 app.last_config = session.config.clone();
                             }
                         }
-                        app.engine_error = Some(error);
+                        if app.active.as_deref() == Some(&sid) {
+                            app.engine_error = Some(error);
+                        }
                     }
                 }
                 cx.notify();

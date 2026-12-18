@@ -1,4 +1,21 @@
-use crate::{app::VouyApp, preview};
+use crate::app::VouyApp;
+#[cfg(not(any(windows, target_os = "linux")))]
+use crate::preview;
+#[cfg(windows)]
+#[path = "windows_dictation.rs"]
+mod preview;
+#[cfg(target_os = "linux")]
+mod preview {
+    use crate::linux_voice as linux;
+    pub use linux::{
+        clear_transcript as voice_clear_transcript, finish_capture, stop_listening as voice_stop,
+        voice_state,
+    };
+    pub fn voice_start_in(code: &str) -> bool {
+        linux::start_dictation(code);
+        true
+    }
+}
 use gpui::Context;
 use std::time::Duration;
 
@@ -8,6 +25,7 @@ pub struct Dictation {
     pub error: Option<String>,
     pub levels: Vec<u8>,
     generation: u64,
+    finishing: Option<std::time::Instant>,
     speech: String,
     pub(crate) rendered: String,
     language: String,
@@ -37,6 +55,18 @@ impl Dictation {
 }
 
 impl VouyApp {
+    pub fn accept_dictation(&mut self, cx: &mut Context<Self>) {
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.dictation.active {
+            if self.dictation.finishing.is_none() {
+                self.dictation.finishing = Some(std::time::Instant::now());
+                preview::finish_capture();
+            }
+            return;
+        }
+        self.finish_dictation(false, cx);
+    }
+
     pub fn finish_dictation(&mut self, discard: bool, cx: &mut Context<Self>) {
         if !self.dictation.active {
             return;
@@ -118,6 +148,16 @@ impl VouyApp {
                         }
                         if !voice.text.is_empty() {
                             app.dictation.speech = voice.text;
+                        }
+                        if let Some(started) = app.dictation.finishing {
+                            if !voice.listening || started.elapsed().as_secs() >= 12 {
+                                app.finish_dictation(false, cx);
+                                if voice.listening {
+                                    app.dictation.error =
+                                        Some("Speech recognition timed out.".into());
+                                }
+                                return false;
+                            }
                         }
                         if voice.listening {
                             cx.notify();

@@ -386,6 +386,7 @@ impl VouyApp {
                 div()
                     .id(SharedString::from(key))
                     .group(group.clone())
+                    .min_w_0().overflow_hidden()
                     .flex()
                     .items_center()
                     .min_w_0()
@@ -453,7 +454,11 @@ impl VouyApp {
             .cursor_pointer()
             .child(icon("explore", 14., t.faint))
             .child(match live {
-                Some(c) => shimmer(SharedString::from(format!("exs-{key}")), format!("{} {}", verb(c), base(&c.subject())), 13., cx).into_any_element(),
+                Some(c) => div().flex().min_w_0().overflow_hidden().items_center().gap(px(5.))
+                    .child(shimmer(SharedString::from(format!("exs-{key}")), verb(c), 13., cx))
+                    .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.soft)
+                        .child(base(&c.subject()).split_whitespace().take(14).collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>()))
+                    .into_any_element(),
                 None => div().text_size(px(13.)).line_height(px(21.)).text_color(t.muted).group_hover(group.clone(), |s| s.text_color(t.soft)).child(summary).into_any_element(),
             })
             .child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint))
@@ -496,6 +501,7 @@ impl VouyApp {
                 div()
                     .id(SharedString::from(format!("tr-{}", call.id)))
                     .group(group.clone())
+                    .min_w_0().overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -531,7 +537,7 @@ impl VouyApp {
                         let line = call.output.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('{') && !l.starts_with('['));
                         match line {
                             Some(l) => {
-                                let short: String = l.chars().take(64).collect();
+                                let short = l.split_whitespace().take(12).collect::<Vec<_>>().join(" ").chars().take(48).collect::<String>();
                                 d.child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.faint).child(short))
                             }
                             None => d,
@@ -681,16 +687,19 @@ impl VouyApp {
             .cursor_pointer()
             .child(icon(if desktop { "desktop-action" } else { "terminal" }, 14., if live.is_some() { t.text } else if failed { t.danger } else { t.faint }))
             .child(match live {
-                Some(c) => shimmer(SharedString::from(format!("rns-{key}")), format!("{} {}", verb(c), c.subject()), 13., cx).into_any_element(),
+                Some(c) => div().flex().min_w_0().overflow_hidden().items_center().gap(px(5.))
+                    .child(shimmer(SharedString::from(format!("rns-{key}")), verb(c), 13., cx))
+                    .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.soft)
+                        .child(c.subject().split_whitespace().take(14).collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>()))
+                    .into_any_element(),
                 None => div().text_size(px(13.)).line_height(px(21.)).text_color(t.muted).group_hover(group.clone(), |s| s.text_color(t.soft)).child(summary).into_any_element(),
             })
             .child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(&k2, cx)));
-        let mut list = self.rule(cx).flex().flex_col().gap(px(4.));
-        for c in &calls {
-            list = list.child(self.render_tool(c, cx));
-        }
-        div().flex().flex_col().gap(px(4.)).child(header).when(open, |d| d.child(list)).into_any_element()
+        div().flex().flex_col().gap(px(4.)).child(header).when(open, |d| {
+            let list = self.rule(cx).flex().flex_col().gap(px(4.));
+            d.child(list.children(calls.iter().map(|c| self.render_tool(c, cx))))
+        }).into_any_element()
     }
 
     fn render_block(&self, s: &crate::session::Session, blocks: &[Block], bi: usize, running: bool, last_user: &mut Option<String>, cx: &mut Context<Self>) -> (&'static str, AnyElement) {
@@ -767,7 +776,7 @@ impl VouyApp {
             }
             blocks.push(Block::One(i));
         }
-        let mut groups: std::collections::HashMap<usize, (usize, usize, u64, usize, bool)> = Default::default();
+        let mut groups: std::collections::HashMap<usize, (usize, usize, u64, usize)> = Default::default();
         {
             let mut seg_start: Option<usize> = None;
             let mut user_idx = 0usize;
@@ -782,23 +791,7 @@ impl VouyApp {
                     if let Some(st) = seg_start {
                         let live = running && bi == n;
                         let last_agent = (st..bi).rev().find(|k| matches!(&blocks[*k], Block::One(j) if matches!(s.items[*j], Item::Agent { .. })));
-                        let end = if live {
-                            let keep_tail = 2usize;
-                            let fold_end = bi.saturating_sub(keep_tail);
-                            if fold_end > st + 1
-                                && (st..fold_end).all(|k| match &blocks[k] {
-                                    Block::One(j) => !matches!(&s.items[*j], Item::Thought { done: false, .. })
-                                        && !matches!(&s.items[*j], Item::Tool(c) if c.running()),
-                                    Block::Explore(v) | Block::Runs(v) => v.iter().all(|j| !matches!(&s.items[*j], Item::Tool(c) if c.running())),
-                                })
-                            {
-                                Some(fold_end)
-                            } else {
-                                None
-                            }
-                        } else {
-                            last_agent.or(Some(bi))
-                        };
+                        let end = if live { None } else { last_agent.or(Some(bi)) };
                         if let Some(end) = end
                             && end > st
                             // Keep provider summaries directly accessible, not inside a second disclosure.
@@ -810,7 +803,7 @@ impl VouyApp {
                             }).unwrap_or_else(|| {
                                 (st..end).filter_map(|k| if let Block::One(j) = &blocks[k] { if let Item::Thought { secs, .. } = &s.items[*j] { Some(*secs) } else { None } } else { None }).sum()
                             });
-                            groups.insert(st, (st, end, secs, user_idx, live));
+                            groups.insert(st, (st, end, secs, user_idx));
                         }
                     }
                     if bi < n {
@@ -865,15 +858,11 @@ impl VouyApp {
             }
         };
         while bi < blocks.len() {
-            if let Some(&(st, end, secs, turn_user_idx, is_live_fold)) = groups.get(&bi) {
+            if let Some(&(st, end, secs, turn_user_idx)) = groups.get(&bi) {
                 let key = format!("wk-{}-{turn_user_idx}", s.id);
                 let open = self.open_tools.contains(&key);
                 let k2 = key.clone();
-                let step_count = end.saturating_sub(st);
-                let live_group = running && (end + 1 == blocks.len() || is_live_fold);
-                let label = if is_live_fold {
-                    crate::tf!("Completed {n} earlier steps", n = step_count)
-                } else if secs > 0 && !live_group {
+                let label = if secs > 0 {
                     crate::tf!("Worked for {n}", n = fmt_secs(secs))
                 } else {
                     tr("Worked")
@@ -897,11 +886,7 @@ impl VouyApp {
                     .text_size(px(13.))
                     .text_color(t.muted)
                     .hover(|d| d.text_color(t.soft))
-                    .when(live_group && !is_live_fold, |d| {
-                        let status = crate::ui::creative_status("Vouy", None, None, step_count);
-                        d.child(crate::ui::working_indicator("work-grp", status, cx))
-                    })
-                    .when(!live_group || is_live_fold, |d| d.child(label))
+                    .child(label)
                     .child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(&k2, cx)));
                 let el = div().flex().flex_col().child(hdr).when(open, |d| d.child(div().pt(px(8.)).child(self.rule(cx).flex().flex_col().children(inner)))).into_any_element();
@@ -917,8 +902,8 @@ impl VouyApp {
                 ("", _) => 0.,
                 (_, "user") => 20.,
                 ("user", _) => 14.,
-                ("tool", "tool") => 6.,
-                ("agent", "tool") | ("tool", "agent") => 12.,
+                ("tool", "tool") => 3.,
+                ("agent", "tool") | ("tool", "agent") => 8.,
                 _ => 10.,
             };
             out.push(div().pt(px(gap)).child(crate::ui::appear(SharedString::from(format!("ap-{}-{anchor_idx}", s.id)), div().child(el), 6.)).into_any_element());
@@ -928,7 +913,6 @@ impl VouyApp {
         let thinking = s.items.iter().any(|i| matches!(i, Item::Thought { done: false, .. }));
         let last_live = thinking || matches!(s.items.last(), Some(Item::Agent { .. }) | Some(Item::Thought { done: false, .. })) || s.items.last().is_some_and(|i| matches!(i, Item::Tool(c) if c.running()));
         let perm = self.render_permission(cx);
-        let live_grouped = running && groups.values().any(|&(_, e, _, _, is_fold)| !is_fold && e + 1 == blocks.len());
         let active_tool_hint: Option<(String, String)> = s.items.iter().rev().find_map(|it| {
             if let Item::Tool(c) = it && c.running() && c.status != "failed" {
                 Some((c.kind.clone(), c.subject()))
@@ -953,7 +937,7 @@ impl VouyApp {
                     .flex_col()
                     .children(out)
                     .when(!s.loaded, |d| d.child(crate::ui::working_indicator("load-task", tr("Opening task"), cx)))
-                    .when(running && !last_live && !live_grouped && perm.is_none(), |d| {
+                    .when(running && !last_live && perm.is_none(), |d| {
                         let step_n = s.items.len();
                         let status = crate::ui::creative_status(
                             "Vouy",
@@ -1647,7 +1631,7 @@ impl VouyApp {
         let running = self.session().is_some_and(|s| s.running);
         let send_on = !empty || has_attachments || running;
         let compact = crate::config::compact_composer()
-            && !has_attachments && !self.input.read(cx).text().contains('\n');
+            && !has_attachments && self.input.read(cx).fits_compact_row();
         let slash = self.slash_menu(cx).or_else(|| self.mention_menu(cx));
         let progress = self.render_progress(cx);
         let is_img = |p: &str| {
@@ -1767,7 +1751,7 @@ impl VouyApp {
                         let key = event.keystroke.key.as_str();
                         if matches!(key, "enter" | "escape") {
                             cx.stop_propagation();
-                            app.finish_dictation(key == "escape", cx);
+                            if key == "escape" { app.finish_dictation(true, cx); } else { app.accept_dictation(cx); }
                         }
                     }))
                     .w_full().h(px(46.)).px(px(9.)).rounded_full().bg(t.composer)
@@ -1787,7 +1771,7 @@ impl VouyApp {
                     .child(div().id("accept-voice").size(px(30.)).rounded_full().flex().items_center().justify_center()
                         .cursor_pointer().bg(t.accent).child(icon("send", 16., t.on_accent))
                         .on_click(cx.listener(|app, _, window, cx| {
-                            app.finish_dictation(false, cx);
+                            app.accept_dictation(cx);
                             window.focus(&app.input.focus_handle(cx), cx);
                         }))))
             })
@@ -1807,7 +1791,7 @@ impl VouyApp {
                     .bg(t.composer)
                     .children(slash)
                     .when(!files.is_empty(), |d| d.child(div().flex().items_center().flex_wrap().gap(px(8.)).children(files)))
-                    .when(!compact, |d| d.child(div().pr(px(6.)).min_h(px(22.)).child(self.input.clone())))
+                    .when(!compact, |d| d.child(div().w_full().min_w_0().pr(px(6.)).min_h(px(22.)).child(self.input.clone())))
                     .child(
                         div()
                             .flex()
@@ -1839,7 +1823,7 @@ impl VouyApp {
                                 })
                             }))
                             .children(self.context_usage(cx))
-                            .when(cfg!(target_os = "macos") && crate::preview::supported(), |d| {
+                            .when(cfg!(any(windows, target_os = "linux")) || crate::preview::supported(), |d| {
                                 d.child(icon_button("dictate", "mic", 17., cx, cx.listener(|app, _, window, cx| {
                                     window.focus(&app.input.focus_handle(cx), cx);
                                     app.toggle_dictation(crate::i18n::code(), cx);

@@ -1011,7 +1011,13 @@ impl VouyApp {
             let _ = crate::db::set_pref("companion_alpha", serde_json::json!(selected.is_none()));
             cx.notify();
         }));
-        let mut rows = vec![self.icon_row("user",tr("Show characters"), Some(tr("Enable the companion and Crew avatars")), Some("Alpha"), switch.into_any_element(), cx).into_any_element()];
+        let mut rows = vec![self.icon_row("user",tr("Show characters"), Some(tr("Show a companion on new tasks")), Some("Alpha"), switch.into_any_element(), cx).into_any_element()];
+        let crew_pets = crate::view_crew::crew_pets_enabled();
+        rows.push(self.icon_row("user", tr("Crew pets"), Some(tr("Give each teammate a character")), None,
+            toggle("crew-pets", crew_pets, cx).on_click(cx.listener(move |_, _, _, cx| {
+                let _ = crate::db::set_pref("crew_pets", serde_json::json!(!crew_pets));
+                cx.notify();
+            })).into_any_element(), cx).into_any_element());
         if let Some(current) = selected {
             let glasses=crate::db::pref("companion_glasses").and_then(|v|v.as_bool()).unwrap_or(false);
             rows.push(self.icon_row("round-glasses",tr("Round glasses"),None,None,toggle("glasses",glasses,cx).on_click(cx.listener(move |_,_,_,cx|{
@@ -1789,6 +1795,7 @@ impl VouyApp {
     fn page_about(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
         let changelog: &[(&str, &str)] = &[
+            ("0.1.21", "Wrapped messages, compact command output and more reliable task titles."),
             ("0.1.20", "Aligned window corners, transparent window controls and the original thinking icon."),
             ("0.1.19", "Standard run budget now has no step or input token limit."),
             ("0.1.16", "Characters are now opt-in under Alpha testing. New privacy, motion and Crew controls."),

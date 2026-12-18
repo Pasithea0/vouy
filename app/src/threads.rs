@@ -61,6 +61,7 @@ pub fn cached() -> Vec<Project> {
 pub fn persist_title(id: &str, workspace: &str, title: &str, updated: u64, turns: usize) -> Result<(), String> {
     use std::io::Write;
     let root = dirs::home_dir().ok_or("Missing home directory")?.join(".vouy/sessions/v2");
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let line = serde_json::json!({
         "op": "put", "id": id, "role": "root", "host": "app", "title": title,
         "workspace": workspace, "origin": workspace, "created": updated,
@@ -95,7 +96,7 @@ pub fn load() -> Vec<Project> {
         }
         let title = v["title"].as_str().unwrap_or_default().to_string();
         let workspace = v["workspace"].as_str().unwrap_or_default().to_string();
-        if workspace.contains("/.vouy/internal")
+        if workspace.replace('\\', "/").contains("/.vouy/internal")
             || title.starts_with("INSTANT ")
             || title.starts_with("You are Glide")
             || title.starts_with("You are ")
@@ -143,7 +144,7 @@ pub fn visible_prompt(raw: &str) -> &str {
 
 pub fn placeholder(title: &str) -> bool {
     let text = title.trim();
-    text.is_empty() || text.starts_with('<') || ["untitled", "untitled session", "untitled chat", "untitled task", "untitled conversation"]
+    text.is_empty() || text.starts_with('<') || ["new task", "new chat", "untitled", "untitled session", "untitled chat", "untitled task", "untitled conversation"]
         .iter().any(|label| text.eq_ignore_ascii_case(label))
 }
 
@@ -163,7 +164,11 @@ fn recovered_title(id: &str, updated: u64) -> String {
             let prompt=visible_prompt(msg["data"]["text"].as_str().unwrap_or_default());
             if prompt.is_empty()||prompt.starts_with('<')||crate::memory::contains_secret(prompt){continue;}
             let short=crate::greet::short_title(prompt);
-            if !placeholder(&short) && short!=crate::i18n::tr("New task"){title=Some(short);break;}
+            if !placeholder(&short) && short != crate::i18n::tr("New task") {
+                let greeting = short == crate::i18n::tr("Quick chat") || short == "Quick chat";
+                title = Some(short);
+                if !greeting { break; }
+            }
         }
     }
     let name=title.unwrap_or_else(||format!("Session · {}",id.chars().rev().take(5).collect::<String>().chars().rev().collect::<String>()));
@@ -179,7 +184,7 @@ fn build(threads: Vec<Thread>) -> Vec<Project> {
     for mut t in threads {
         t.updated = timestamp_ms(t.updated);
         t.title = visible_prompt(&t.title).to_owned();
-        if placeholder(&t.title) {
+        if placeholder(&t.title) || t.title == crate::i18n::tr("New task") {
             t.title = recovered_title(&t.id,t.updated);
         }
         by.entry(t.workspace.clone()).or_default().push(t);
