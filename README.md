@@ -21,3 +21,9 @@ Install Zig 0.17.1, stable Rust, and Bun. From the repository root, run the comm
 | Linux | `bun run build:linux` |
 
 [Website](https://vo.uy) · [Desktop setup](app/README.md) · [JavaScript SDK](sdk/README.md) · [License](LICENSE)
+
+## Terms and licensing
+
+Read the [license notice](LICENSE) for the desktop app, CLI, engine and JavaScript SDK. The [license directory](LICENSES) contains the full texts. [Asset notices](app/assets/licenses) cover bundled fonts and icons.
+
+[Terms of service](https://vo.uy/terms) · [Privacy](https://vo.uy/privacy) · [Licenses](https://vo.uy/licenses)

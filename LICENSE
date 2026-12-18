@@ -1,14 +1,31 @@
-Vouy licensing notice
-Copyright © 2026 Woozlit (Vouy)
+Vouy
+Copyright © 2026 Woozlit
 
-This working tree contains material with different license histories.
-The proposed personal-use terms in docs/personal-use-draft.md are a draft.
-They do not grant new permissions or restrict existing grants.
+Desktop application, command line and engine
 
-The previous Vouy license is preserved in LICENSES/AGPL-3.0-or-later.txt.
-The JavaScript SDK declares Apache-2.0 in sdk/package.json. Its license text
-is in LICENSES/Apache-2.0.txt. Bundled engine code and dependencies retain
-their applicable terms. Asset notices are in app/assets/licenses.
+The GNU Affero General Public License, version 3 or any later version,
+applies to Vouy code distributed under that grant. See the full license
+and notices in LICENSES/AGPL-3.0-or-later.txt. Preserve copyright and
+license notices when sharing copies. Consult sections 4–6 and 13 for
+the terms governing distribution, corresponding source and modified
+versions used over a network.
 
-Before distributing a new edition, identify the rights holders and applicable
-terms for each component. Do not assume that the draft covers the entire tree.
+JavaScript SDK
+
+The SDK in sdk/ is licensed under Apache License 2.0. See
+LICENSES/Apache-2.0.txt and the notices accompanying the SDK.
+
+Separate components
+
+Third-party software, fonts and artwork retain their own licenses.
+See app/assets/licenses/ and the notices supplied with each dependency.
+No website terms or personal-use restrictions change rights granted
+under those licenses. This notice grants no right to claim endorsement
+by Woozlit.
+
+The software is provided without warranty to the extent permitted by
+the applicable licenses and law. The full license texts govern.
+
+Source and release history
+https://github.com/mohameodo/vouy
+https://github.com/mohameodo/vouy/releases
