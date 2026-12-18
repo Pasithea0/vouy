@@ -31,9 +31,10 @@ pub struct Server {
 }
 
 pub struct Ext {
-    market: [Vec<String>;2],
-    pages: [usize;2],
-    loading: [bool;2],
+    market: [Vec<String>; 2],
+    pages: [usize; 2],
+    loading: [bool; 2],
+    scroll: gpui::ScrollHandle,
     pub open: bool,
     pub tab: Tab,
     pub search: Entity<TextInput>,
@@ -50,13 +51,13 @@ pub struct Ext {
 
 impl Ext {
     pub fn new(cx: &mut Context<VouyApp>) -> (Self, Vec<Subscription>) {
-        let search = cx.new(|cx| TextInput::new("Search loaded extensions", cx).translated());
+        let search = cx.new(|cx| TextInput::new("Search marketplace, servers, and skills...", cx).translated());
         let name = cx.new(|cx| TextInput::new("Name", cx).translated());
         let target = cx.new(|cx| TextInput::new("URL or command", cx).translated());
         let agent_name = cx.new(|cx| TextInput::new("Agent name", cx).translated());
         let repo = cx.new(|cx| TextInput::new("Git address of a skill, like github.com/user/skill", cx).translated());
         let subs = [&search, &name, &target, &agent_name, &repo].iter().map(|e| cx.subscribe(*e, |_, _, _: &InputEvent, cx| cx.notify())).collect();
-        (Self { market: Default::default(), pages: [0;2], loading:[false;2], open: false, tab: Tab::Connectors, search, name, target, agent_name, repo, servers: vec![], skills: vec![], busy: None, status: None, hooks: None }, subs)
+        (Self { market: Default::default(), pages: [0; 2], loading: [false; 2], scroll: gpui::ScrollHandle::new(), open: false, tab: Tab::Connectors, search, name, target, agent_name, repo, servers: vec![], skills: vec![], busy: None, status: None, hooks: None }, subs)
     }
 }
 
@@ -183,6 +184,11 @@ impl VouyApp {
         }
         self.menu = None;
         self.ext_refresh(cx);
+        match tab {
+            Tab::Servers if self.ext.pages[0] == 0 && !self.ext.loading[0] => self.load_market(0, cx),
+            Tab::Skills if self.ext.pages[1] == 0 && !self.ext.loading[1] => self.load_market(1, cx),
+            _ => {}
+        }
         cx.notify();
     }
 
@@ -339,76 +345,254 @@ impl VouyApp {
         out
     }
 
-    fn marketplace(&self, idx:usize, cx:&mut Context<Self>)->Vec<AnyElement>{
-        let t=*Theme::get(cx);
-        let section=if idx==0 {"mcp"}else{"skills"};
-        let q=self.ext.search.read(cx).text().trim().to_lowercase();
-        let mut out=vec![self.ext_title("LobeHub marketplace",cx)];
-        let label=if self.ext.loading[idx] {"Loading…"}else if self.ext.pages[idx]==0 {"Browse"}else{"Load more"};
-        out.push(div().flex().items_center().gap(px(10.)).child(div().flex_1().child(field(&self.ext.search,cx)))
-            .child(button("browse-lobe",tr(label),false,cx).on_click(cx.listener(move |this,_,_,cx|{
-                if this.ext.loading[idx]{return}
-                this.ext.loading[idx]=true;
-                let page=this.ext.pages[idx]+1;
-                let task=cx.background_executor().spawn(async move {
-                    let url=format!("https://lobehub.com/{section}?page={page}");
-                    let result=engine::silent_cmd("curl").args(["-q","-fsS","--max-time","12","--max-filesize","6000000",&url]).output().ok().filter(|r|r.status.success())?;
-                    let html=String::from_utf8(result.stdout).ok()?;
-                    let prefix=format!("href=\"/{section}/");
-                    let mut ids=Vec::new();
-                    for id in html.split(&prefix).skip(1).filter_map(|part|part.split_once('"').map(|p|p.0)){
-                        if id.len()>2 && id.len()<140 && id.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_.".contains(&b)) && !ids.iter().any(|s|s==id) {ids.push(id.to_string())}
-                    }
-                    Some(ids)
-                });
-                cx.spawn(async move |this,cx|{
-                    let results=task.await;
-                    let _=this.update(cx,|a,cx|{
-                        a.ext.loading[idx]=false;
-                        let before=a.ext.market[idx].len();
-                        for id in results.unwrap_or_default(){
-                            if !a.ext.market[idx].contains(&id){a.ext.market[idx].push(id)}
-                        }
-                        if a.ext.market[idx].len()==before {a.ext.status=Some((false,tr("No new results. Check LobeHub or retry.")))}
-                        else {a.ext.pages[idx]=page;a.ext.status=None;}
-                        cx.notify();
-                    });
-                }).detach();
-                cx.notify();
-            }))).into_any_element());
-        for (i,id) in self.ext.market[idx].iter().enumerate().filter(|(_,id)|id.contains(&q.replace(' ',"-"))).take(80){
-            let url=format!("https://lobehub.com/{section}/{id}");
-            let action=self.ext_text_button(("lobe",i),tr("Review ↗"),false,cx).on_click(move |_,_,cx|cx.open_url(&url)).into_any_element();
-            out.push(self.ext_row(icon("plus",14.,t.muted).into_any_element(),id.replace('-', " "),None,action,false,cx).into_any_element());
+    fn ext_search_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        div()
+            .h(px(36.))
+            .mb(px(14.))
+            .px(px(14.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded_full()
+            .bg(t.field)
+            .child(icon("search", 14., t.faint))
+            .child(div().flex_1().min_w_0().text_size(px(13.)).child(self.ext.search.clone()))
+            .into_any_element()
+    }
+
+    fn ext_badge(&self, name: &str, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        div()
+            .size(px(32.))
+            .flex_none()
+            .rounded(px(10.))
+            .bg(t.selected)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(name, 15., t.soft))
+            .into_any_element()
+    }
+
+    fn load_market(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.ext.loading[idx] {
+            return;
         }
-        out.push(self.ext_title(if idx==0 {"Configured servers"}else{"Installed skills"},cx));
+        self.ext.loading[idx] = true;
+        let section = if idx == 0 { "mcp" } else { "skills" };
+        let page = self.ext.pages[idx] + 1;
+        let task = cx.background_executor().spawn(async move {
+            let url = format!("https://lobehub.com/{section}?page={page}");
+            let result = engine::silent_cmd("curl").args(["-q", "-fsS", "--max-time", "12", "--max-filesize", "6000000", &url]).output().ok().filter(|r| r.status.success())?;
+            let html = String::from_utf8(result.stdout).ok()?;
+            let prefix = format!("href=\"/{section}/");
+            let mut ids = Vec::new();
+            for id in html.split(&prefix).skip(1).filter_map(|part| part.split_once('"').map(|p| p.0)) {
+                if id.len() > 2 && id.len() < 140 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) && !ids.iter().any(|s| s == id) {
+                    ids.push(id.to_string());
+                }
+            }
+            Some(ids)
+        });
+        cx.spawn(async move |this, cx| {
+            let results = task.await;
+            let _ = this.update(cx, |a, cx| {
+                a.ext.loading[idx] = false;
+                let before = a.ext.market[idx].len();
+                for id in results.unwrap_or_default() {
+                    if !a.ext.market[idx].contains(&id) {
+                        a.ext.market[idx].push(id);
+                    }
+                }
+                if a.ext.market[idx].len() > before {
+                    a.ext.pages[idx] = page;
+                    a.ext.status = None;
+                } else if a.ext.pages[idx] == 0 {
+                    a.ext.status = Some((false, tr("Could not load marketplace items. Try again.")));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn market_card(&self, id: gpui::ElementId, ic: &str, title: String, preview: String, badge: Option<&str>, action: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        div()
+            .id(id)
+            .w(relative(0.5))
+            .p(px(5.))
+            .child(
+                div()
+                    .h_full()
+                    .min_h(px(108.))
+                    .p(px(14.))
+                    .rounded(px(16.))
+                    .bg(t.hover)
+                    .hover(|s| s.bg(t.selected))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(10.))
+                            .child(self.ext_badge(ic, cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(div().min_w_0().truncate().text_size(px(13.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(title))
+                                            .children(badge.map(|b| {
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(6.))
+                                                    .py(px(1.))
+                                                    .rounded_full()
+                                                    .bg(t.field)
+                                                    .text_size(px(10.5))
+                                                    .text_color(t.muted)
+                                                    .child(tr(b))
+                                            })),
+                                    )
+                                    .child(div().text_size(px(12.)).line_height(px(16.5)).text_color(t.muted).child(preview)),
+                            ),
+                    )
+                    .child(div().flex().items_center().justify_end().child(action)),
+            )
+            .into_any_element()
+    }
+
+    fn market_cards_grid(&self, idx: usize, extra_cards: Vec<AnyElement>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = *Theme::get(cx);
+        let section = if idx == 0 { "mcp" } else { "skills" };
+        let ic = if idx == 0 { "ext-server" } else { "ext-skills" };
+        let q = self.ext.search.read(cx).text().trim().to_lowercase();
+        let q_slug = q.replace(' ', "-");
+        let mut out = vec![self.ext_title("Marketplace", cx)];
+        let mut cards = extra_cards;
+        for (i, id) in self.ext.market[idx].iter().enumerate().filter(|(_, id)| q.is_empty() || id.to_lowercase().contains(&q_slug) || id.replace('-', " ").to_lowercase().contains(&q)).take(120) {
+            let url = format!("https://lobehub.com/{section}/{id}");
+            let (title, preview) = format_market_id(id, idx == 0);
+            let action = self.ext_text_button(("mkt-open", i), tr("Preview ↗"), true, cx).on_click(move |_, _, cx| cx.open_url(&url)).into_any_element();
+            cards.push(self.market_card(SharedString::from(format!("mkt-c-{idx}-{i}")).into(), ic, title, preview, None, action, cx));
+        }
+        if cards.is_empty() && !self.ext.loading[idx] {
+            out.push(div().py(px(12.)).text_size(px(13.)).text_color(t.muted).child(tr(if q.is_empty() { "No items loaded yet" } else { "Nothing matches" })).into_any_element());
+        } else {
+            out.push(div().mx(px(-5.)).flex().flex_wrap().children(cards).into_any_element());
+        }
+        let footer_label = if self.ext.loading[idx] {
+            "Loading..."
+        } else if self.ext.pages[idx] == 0 {
+            "Load marketplace"
+        } else {
+            "Load more"
+        };
+        out.push(
+            div()
+                .pt(px(10.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .when(self.ext.loading[idx], |d| d.child(crate::ui::spinner(SharedString::from(format!("mkt-spin-{idx}")), 13., t.muted)))
+                .child(
+                    button(SharedString::from(format!("mkt-more-{idx}")), tr(footer_label), false, cx).on_click(cx.listener(move |this, _, _, cx| {
+                        this.load_market(idx, cx);
+                    })),
+                )
+                .into_any_element(),
+        );
         out
     }
 
     fn page_servers(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
-        let mut out = vec![];
-        out.extend(self.marketplace(0,cx));
+        let mut out = vec![self.ext_search_bar(cx), self.ext_title("Configured servers", cx)];
         if self.ext.servers.is_empty() {
-            out.push(div().py(px(10.)).text_size(px(13.)).text_color(t.muted).child(tr("No MCP servers yet")).into_any_element());
+            out.push(
+                div()
+                    .p(px(14.))
+                    .rounded(px(14.))
+                    .bg(t.hover)
+                    .text_size(px(13.))
+                    .text_color(t.muted)
+                    .child(tr("No MCP servers configured yet"))
+                    .into_any_element(),
+            );
+        } else {
+            let mut list = div().flex().flex_col().gap(px(6.));
+            for (i, s) in self.ext.servers.iter().enumerate() {
+                let (name, flag) = (s.name.clone(), if s.source == "project" { "--project" } else { "--global" });
+                let busy = self.ext.busy.as_deref() == Some(s.name.as_str());
+                let status_lower = s.status.to_ascii_lowercase();
+                let healthy = status_lower.contains("connect") || status_lower.contains("ready") || status_lower.contains("ok") || status_lower.contains("running");
+                let dot_color = if healthy { t.good } else if status_lower.contains("err") || status_lower.contains("fail") { t.danger } else { t.faint };
+                let scope = if s.source == "project" { tr("Project") } else { tr("Global") };
+                let action = if busy {
+                    div().text_size(px(12.5)).text_color(t.muted).child(tr("Connecting")).into_any_element()
+                } else {
+                    self.ext_text_button(("srv-rm", i), tr("Remove"), false, cx)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.ext_run(name.clone(), vec!["mcp".into(), "remove".into(), flag.into(), name.clone()], "Server removed", cx);
+                        }))
+                        .into_any_element()
+                };
+                list = list.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded(px(14.))
+                        .bg(t.hover)
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(self.ext_badge("ext-server", cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(div().text_size(px(13.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).truncate().child(s.name.clone()))
+                                        .child(div().px(px(7.)).py(px(1.)).rounded_full().bg(t.field).text_size(px(11.)).text_color(t.muted).child(s.transport.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(div().size(px(6.)).rounded_full().bg(dot_color))
+                                        .child(div().text_size(px(12.)).text_color(t.muted).truncate().child(format!("{} · {scope}", if s.status.is_empty() { tr("Ready") } else { s.status.clone() }))),
+                                ),
+                        )
+                        .child(action),
+                );
+            }
+            out.push(list.into_any_element());
         }
-        for (i, s) in self.ext.servers.iter().enumerate() {
-            let (name, flag) = (s.name.clone(), if s.source == "project" { "--project" } else { "--global" });
-            let busy = self.ext.busy.as_deref() == Some(s.name.as_str());
-            let action = if busy {
-                div().text_size(px(12.5)).text_color(t.muted).child(tr("Connecting")).into_any_element()
-            } else {
-                self.ext_text_button(("srv-rm", i), tr("Remove"), false, cx)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.ext_run(name.clone(), vec!["mcp".into(), "remove".into(), flag.into(), name.clone()], "Server removed", cx);
-                    }))
-                    .into_any_element()
-            };
-            out.push(self.ext_row(div().into_any_element(), s.name.clone(), Some(format!("{} · {}", s.transport, s.status)), action, true, cx).into_any_element());
-        }
-        out.push(div().h(px(16.)).into_any_element());
         out.push(
             div()
+                .pt(px(12.))
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -433,56 +617,104 @@ impl VouyApp {
                 })))
                 .into_any_element(),
         );
+        out.extend(self.market_cards_grid(0, vec![], cx));
         out
     }
 
     fn ext_skills(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
-        let mut out = vec![];
-        out.push(self.ext_title("Vouy starter skills",cx));
-        for (i,(name,detail)) in [
-            ("release-review","Compare the current diff to the changelog. Identify migrations, compatibility risks and missing tests. Report findings by file and line without publishing."),
-            ("trace-a-bug","Find a minimal reproduction, trace inputs through the failing path and add a focused regression test. Verify the test fails before applying the smallest fix."),
-            ("brief-me","Read the supplied documents. Summarize decisions, owners and open questions. Cite the source for each claim and flag contradictions."),
-            ("accessibility-review","Check keyboard navigation, focus order, accessible names, contrast and reduced motion. Separate verified failures from untested cases."),
-            ("cost-audit","Trace model requests and retries. Separate cached tokens, fresh input and output. Estimate costs only from known rates and identify duplicate context."),
-            ("handover","Summarize changed files, tests, known risks and remaining work. Exclude credentials and private paths. Do not modify files."),
-        ].into_iter().enumerate() {
-            if self.ext.skills.iter().any(|sk|sk.path.ends_with(name)){continue}
-            let action=self.ext_text_button(("starter",i),tr("Install"),true,cx).on_click(cx.listener(move |this,_,_,cx|{
-                let dir=config::skills_dir().join(name);
-                let result=std::fs::create_dir_all(config::skills_dir()).and_then(|_|std::fs::create_dir(&dir))
-                    .and_then(|_|std::fs::write(dir.join("SKILL.md"),format!("---\nname: {name}\ndescription: {detail}\n---\n\n{detail}\n")));
-                this.ext.status=Some(match result{Ok(())=>(true,tr("Skill installed")),Err(e)=>(false,e.to_string())});
+        let q = self.ext.search.read(cx).text().trim().to_lowercase();
+        let mut out = vec![self.ext_search_bar(cx), self.ext_title("Installed skills", cx)];
+        if self.ext.skills.is_empty() {
+            out.push(
+                div()
+                    .p(px(14.))
+                    .rounded(px(14.))
+                    .bg(t.hover)
+                    .text_size(px(13.))
+                    .text_color(t.muted)
+                    .child(tr("No skills installed yet"))
+                    .into_any_element(),
+            );
+        } else {
+            let mut list = div().flex().flex_col().gap(px(6.));
+            for (i, sk) in self.ext.skills.iter().enumerate() {
+                let mut desc = sk.description.clone();
+                if desc.chars().count() > 110 {
+                    desc = desc.chars().take(110).collect::<String>() + "…";
+                }
+                let (p1, p2) = (sk.path.clone(), sk.path.clone());
+                let action = div()
+                    .flex()
+                    .gap(px(4.))
+                    .child(self.ext_text_button(("sk-open", i), tr("Open"), false, cx).on_click(move |_, _, _| open_path(&p1.join("SKILL.md"))))
+                    .child(self.ext_text_button(("sk-rm", i), tr("Remove"), false, cx).on_click(cx.listener(move |this, _, _, cx| {
+                        this.ext.status = Some(match config::remove_skill(&p2) {
+                            Ok(()) => (true, tr("Skill moved to ~/.vouy/trash")),
+                            Err(e) => (false, tr(&e)),
+                        });
+                        this.ext_refresh(cx);
+                        cx.notify();
+                    })));
+                list = list.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded(px(14.))
+                        .bg(t.hover)
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(self.ext_badge("ext-skills", cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(div().text_size(px(13.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).truncate().child(sk.name.clone()))
+                                .child(div().text_size(px(12.)).text_color(t.muted).truncate().child(desc)),
+                        )
+                        .child(action),
+                );
+            }
+            out.push(list.into_any_element());
+        }
+        let mut starter_cards = vec![];
+        for (i, (name, detail)) in [
+            ("release-review", "Compare the current diff to the changelog, flag migration risks and missing tests."),
+            ("trace-a-bug", "Find a minimal reproduction, add a regression test, and apply the smallest fix."),
+            ("brief-me", "Summarize supplied documents with decisions, owners, and open questions."),
+            ("accessibility-review", "Check keyboard flow, focus order, accessible names, and contrast."),
+            ("cost-audit", "Trace model requests and retries to find duplicate context and token waste."),
+            ("handover", "Summarize changed files, tests, known risks, and remaining work cleanly."),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if self.ext.skills.iter().any(|sk| sk.path.ends_with(name)) {
+                continue;
+            }
+            if !q.is_empty() && !name.to_lowercase().contains(&q) && !detail.to_lowercase().contains(&q) {
+                continue;
+            }
+            let title = title_case_slug(name);
+            let action = self.ext_text_button(("starter", i), tr("Install"), true, cx).on_click(cx.listener(move |this, _, _, cx| {
+                let dir = config::skills_dir().join(name);
+                let result = std::fs::create_dir_all(config::skills_dir())
+                    .and_then(|_| std::fs::create_dir(&dir))
+                    .and_then(|_| std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: {detail}\n---\n\n{detail}\n")));
+                this.ext.status = Some(match result {
+                    Ok(()) => (true, tr("Skill installed")),
+                    Err(e) => (false, e.to_string()),
+                });
                 this.ext_refresh(cx);
                 cx.notify();
             })).into_any_element();
-            out.push(self.ext_row(icon("plus",15.,t.soft).into_any_element(),name.into(),Some(detail.into()),action,true,cx).into_any_element());
+            starter_cards.push(self.market_card(SharedString::from(format!("starter-c-{i}")).into(), "ext-skills", title, detail.to_string(), Some("Starter"), action, cx));
         }
-        out.extend(self.marketplace(1,cx));
-        if self.ext.skills.is_empty() {
-            out.push(div().py(px(10.)).text_size(px(13.)).text_color(t.muted).child(tr("No skills installed yet")).into_any_element());
-        }
-        for (i, sk) in self.ext.skills.iter().enumerate() {
-            let mut desc = sk.description.clone();
-            if desc.chars().count() > 110 {
-                desc = desc.chars().take(110).collect::<String>() + "…";
-            }
-            let (p1, p2) = (sk.path.clone(), sk.path.clone());
-            let action = div()
-                .flex()
-                .child(self.ext_text_button(("sk-open", i), tr("Open"), false, cx).on_click(move |_, _, _| open_path(&p1.join("SKILL.md"))))
-                .child(self.ext_text_button(("sk-rm", i), tr("Remove"), false, cx).on_click(cx.listener(move |this, _, _, cx| {
-                    this.ext.status = Some(match config::remove_skill(&p2) {
-                        Ok(()) => (true, tr("Skill moved to ~/.vouy/trash")),
-                        Err(e) => (false, tr(&e)),
-                    });
-                    this.ext_refresh(cx);
-                    cx.notify();
-                })))
-                .into_any_element();
-            out.push(self.ext_row(div().into_any_element(), sk.name.clone(), Some(desc), action, true, cx).into_any_element());
-        }
+        out.extend(self.market_cards_grid(1, starter_cards, cx));
         let importing = self.ext.busy.as_deref() == Some("skill-import");
         out.push(
             div()
@@ -695,6 +927,21 @@ impl VouyApp {
             .id("extensions")
             .flex_1()
             .overflow_y_scroll()
+            .track_scroll(&self.ext.scroll)
+            .on_scroll_wheel(cx.listener(move |this, _, _, cx| {
+                let idx = match this.ext.tab {
+                    Tab::Servers => Some(0),
+                    Tab::Skills => Some(1),
+                    _ => None,
+                };
+                if let Some(i) = idx && !this.ext.loading[i] && this.ext.pages[i] > 0 {
+                    let max_y = this.ext.scroll.max_offset().y;
+                    let cur_y = -this.ext.scroll.offset().y;
+                    if max_y > px(0.) && cur_y >= max_y - px(240.) {
+                        this.load_market(i, cx);
+                    }
+                }
+            }))
             .child(
                 div()
                     .w_full()
@@ -743,6 +990,36 @@ fn import_skill(input: &str) -> Result<String, String> {
         return Err(tr("That repository has no SKILL.md at its top level"));
     }
     Ok(name)
+}
+
+fn title_case_slug(s: &str) -> String {
+    s.split(['-', '_', '.'])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut ch = w.chars();
+            match ch.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + ch.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_market_id(id: &str, is_mcp: bool) -> (String, String) {
+    let raw = id.trim_matches('/');
+    let (owner, slug) = match raw.split_once('-') {
+        Some((a, b)) if !a.is_empty() && !b.is_empty() && a.len() <= 18 => (Some(a), b),
+        _ => (None, raw),
+    };
+    let title = title_case_slug(raw);
+    let preview = match (owner, is_mcp) {
+        (Some(o), true) => format!("MCP server · {}", o),
+        (None, true) => format!("MCP server · {}", slug),
+        (Some(o), false) => format!("Skill playbook · {}", o),
+        (None, false) => format!("Skill playbook · {}", slug),
+    };
+    (title, preview)
 }
 
 pub fn configured_server_names(app: &VouyApp) -> Vec<String> {

@@ -240,7 +240,13 @@ fn base(path: &str) -> String {
 }
 
 fn fmt_secs(s: u64) -> String {
-    if s >= 60 { format!("{}m {}s", s / 60, s % 60) } else { format!("{s}s") }
+    if s >= 60 {
+        let m = s / 60;
+        let rem = s % 60;
+        if rem == 0 { format!("{m}m") } else { format!("{m}m {rem}s") }
+    } else {
+        format!("{s}s")
+    }
 }
 
 enum Block {
@@ -406,7 +412,7 @@ impl VouyApp {
                             .into_any_element()
                     })
                     .child(if done {
-                        div().text_size(px(13.)).line_height(px(21.)).text_color(t.muted).group_hover(group.clone(), |s| s.text_color(t.soft)).child(if secs > 0 { crate::tf!("Thought for {n}s", n = secs) } else { tr("Thought for a moment") }).into_any_element()
+                        div().text_size(px(13.)).line_height(px(21.)).text_color(t.muted).group_hover(group.clone(), |s| s.text_color(t.soft)).child(if secs > 0 { crate::tf!("Thought for {n}", n = fmt_secs(secs)) } else { tr("Thought for a moment") }).into_any_element()
                     } else {
                         shimmer(SharedString::from(format!("shm-{idx}")), tr("Thinking"), 13., cx).into_any_element()
                     })
@@ -452,7 +458,17 @@ impl VouyApp {
             .items_center()
             .gap(px(6.))
             .cursor_pointer()
-            .child(icon("explore", 14., t.faint))
+            .child(if live.is_some() {
+                icon("explore", 14., t.text)
+                    .with_animation(
+                        SharedString::from(format!("exic-{key}")),
+                        gpui::Animation::new(std::time::Duration::from_millis(1050)).repeat().with_easing(gpui::ease_in_out),
+                        |el, p| el.opacity(0.38 + ((p * std::f32::consts::TAU).sin() * 0.5 + 0.5) * 0.62),
+                    )
+                    .into_any_element()
+            } else {
+                icon("explore", 14., t.faint).into_any_element()
+            })
             .child(match live {
                 Some(c) => div().flex().min_w_0().overflow_hidden().items_center().gap(px(5.))
                     .child(shimmer(SharedString::from(format!("exs-{key}")), verb(c), 13., cx))
@@ -685,7 +701,17 @@ impl VouyApp {
             .items_center()
             .gap(px(6.))
             .cursor_pointer()
-            .child(icon(if desktop { "desktop-action" } else { "terminal" }, 14., if live.is_some() { t.text } else if failed { t.danger } else { t.faint }))
+            .child(if live.is_some() {
+                icon(if desktop { "desktop-action" } else { "terminal" }, 14., t.text)
+                    .with_animation(
+                        SharedString::from(format!("rnic-{key}")),
+                        gpui::Animation::new(std::time::Duration::from_millis(950)).repeat().with_easing(gpui::ease_in_out),
+                        |el, p| el.opacity(0.38 + ((p * std::f32::consts::TAU).sin() * 0.5 + 0.5) * 0.62),
+                    )
+                    .into_any_element()
+            } else {
+                icon(if desktop { "desktop-action" } else { "terminal" }, 14., if failed { t.danger } else { t.faint }).into_any_element()
+            })
             .child(match live {
                 Some(c) => div().flex().min_w_0().overflow_hidden().items_center().gap(px(5.))
                     .child(shimmer(SharedString::from(format!("rns-{key}")), verb(c), 13., cx))
@@ -801,8 +827,6 @@ impl VouyApp {
                         let end = if live { None } else { last_agent.or(Some(bi)) };
                         if let Some(end) = end
                             && end > st
-                            // Keep provider summaries directly accessible, not inside a second disclosure.
-                            && !(st..end).any(|k| matches!(&blocks[k], Block::One(j) if matches!(s.items[*j], Item::Thought { .. })))
                             && (st..end).any(|k| !matches!(&blocks[k], Block::One(j) if matches!(s.items[*j], Item::Agent { .. } | Item::Error(_))))
                         {
                             let secs = s.turn_secs.get(&user_idx).copied().or_else(|| {
