@@ -63,7 +63,12 @@ def engine(exe, home):
 
 def check(exe, home, workspace, port):
     profile = home / '.vouy'
-    profile.mkdir(mode=0o700)
+    # On Windows, Python's 0700 creates an explicit OWNER RIGHTS ACL rather
+    # than inheriting the profile's user SID like the desktop app does.
+    if os.name == 'nt':
+        profile.mkdir()
+    else:
+        profile.mkdir(mode=0o700)
     provider = {'protocol': 'openai-chat-completions', 'base_url': f'http://127.0.0.1:{port}/v1',
                 'auth': {'type': 'none'}, 'model_metadata': {'local-model': {}}}
     settings = {'providers': {'local': provider}, 'provider': 'local', 'models': {'local': 'local-model'}}
@@ -90,5 +95,10 @@ if __name__ == '__main__':
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             check(Path(sys.argv[1]).resolve(), home, Path(directory) / 'Test project', server.server_port)
+        except Exception:
+            if hosted_windows:
+                for path in [home / '.vouy', home / '.vouy' / 'settings.json']:
+                    subprocess.run(['icacls', str(path)], check=False)
+            raise
         finally:
             server.shutdown()
