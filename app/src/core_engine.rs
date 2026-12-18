@@ -26,6 +26,11 @@ pub fn is_gui_args(args: &[String]) -> bool {
     if args.len() == 2 && args.get(1).is_some_and(|a| a == "--gui") {
         return true;
     }
+    // Windows can supply the installed Vouy.exe name in any case. A bare
+    // desktop launch must not enter the CLI just because argv[0] is lowercase.
+    if cfg!(windows) && args.len() == 1 {
+        return true;
+    }
     if called_as_cli(args) {
         return false;
     }
@@ -82,7 +87,14 @@ mod tests {
         );
         assert!(!is_gui_args(&s(&["Vouy", "acp"])));
         assert!(!is_gui_args(&s(&["Vouy", "crew", "list"])));
+        #[cfg(not(windows))]
         assert!(!is_gui_args(&s(&["/home/me/.local/bin/vouy"])));
+        #[cfg(windows)]
+        for exe in [r"C:\Program Files\Vouy\vouy.exe", "vouy.exe", "Vouy.exe"] {
+            assert!(is_gui_args(&s(&[exe])));
+            assert!(!is_gui_args(&s(&[exe, "acp"])));
+            assert!(!is_gui_args(&s(&[exe, "--version"])));
+        }
         assert!(is_gui_args(&s(&["/Applications/Vouy.app/Contents/MacOS/Vouy"])));
         assert!(is_gui_args(&s(&["/tmp/vouy-app"])));
         assert!(!is_gui_args(&s(&["Vouy", "__vouy_runner__"])));

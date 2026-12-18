@@ -130,10 +130,6 @@ impl TextInput {
         self
     }
 
-    fn rows(&self) -> usize {
-        if self.multiline { self.content.split('\n').take(7).count() } else { 1 }
-    }
-
     fn insert_break(&mut self, _: &InsertBreak, window: &mut Window, cx: &mut Context<Self>) {
         if self.multiline { self.replace_text_in_range(None, "\n", window, cx); }
     }
@@ -657,6 +653,56 @@ impl EntityInputHandler for TextInput {
     }
 }
 
+const MAX_ROWS: usize = 7;
+
+// Soft breaks share an offset with the next row; only hard breaks consume a byte.
+fn row_ranges(text: &str, mut breaks: Vec<usize>) -> Vec<Range<usize>> {
+    breaks.sort_unstable();
+    let mut breaks = breaks.into_iter().peekable();
+    let mut rows = Vec::new();
+    let mut start = 0;
+    for part in text.split('\n') {
+        let end = start + part.len();
+        while let Some(index) = breaks.next_if(|&index| index <= end) {
+            if start < index && index < end {
+                rows.push(start..index);
+                start = index;
+            }
+        }
+        rows.push(start..end);
+        start = end + 1;
+    }
+    rows
+}
+
+fn visual_rows(
+    text: &SharedString,
+    width: Pixels,
+    font_size: Pixels,
+    run: &TextRun,
+    window: &Window,
+) -> Vec<Range<usize>> {
+    let mut breaks = Vec::new();
+    let width = (width - px(3.)).max(px(1.)); // Leave room for the caret.
+    if let Ok(lines) = window.text_system().shape_text(
+        text.clone(), font_size, std::slice::from_ref(run), Some(width), None,
+    ) {
+        let mut offset = 0;
+        for line in lines {
+            for boundary in line.wrap_boundaries() {
+                let run = &line.unwrapped_layout.runs[boundary.run_ix];
+                breaks.push(offset + run.glyphs[boundary.glyph_ix].index);
+            }
+            offset += line.text.len() + 1;
+        }
+    }
+    row_ranges(text, breaks)
+}
+
+fn cursor_row(rows: &[Range<usize>], cursor: usize) -> usize {
+    rows.partition_point(|row| row.start <= cursor).saturating_sub(1)
+}
+
 struct TextElement {
     input: Entity<TextInput>,
 }
@@ -689,8 +735,28 @@ impl Element for TextElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        style.size.height = px(22. * self.input.read(cx).rows() as f32).into();
-        (window.request_layout(style, [], cx), ())
+        let input = self.input.read(cx);
+        if !input.multiline || input.is_empty() {
+            style.size.height = px(22.).into();
+            return (window.request_layout(style, [], cx), ());
+        }
+        let text = input.shown();
+        let text_style = window.text_style();
+        let font_size = text_style.font_size.to_pixels(window.rem_size());
+        let run = text_style.to_run(text.len());
+        let layout = window.request_measured_layout(style, move |known, available, window, _| {
+            let width = known.width.unwrap_or_else(|| match available.width {
+                gpui::AvailableSpace::Definite(width) => width,
+                _ => px(0.),
+            });
+            let count = if width > px(0.) {
+                visual_rows(&text, width, font_size, &run, window).len()
+            } else {
+                text.split('\n').take(MAX_ROWS).count()
+            };
+            size(width, px(22. * count.min(MAX_ROWS) as f32))
+        });
+        (layout, ())
     }
 
     fn prepaint(
@@ -723,38 +789,41 @@ impl Element for TextElement {
             strikethrough: None,
         };
         let font_size = style.font_size.to_pixels(window.rem_size());
-        let cursor_row = input.content[..cursor].matches('\n').count();
-        let first = (cursor_row + 1).saturating_sub(input.rows());
+        let rows = if input.multiline && !input.is_empty() {
+            visual_rows(&display_text, bounds.size.width, font_size, &run, window)
+        } else {
+            vec![0..display_text.find('\n').unwrap_or(display_text.len())]
+        };
+        let cursor_row = cursor_row(&rows, cursor);
+        let first = (cursor_row + 1).saturating_sub(MAX_ROWS);
         let mut lines = Vec::new();
-        let mut offset = 0;
-        for (row, part) in display_text.split('\n').enumerate().take(first + input.rows()) {
-            if row >= first {
-                let mut runs = vec![];
-                let mut push = |len: usize, marked: bool| {
-                    if len > 0 {
-                        runs.push(TextRun { len, underline: marked.then_some(UnderlineStyle {
-                            color: Some(run.color), thickness: px(1.), wavy: false,
-                        }), ..run.clone() });
-                    }
-                };
-                if let Some(mark) = &input.marked_range {
-                    let a = mark.start.saturating_sub(offset).min(part.len());
-                    let b = mark.end.saturating_sub(offset).min(part.len());
-                    push(a, false);
-                    push(b - a, true);
-                    push(part.len() - b, false);
-                } else { push(part.len(), false); }
-                let line = window.text_system().shape_line(part.to_owned().into(), font_size, &runs, None);
-                lines.push((offset, line));
-            }
-            offset += part.len() + 1;
+        for range in rows.into_iter().skip(first).take(MAX_ROWS) {
+            let offset = range.start;
+            let part = &display_text[range];
+            let mut runs = vec![];
+            let mut push = |len: usize, marked: bool| {
+                if len > 0 {
+                    runs.push(TextRun { len, underline: marked.then_some(UnderlineStyle {
+                        color: Some(run.color), thickness: px(1.), wavy: false,
+                    }), ..run.clone() });
+                }
+            };
+            if let Some(mark) = &input.marked_range {
+                let a = mark.start.saturating_sub(offset).min(part.len());
+                let b = mark.end.saturating_sub(offset).min(part.len());
+                push(a, false);
+                push(b - a, true);
+                push(part.len() - b, false);
+            } else { push(part.len(), false); }
+            let line = window.text_system().shape_line(part.to_owned().into(), font_size, &runs, None);
+            lines.push((offset, line));
         }
         let mut scroll_x = input.scroll_x;
         let mut caret = None;
         if let Some((start, line)) = lines.get(cursor_row - first) {
             let x = line.x_for_index(cursor.saturating_sub(*start));
             scroll_x = scroll_x.max(x - bounds.size.width + px(3.)).min(x).max(px(0.));
-            if line.width <= bounds.size.width { scroll_x = px(0.); }
+            if input.multiline || line.width <= bounds.size.width { scroll_x = px(0.); }
             if selected_range.is_empty() {
                 let y = bounds.top() + px((cursor_row - first) as f32 * 22.);
                 caret = Some(fill(Bounds::new(point(bounds.left() + x - scroll_x, y), size(px(2.), px(22.))), cx.global::<Theme>().text));
@@ -871,7 +940,31 @@ impl Render for TextInput {
             .line_height(px(22.))
             .text_size(px(14.))
             .font_weight(gpui::FontWeight::NORMAL)
-            .child(div().h(px(22. * self.rows() as f32)).w_full().child(TextElement { input: cx.entity() }))
+            .child(TextElement { input: cx.entity() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cursor_row, row_ranges};
+
+    #[test]
+    fn soft_breaks_preserve_utf8_offsets_and_whitespace() {
+        let text = "hi 👋abc";
+        let rows = row_ranges(text, vec![3, 7]);
+        assert_eq!(rows, [0..3, 3..7, 7..10]);
+        assert_eq!(cursor_row(&rows, 3), 1);
+        assert_eq!(cursor_row(&rows, text.len()), 2);
+        assert_eq!(rows.into_iter().map(|r| &text[r]).collect::<String>(), text);
+    }
+
+    #[test]
+    fn hard_breaks_keep_blank_and_trailing_rows() {
+        let rows = row_ranges("abcd\n\nxy\n", vec![2, 7]);
+        assert_eq!(rows, [0..2, 2..4, 5..5, 6..7, 7..8, 9..9]);
+        assert_eq!(cursor_row(&rows, 4), 1);
+        assert_eq!(cursor_row(&rows, 5), 2);
+        assert_eq!(cursor_row(&rows, 9), 5);
     }
 }
 

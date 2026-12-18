@@ -175,7 +175,7 @@ pub struct VouyApp {
     inputs: HashMap<String, String>,
     tx: mpsc::UnboundedSender<(u64, Incoming)>,
     owners: HashMap<u64, String>,
-    starting: bool,
+    starting: Option<Arc<String>>,
     _subs: Vec<Subscription>,
 }
 
@@ -446,7 +446,7 @@ impl VouyApp {
             onboarding: (!crate::config::onboarded()).then_some(0),
             tx,
             owners: HashMap::new(),
-            starting: false,
+            starting: None,
             _subs: {
                 prefs_subs.push(sub);
                 prefs_subs.push(search_sub);
@@ -531,8 +531,13 @@ impl VouyApp {
         self.session().is_none_or(|s| s.items.is_empty() && s.permission.is_none())
     }
 
-    fn spawn_engine(&self) -> Result<Arc<Engine>, String> {
-        Engine::spawn(self.tx.clone())
+    fn spawn_engine(&self, cx: &mut Context<Self>) -> gpui::Task<Result<Arc<Engine>, String>> {
+        let tx = self.tx.clone();
+        cx.background_executor().spawn(async move {
+            let engine = Engine::spawn(tx)?;
+            engine.initialize().await?;
+            Ok(engine)
+        })
     }
 
     pub fn start_draft(&mut self, cx: &mut Context<Self>) {
@@ -543,30 +548,31 @@ impl VouyApp {
         {
             return;
         }
-        if self.starting {
+        if self.starting.as_deref() == Some(&self.cwd) {
             return;
         }
-        self.starting = true;
-        let engine = match self.spawn_engine() {
-            Ok(e) => e,
-            Err(e) => {
-                self.engine_error = Some(e);
-                self.starting = false;
-                cx.notify();
-                return;
-            }
-        };
         let cwd = self.cwd.clone();
+        // Identity distinguishes even A → B → A and resets in the same folder.
+        let request = Arc::new(cwd.clone());
+        self.starting = Some(request.clone());
+        let startup = self.spawn_engine(cx);
         cx.spawn(async move |this, cx| {
             let res = async {
-                engine.initialize().await?;
-                engine.request("session/new", json!({"cwd": cwd, "mcpServers": []})).await
+                let engine = startup.await?;
+                let v = engine.request("session/new", json!({"cwd": cwd, "mcpServers": []})).await?;
+                Ok((engine, v))
             }
             .await;
             let _ = this.update(cx, |app, cx| {
-                app.starting = false;
+                if !app.starting.as_ref().is_some_and(|current| Arc::ptr_eq(current, &request)) {
+                    return;
+                }
+                app.starting = None;
+                if app.cwd != cwd {
+                    return;
+                }
                 match res {
-                    Ok(v) => {
+                    Ok((engine, v)) => {
                         let id = v["sessionId"].as_str().unwrap_or_default().to_string();
                         let mut s = Session::new(id.clone(), cwd.clone(), None, engine.clone());
                         s.draft = true;
@@ -591,7 +597,7 @@ impl VouyApp {
                             app.sessions.remove(&k);
                         }
                         app.sessions.insert(id.clone(), s);
-                        if app.is_empty_thread() || app.active.is_none() {
+                        if app.active.is_none() {
                             app.active = Some(id);
                         }
                         app.engine_error = None;
@@ -613,6 +619,7 @@ impl VouyApp {
         if was_active {
             self.active = None;
         }
+        self.starting = None;
         self.start_draft(cx);
     }
 
@@ -776,7 +783,6 @@ impl VouyApp {
     pub fn new_thread_in(&mut self, cwd: String, cx: &mut Context<Self>) {
         self.finish_dictation(false, cx);
         crate::threads::remember(&cwd);
-        let _ = crate::db::set_pref("last_cwd", json!(&cwd));
         self.cwd = cwd;
         self.new_thread(cx);
     }
@@ -814,26 +820,32 @@ impl VouyApp {
             return;
         }
         self.refresh_git(cx);
-        let engine = match self.spawn_engine() {
-            Ok(e) => e,
-            Err(e) => {
-                self.engine_error = Some(e);
-                cx.notify();
-                return;
-            }
-        };
-        self.owners.insert(engine.key, t.id.clone());
-        self.sessions.insert(t.id.clone(), Session::new(t.id.clone(), t.workspace.clone(), Some(t.title.clone()), engine.clone()));
-        self.touch(&t.id.clone());
-        let (id, cwd) = (t.id.clone(), t.workspace.clone());
+        let startup = self.spawn_engine(cx);
+        let (id, cwd, title) = (t.id.clone(), t.workspace.clone(), t.title.clone());
         cx.spawn(async move |this, cx| {
-            let res = async {
-                engine.initialize().await?;
-                engine.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": []})).await
-            }
-            .await;
+            let result = startup.await;
+            let Ok(Some(engine)) = this.update(cx, |app, cx| {
+                if app.active.as_ref() != Some(&id) || app.sessions.contains_key(&id) {
+                    return None;
+                }
+                let engine = match result {
+                    Ok(engine) => engine,
+                    Err(e) => {
+                        app.active = None;
+                        app.engine_error = Some(e);
+                        cx.notify();
+                        return None;
+                    }
+                };
+                app.owners.insert(engine.key, id.clone());
+                app.sessions.insert(id.clone(), Session::new(id.clone(), cwd.clone(), Some(title), engine.clone()));
+                app.touch(&id);
+                cx.notify();
+                Some(engine)
+            }) else { return };
+            let res = engine.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": []})).await;
             let _ = this.update(cx, |app, cx| {
-                if let Some(s) = app.sessions.get_mut(&id) {
+                if let Some(s) = app.sessions.get_mut(&id).filter(|s| s.engine.key == engine.key) {
                     s.loaded = true;
                     s.close_thoughts();
                     match res {
@@ -846,7 +858,9 @@ impl VouyApp {
                         Err(e) => s.items.push(Item::Error(e)),
                     }
                 }
-                app.scroll.scroll_to_bottom();
+                if app.active.as_ref() == Some(&id) {
+                    app.scroll.scroll_to_bottom();
+                }
                 cx.notify();
             });
         })
@@ -868,7 +882,7 @@ impl VouyApp {
         }
         let Some(id) = self.active.clone().filter(|id| self.sessions.contains_key(id)) else {
             self.engine_error.get_or_insert_with(|| "Getting your workspace ready — try sending again in a moment.".into());
-            if !self.starting {
+            if self.active.is_none() {
                 self.start_draft(cx);
             }
             cx.notify();
@@ -1839,6 +1853,9 @@ impl VouyApp {
         if let Some(s) = self.active.as_ref().and_then(|id| self.sessions.get_mut(id)) {
             s.queue.clear();
             s.engine.notify("session/cancel", json!({"sessionId": s.id}));
+            if let Some(p) = s.permission.take() {
+                p.engine.respond(p.rpc_id, json!({"outcome": {"outcome": "cancelled"}}));
+            }
         }
         cx.notify();
     }
@@ -1859,7 +1876,12 @@ impl VouyApp {
             self.config(category).cloned()
         };
         let Some(opt) = opt else { return false };
-        let Some(value) = pick_choice(&opt.options, arg) else {
+        let value = if category == "mode" {
+            pick_permission_mode(&opt.options, arg)
+        } else {
+            pick_choice(&opt.options, arg)
+        };
+        let Some(value) = value else {
             self.engine_error = Some(crate::tf!("No {setting} matches \"{value}\"", setting = opt.name.to_lowercase(), value = arg));
             self.input.update(cx, |i, cx| i.clear(cx));
             cx.notify();
@@ -1997,7 +2019,7 @@ impl VouyApp {
             Incoming::Notification { method, params } => {
                 if method == "session/update" {
                     let sid = params["sessionId"].as_str().map(str::to_string).or(owner);
-                    if let Some(s) = sid.and_then(|id| self.sessions.get_mut(&id)) {
+                    if let Some(s) = sid.and_then(|id| self.sessions.get_mut(&id)).filter(|s| s.engine.key == key) {
                         let before = s.title.clone();
                         let update_kind = params["update"]["sessionUpdate"].as_str().unwrap_or_default();
                         let update_status = params["update"]["status"].as_str().unwrap_or_default();
@@ -2023,9 +2045,17 @@ impl VouyApp {
                 }
             }
             Incoming::Request { id, method, params } => {
-                let sid = params["sessionId"].as_str().map(str::to_string).or(owner);
-                let Some(s) = sid.and_then(|sid| self.sessions.get_mut(&sid)) else { return };
+                let Some(s) = owner.and_then(|sid| self.sessions.get_mut(&sid)).filter(|s| s.engine.key == key) else { return };
+                if params["sessionId"].as_str().is_some_and(|sid| sid != s.id) {
+                    s.engine.respond_error(id);
+                    return;
+                }
                 if method == "session/request_permission" {
+                    if s.permission.is_some() {
+                        // Never replace an unanswered prompt or leave its caller waiting.
+                        s.engine.respond(id, json!({"outcome": {"outcome": "cancelled"}}));
+                        return;
+                    }
                     let tc = &params["toolCall"];
                     let call = crate::session::ToolCall {
                         id: String::new(),
@@ -2057,8 +2087,10 @@ impl VouyApp {
                     if cx.active_window().is_none() && crate::config::notifications() {
                         crate::config::notify(&crate::i18n::tr(if question { "Vouy has a question" } else { "Vouy needs your OK" }), &title.unwrap_or_else(|| crate::i18n::tr("Task")));
                     }
-                    self.answer_input.update(cx, |i, cx| i.clear(cx));
-                    self.scroll.scroll_to_bottom();
+                    if self.active.as_ref() == Some(&s.id) {
+                        self.answer_input.update(cx, |i, cx| i.clear(cx));
+                        self.scroll.scroll_to_bottom();
+                    }
                     if crate::db::pref("sound").and_then(|v| v.as_bool()).unwrap_or(true) {
                         crate::config::play_attention_sound();
                     }
@@ -2284,9 +2316,13 @@ impl VouyApp {
                 }
             }
             Incoming::Exited(tail) => {
-                if let Some(s) = owner.and_then(|id| self.sessions.get_mut(&id))
-                    && s.running
-                {
+                self.owners.remove(&key);
+                if let Some(s) = owner.and_then(|id| self.sessions.get_mut(&id)).filter(|s| s.engine.key == key) {
+                    s.permission = None;
+                    if !s.running {
+                        cx.notify();
+                        return;
+                    }
                     s.running = false;
                     s.recovery = None;
                     crate::computer::hide_overlay();
@@ -2453,6 +2489,12 @@ pub fn remembered_choices(config: &mut [ConfigOption]) -> Vec<(String, String)> 
     out
 }
 
+// A partial or empty word must never select a more permissive mode.
+fn pick_permission_mode(options: &[crate::session::Choice], arg: &str) -> Option<String> {
+    if arg.is_empty() { return None; }
+    options.iter().find(|c| c.value.eq_ignore_ascii_case(arg) || c.name.eq_ignore_ascii_case(arg)).map(|c| c.value.clone())
+}
+
 pub fn pick_choice(options: &[crate::session::Choice], arg: &str) -> Option<String> {
     let a = arg.to_lowercase();
     let a = match a.as_str() {
@@ -2477,6 +2519,15 @@ mod typed_tests {
 
     fn c(v: &str, n: &str) -> Choice {
         Choice { value: v.into(), name: n.into(), group: None, efforts: None }
+    }
+
+    #[test]
+    fn permission_mode_requires_an_explicit_choice() {
+        let modes = [c("full", "Full access"), c("ask", "Ask first")];
+        assert_eq!(super::pick_permission_mode(&modes, ""), None);
+        assert_eq!(super::pick_permission_mode(&modes, "access"), None);
+        assert_eq!(super::pick_permission_mode(&modes, "ASK").as_deref(), Some("ask"));
+        assert_eq!(super::pick_permission_mode(&modes, "Full access").as_deref(), Some("full"));
     }
 
     #[test]

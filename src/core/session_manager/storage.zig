@@ -324,12 +324,20 @@ pub const Storage = struct {
         if (hooks) if (s.fault) |f| try f.noteSync(s, file);
     }
 
-    /// Makes created, renamed and removed names inside `dir` durable.
+    /// Makes changed names durable where directory fsync is supported.
     pub fn syncDir(s: Storage, dir: Dir) Error!void {
+        return s.syncDirFor(dir, builtin.target.os.tag);
+    }
+
+    fn syncDirFor(s: Storage, dir: Dir, comptime os: std.Target.Os.Tag) Error!void {
         try s.alive();
         try s.mutate();
-        const as_file: Io.File = .{ .handle = dir.handle.handle, .flags = .{ .nonblocking = false } };
-        as_file.sync(s.io) catch |err| return translate(err);
+        // Windows listing handles lack the write access NtFlushBuffersFile
+        // requires. Keep file sync mandatory, but don't flush a directory as a file.
+        if (os != .windows) {
+            const as_file: Io.File = .{ .handle = dir.handle.handle, .flags = .{ .nonblocking = false } };
+            as_file.sync(s.io) catch |err| return translate(err);
+        }
         if (hooks) if (s.fault) |f| try f.noteDirSync(s, dir);
     }
 
@@ -810,6 +818,52 @@ test "a second exclusive lock on the same file is refused" {
     try testing.expect(!try s.tryLock(second));
     s.unlock(first);
     try testing.expect(try s.tryLock(second));
+}
+
+test "Windows skips only directory flushes, not file sync permission errors" {
+    const Denied = struct {
+        fn sync(_: ?*anyopaque, _: Io.File) Io.File.SyncError!void {
+            return error.AccessDenied;
+        }
+    };
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var io = testing.io;
+    var table = io.vtable.*;
+    table.fileSync = Denied.sync;
+    io.vtable = &table;
+    const s: Storage = .{ .io = io };
+    const root = testRoot(&tmp);
+    const file = try s.createFile(root, "log.jsonl");
+    defer s.closeFile(file);
+    try s.syncDirFor(root, .windows);
+    try testing.expectError(error.Refused, s.syncDirFor(root, .linux));
+    try testing.expectError(error.Refused, s.sync(file));
+}
+
+test "session publication syncs the log and publishes the staged directory" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const s: Storage = .{ .io = testing.io };
+    const root = testRoot(&tmp);
+    {
+        const staged = try s.ensureDir(root, "staged");
+        defer s.closeDir(staged);
+        const file = try s.createFile(staged, "log.jsonl");
+        defer s.closeFile(file);
+        try s.writeAt(file, "{}\n", 0);
+        try s.sync(file);
+        try s.syncDir(staged);
+    }
+    try s.rename(root, "staged", root, "session");
+    try s.syncDir(root);
+    const published = try s.openDir(root, "session");
+    defer s.closeDir(published);
+    const log = try s.openFile(published, "log.jsonl", .read_only);
+    defer s.closeFile(log);
+    var bytes: [3]u8 = undefined;
+    const n = try s.readAt(log, &bytes, 0);
+    try testing.expectEqualStrings("{}\n", bytes[0..n]);
 }
 
 test "write, read, cut, rename and link round trip" {

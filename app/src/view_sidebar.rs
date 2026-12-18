@@ -581,7 +581,7 @@ impl VouyApp {
                     .items_center()
                     .px(px(10.))
                     .map(crate::ui::window_drag)
-                    .when(cfg!(target_os = "linux"), |d| d.child(div().pl(px(6.)).child(crate::ui::wordmark(13., t.text))))
+                    .when(cfg!(any(target_os = "linux", windows)), |d| d.child(div().pl(px(6.)).child(crate::ui::wordmark(13., t.text))))
                     .child(div().flex_1())
                     .child(self.nav_arrows(cx))
                     .when(self.crew.open, |d| {

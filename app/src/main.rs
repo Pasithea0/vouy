@@ -289,6 +289,23 @@ fn main() {
     });
 }
 
+#[cfg(windows)]
+fn round_native_window(window: &gpui::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, value: *const u32, size: u32) -> i32;
+    }
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
+    // DWM applies this preference only to restored windows. Older systems ignore it.
+    unsafe {
+        DwmSetWindowAttribute(handle.hwnd.get(), DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND, size_of::<u32>() as u32);
+    }
+}
+
 fn open_main(cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
     cx.open_window(
@@ -312,6 +329,8 @@ fn open_main(cx: &mut App) {
             ..Default::default()
         },
         |window, cx| {
+            #[cfg(windows)]
+            round_native_window(window);
             let view = cx.new(|cx| app::VouyApp::new(window, cx));
             view.update(cx, |app, cx| app.restore_draft(cx));
             let input = view.read(cx).input.clone();
