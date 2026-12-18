@@ -28,7 +28,7 @@ pub struct Provider {
 }
 
 const BUILTIN: [(&str, &str, &str, &str); 2] = [
-    ("grok", "Grok", "grok", "grok"),
+    ("grok", "Grok Build", "grok", "grok"),
     ("codex", "ChatGPT", "codex", "chatgpt"),
 ];
 
@@ -627,9 +627,20 @@ pub struct Preset {
     pub key: bool,
 }
 
-pub const PRESETS: [Preset; 36] = [
+pub fn provider_console(name: &str) -> Option<&'static str> {
+    match name {
+        "meta-muse" => Some("https://dev.meta.ai/"),
+        "anthropic" => Some("https://platform.claude.com/settings/keys"),
+        "gemini" => Some("https://aistudio.google.com/apikey"),
+        "opencode-zen" => Some("https://opencode.ai/zen"),
+        _ => None,
+    }
+}
+
+pub const PRESETS: [Preset; 37] = [
     Preset { name: "copilot", label: "GitHub Copilot", url: "https://api.githubcopilot.com", protocol: 0, model: "gpt-4.1", key: false },
     Preset { name: "openrouter", label: "OpenRouter", url: "https://openrouter.ai/api/v1", protocol: 0, model: "openrouter/auto", key: true },
+    Preset { name: "meta-muse", label: "Meta Muse", url: "https://api.meta.ai/v1", protocol: 0, model: "muse-spark-1.3", key: true },
     Preset { name: "anthropic", label: "Anthropic (Claude Sonnet, Opus)", url: "https://api.anthropic.com/v1", protocol: 1, model: "claude-sonnet-4-5", key: true },
     Preset { name: "deepseek", label: "DeepSeek", url: "https://api.deepseek.com/v1", protocol: 0, model: "deepseek-chat", key: true },
     Preset { name: "xai", label: "xAI", url: "https://api.x.ai/v1", protocol: 0, model: "", key: true },

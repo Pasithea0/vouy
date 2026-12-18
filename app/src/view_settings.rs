@@ -635,7 +635,13 @@ impl VouyApp {
             .flex_col()
             .child(div().flex().items_center().gap(px(12.)).child(lead).child(row.flex_1()))
             .when(editing, |d| {
-                d.child(
+                d.when_some(config::provider_console(&p.name), |d,url| {
+                    d.child(div().pl(px(32.)).pb(px(8.)).flex().items_center().gap(px(10.))
+                        .child(self.link("provider-console", tr("Open provider console"), false, cx)
+                            .on_click(move |_, _, cx| cx.open_url(url)))
+                        .child(div().text_size(px(12.)).text_color(Theme::get(cx).muted)
+                            .child(tr("API usage may be billed separately."))))
+                }).child(
                     div()
                         .pb(px(12.))
                         .pl(px(32.))
@@ -1795,6 +1801,7 @@ impl VouyApp {
     fn page_about(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
         let changelog: &[(&str, &str)] = &[
+            ("0.1.22", "Meta Muse, provider console shortcuts and clearer API setup."),
             ("0.1.21", "Wrapped messages, compact command output and more reliable task titles."),
             ("0.1.20", "Aligned window corners, transparent window controls and the original thinking icon."),
             ("0.1.19", "Standard run budget now has no step or input token limit."),
