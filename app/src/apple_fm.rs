@@ -112,6 +112,22 @@ fn context_size() -> usize {
     0
 }
 
+pub fn use_available_default() -> bool {
+    if !cfg!(vouy_fm) || availability() != 0 {
+        return false;
+    }
+    let (selected, providers) = crate::config::providers();
+    if selected.is_some() || providers.iter().any(|p| p.connected && p.name != "apple") {
+        return false;
+    }
+    if !providers.iter().any(|p| p.name == "apple" && p.model.as_deref() == Some(MODEL)
+        && p.base_url.as_deref().is_some_and(|url| url.starts_with("http://127.0.0.1:"))) {
+        return false;
+    }
+    crate::config::set_default_model(&format!("apple/{MODEL}"));
+    crate::config::providers().0.as_deref() == Some("apple")
+}
+
 pub fn start() {
     if !cfg!(vouy_fm) {
         return;

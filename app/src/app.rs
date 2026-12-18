@@ -177,6 +177,7 @@ pub struct VouyApp {
     tx: mpsc::UnboundedSender<(u64, Incoming)>,
     owners: HashMap<u64, String>,
     starting: Option<Arc<String>>,
+    pub(crate) needs_provider: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -449,6 +450,7 @@ impl VouyApp {
             tx,
             owners: HashMap::new(),
             starting: None,
+            needs_provider: false,
             _subs: {
                 prefs_subs.push(sub);
                 prefs_subs.push(search_sub);
@@ -575,7 +577,7 @@ impl VouyApp {
                         }
                     }
                 }
-                Ok((engine, sid.to_owned(), config))
+                Ok::<_, String>((engine, sid.to_owned(), config))
             }
             .await;
             let _ = this.update(cx, |app, cx| {
@@ -605,7 +607,15 @@ impl VouyApp {
                             app.active = Some(id.clone());
                         }
                         if app.active.as_deref() == Some(id.as_str()) {
+                            app.needs_provider = false;
                             app.engine_error = None;
+                        }
+                    }
+                    Err(e) if app.active.is_none() && e.contains("AI_GATEWAY_API_KEY") => {
+                        app.needs_provider = true;
+                        if crate::apple_fm::use_available_default() {
+                            app.needs_provider = false;
+                            app.start_draft(cx);
                         }
                     }
                     Err(e) if app.active.is_none() => app.engine_error = Some(e),
@@ -883,7 +893,7 @@ impl VouyApp {
         if text.is_empty() && self.attachments.is_empty() {
             return;
         }
-        if !crate::config::has_connected_provider() && self.config("model").is_none() {
+        if (self.needs_provider && self.active.is_none()) || (!crate::config::has_connected_provider() && self.config("model").is_none()) {
             self.engine_error = None;
             self.show_settings(crate::view_settings::Section::Providers, cx);
             cx.notify();

@@ -1802,7 +1802,7 @@ impl VouyApp {
                             .when(compact, |d| d.child(div().flex_1().min_w_0().child(self.input.clone())))
                             .when(!compact, |d| d.children(self.config_chip("mode", cx)).child(spacer()))
                             .children(self.model_selector(cx).or_else(|| {
-                                (!crate::config::has_connected_provider()).then(|| {
+                                (self.needs_provider || !crate::config::has_connected_provider()).then(|| {
                                     div()
                                         .id("connect-provider-pill")
                                         .h(px(28.))
