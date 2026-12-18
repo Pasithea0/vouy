@@ -51,6 +51,7 @@ mod threads;
 mod route;
 mod tray;
 mod tides;
+mod integrations;
 mod ui;
 mod dictation;
 mod view_chat;
@@ -72,6 +73,7 @@ fn main() {
     crash::install();
     let args = core_engine::normalize_args(std::env::args().collect());
     match args.get(1).map(String::as_str) {
+        Some("telegram") => { if let Err(error)=integrations::telegram(){ eprintln!("{error}"); std::process::exit(1); } return; }
         Some("copilot-token") => std::process::exit(copilot::print_token()),
         Some("kimi-token") => std::process::exit(kimi::print_token()),
         Some("provider-key") => std::process::exit(config::print_provider_key(args.get(2).map(String::as_str).unwrap_or_default())),

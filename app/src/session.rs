@@ -460,3 +460,28 @@ pub fn save_turn_secs(sid: &str, ord: usize, secs: u64) {
 pub fn saved_turns(sid: &str) -> Value {
     crate::db::pref(&format!("turns:{sid}")).unwrap_or_default()
 }
+
+pub fn recover_text(id: &str) -> Vec<Item> {
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_')) {
+        return Vec::new();
+    }
+    let path = crate::config::dir().join("sessions/v2").join(id).join("log.jsonl");
+    let Ok(mut file) = std::fs::File::open(path) else { return Vec::new() };
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let start = file.metadata().map(|m| m.len().saturating_sub(LIMIT)).unwrap_or(0);
+    if file.seek(SeekFrom::Start(start)).is_err() { return Vec::new(); }
+    let mut items = std::collections::VecDeque::new();
+    for line in BufReader::new(file.take(LIMIT)).lines().map_while(Result::ok) {
+        let Ok(record) = serde_json::from_str::<Value>(&line) else { continue };
+        let Some(text) = record["data"]["text"].as_str() else { continue };
+        let item = match record["type"].as_str() {
+            Some("user") => Item::User { text: crate::threads::visible_prompt(text).to_string(), mid: None },
+            Some("assistant") => Item::Agent { text: text.to_string(), mid: None },
+            _ => continue,
+        };
+        if items.len() == 80 { items.pop_front(); }
+        items.push_back(item);
+    }
+    items.into()
+}

@@ -761,9 +761,24 @@ impl VouyApp {
                 .child(div().flex_1().min_w_0().child(self.prefs.provider_search.clone()))
                 .into_any_element(),
         );
+        let mut clients = Vec::new();
+        for &(name, command) in &crate::integrations::CLIENTS {
+            if !hits(name, command) { continue; }
+            let action = button(SharedString::from(format!("cli-{name}")), tr("Open terminal"), false, cx)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Err(e)=crate::integrations::launch(command) {
+                        this.engine_error=Some(format!("{command}: {e}"));
+                        cx.notify();
+                    }
+                })).into_any_element();
+            clients.push(self.row(name, Some(command.into()), action, cx).into_any_element());
+        }
         let rows: Vec<AnyElement> = builtin.iter().filter(|p| hits(&p.name, &p.label)).map(|p| self.provider_row(p, cx)).collect();
         if !rows.is_empty() {
             out.push(self.group("Connect", rows, cx));
+        }
+        if !clients.is_empty() {
+            out.push(self.group("Installed CLI sign-in · separate from Vouy models", clients, cx));
         }
         let mut rows: Vec<AnyElement> = custom.iter().filter(|p| hits(&p.name, &p.label)).map(|p| self.provider_row(p, cx)).collect();
         for i in 0..config::PRESETS.len() {
@@ -1801,6 +1816,7 @@ impl VouyApp {
     fn page_about(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
         let changelog: &[(&str, &str)] = &[
+            ("0.1.23", "Task timing, project menus and faster conversation updates."),
             ("0.1.22", "Meta Muse, provider console shortcuts and clearer API setup."),
             ("0.1.21", "Wrapped messages, compact command output and more reliable task titles."),
             ("0.1.20", "Aligned window corners, transparent window controls and the original thinking icon."),

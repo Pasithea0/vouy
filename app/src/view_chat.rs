@@ -776,6 +776,7 @@ impl VouyApp {
             }
             blocks.push(Block::One(i));
         }
+        let mut durations = std::collections::HashMap::new();
         let mut groups: std::collections::HashMap<usize, (usize, usize, u64, usize)> = Default::default();
         {
             let mut seg_start: Option<usize> = None;
@@ -791,6 +792,12 @@ impl VouyApp {
                     if let Some(st) = seg_start {
                         let live = running && bi == n;
                         let last_agent = (st..bi).rev().find(|k| matches!(&blocks[*k], Block::One(j) if matches!(s.items[*j], Item::Agent { .. })));
+                        if !live && let Some(last) = last_agent {
+                            let duration = s.turn_secs.get(&user_idx).copied().or_else(|| {
+                                saved_turns.get_or_insert_with(|| crate::session::saved_turns(&s.id)).get(ord.to_string()).and_then(|v| v.as_u64())
+                            });
+                            if let Some(secs) = duration { durations.insert(last, secs.max(1)); }
+                        }
                         let end = if live { None } else { last_agent.or(Some(bi)) };
                         if let Some(end) = end
                             && end > st
@@ -803,6 +810,7 @@ impl VouyApp {
                             }).unwrap_or_else(|| {
                                 (st..end).filter_map(|k| if let Block::One(j) = &blocks[k] { if let Item::Thought { secs, .. } = &s.items[*j] { Some(*secs) } else { None } } else { None }).sum()
                             });
+                            durations.remove(&end);
                             groups.insert(st, (st, end, secs, user_idx));
                         }
                     }
@@ -895,6 +903,10 @@ impl VouyApp {
                 prev_kind = "tool";
                 bi = end;
                 continue;
+            }
+            if let Some(&secs) = durations.get(&bi) {
+                out.push(div().pt(px(12.)).text_size(px(12.5)).text_color(t.muted)
+                    .child(crate::tf!("Worked for {n}", n = fmt_secs(secs))).into_any_element());
             }
             let anchor_idx = block_anchor(&blocks[bi]);
             let (kind, el) = self.render_block(s, &blocks, bi, running, &mut last_user, cx);

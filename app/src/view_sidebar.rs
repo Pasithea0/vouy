@@ -108,6 +108,7 @@ impl VouyApp {
             }
             let open = !query.is_empty() || !self.collapsed.contains(&p.path);
             let group = SharedString::from(format!("proj-{}", p.path));
+            let context_path = p.path.clone();
             let (path, path2) = (p.path.clone(), p.path.clone());
             list = list.child(FadingRow(
                 div()
@@ -143,7 +144,7 @@ impl VouyApp {
                                 }))
                                 .size(px(22.))
                                 .rounded(px(7.))
-                                .when(!style_open, |d| d.invisible().group_hover(group.clone(), |s| s.visible())),
+                                ,
                             )
                             .children(style_open.then(|| self.project_style_menu(&p.path, cx)))
                     })
@@ -157,6 +158,11 @@ impl VouyApp {
                         .invisible()
                         .group_hover(group, |s| s.visible()),
                     )
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.menu = Some(format!("style:{context_path}"));
+                        cx.notify();
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.collapsed.remove(&path) {
                             this.collapsed.insert(path.clone());
@@ -174,6 +180,7 @@ impl VouyApp {
                 let thread = (*th).clone();
                 let title = th.title.clone();
                 let hover_id = th.id.clone();
+                let context_id = th.id.clone();
                 let confirm = self.menu.as_deref() == Some(format!("del:{}", th.id).as_str());
                 let show_actions = confirm || self.hover_thread.as_deref() == Some(th.id.as_str());
                 list = list.child(FadingRow(
@@ -197,6 +204,11 @@ impl VouyApp {
                                 this.hover_thread = None;
                                 cx.notify();
                             }
+                        }))
+                        .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.hover_thread = Some(context_id.clone());
+                            cx.notify();
                         }))
                         .tooltip(move |_, cx| cx.new(|_| ThreadTitleTooltip(title.clone())).into())
                         .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(if sel { t.text } else { t.muted }).child(th.title.clone()))
@@ -609,6 +621,8 @@ impl VouyApp {
 
     fn project_style_menu(&self, path: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = *Theme::get(cx);
+        let archive_ids: Vec<_> = self.projects.iter().filter(|p| p.path == path).flat_map(|p| &p.threads)
+            .filter(|t| !self.archived.contains(&t.id) && !self.sessions.get(&t.id).is_some_and(|s|s.running)).map(|t|t.id.clone()).collect();
         let (current, color) = crate::config::project_style(path);
         let mut icons = div().flex().flex_wrap().gap(px(2.)).w(px(196.));
         for (i, name) in crate::config::PROJECT_ICONS.iter().enumerate() {
@@ -713,6 +727,16 @@ impl VouyApp {
                                 cx.notify();
                             })))
                             .child(row("pm-pin", if pinned { "pin-off" } else { "pin" }, tr(if pinned { "Unpin" } else { "Pin to top" }), t.soft).on_click(cx.listener(move |this, _, _, cx| this.toggle_pin(p1.clone(), cx))))
+                            .when(!archive_ids.is_empty(), |d| d.child(row("pm-archive", "archive", tr("Archive chats"), t.soft).on_click(cx.listener(move |this, _, _, cx| {
+                                this.menu=None;
+                                let mut archived = this.archived.clone();
+                                archived.extend(archive_ids.iter().cloned());
+                                match crate::db::set_pref("archived_threads", serde_json::json!(archived)) {
+                                    Ok(()) => this.archived=archived,
+                                    Err(e) => this.engine_error=Some(e),
+                                }
+                                cx.notify();
+                            }))))
                             .child(row("pm-hide", "trash", tr("Remove from sidebar"), t.danger).on_click(cx.listener(move |this, _, _, cx| this.hide_project(p2.clone(), cx))))
                     }),
             ),

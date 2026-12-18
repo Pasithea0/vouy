@@ -11,20 +11,20 @@ use std::{
 pub struct Companion(pub &'static str, pub f32, pub usize);
 
 fn alpha_style(enabled: Option<bool>, style: Option<u64>) -> Option<usize> {
-    if enabled != Some(true) { return None; }
+    if enabled == Some(false) { return None; }
     Some(style.filter(|n| *n < pip::NAMES.len() as u64).unwrap_or(0) as usize)
 }
 
 pub fn selected() -> Option<usize> {
     let enabled = crate::db::pref("companion_alpha").and_then(|v| v.as_bool());
-    let style = (enabled == Some(true)).then(|| crate::db::pref("companion_style").and_then(|v| v.as_u64())).flatten();
+    let style = (enabled != Some(false)).then(|| crate::db::pref("companion_style").and_then(|v| v.as_u64())).flatten();
     alpha_style(enabled, style)
 }
 
 #[test]
-fn alpha_requires_explicit_opt_in() {
+fn alpha_respects_explicit_opt_out() {
     for style in [None, Some(0), Some(3), Some(u64::MAX)] {
-        assert_eq!(alpha_style(None, style), None);
+        assert_eq!(alpha_style(None, style), alpha_style(Some(true), style));
         assert_eq!(alpha_style(Some(false), style), None);
     }
     assert_eq!(alpha_style(Some(true), Some(3)), Some(3));

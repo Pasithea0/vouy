@@ -832,6 +832,9 @@ impl VouyApp {
         self.active = Some(t.id.clone());
         self.scroll = ScrollHandle::new();
         self.scroll.scroll_to_bottom();
+        if self.sessions.get(&t.id).is_some_and(|s| !s.loaded && !s.running && matches!(s.items.last(), Some(Item::Error(_)))) {
+            if let Some(old) = self.sessions.remove(&t.id) { self.owners.remove(&old.engine.key); }
+        }
         if self.sessions.contains_key(&t.id) {
             self.touch(&t.id.clone());
             self.refresh_git(cx);
@@ -863,9 +866,13 @@ impl VouyApp {
                 Some(engine)
             }) else { return };
             let res = engine.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": []})).await;
+            let mut recovered = if res.is_err() {
+                let session_id = id.clone();
+                cx.background_executor().spawn(async move { crate::session::recover_text(&session_id) }).await
+            } else { Vec::new() };
             let _ = this.update(cx, |app, cx| {
                 if let Some(s) = app.sessions.get_mut(&id).filter(|s| s.engine.key == engine.key) {
-                    s.loaded = true;
+                    s.loaded = res.is_ok();
                     s.close_thoughts();
                     match res {
                         Ok(v) => {
@@ -874,7 +881,10 @@ impl VouyApp {
                                 s.config = cfg;
                             }
                         }
-                        Err(e) => s.items.push(Item::Error(e)),
+                        Err(e) => {
+                            if s.items.is_empty() { s.items.append(&mut recovered); }
+                            s.items.push(Item::Error(format!("{e} · {}", crate::i18n::tr("Read only. Reopen the task to retry."))));
+                        }
                     }
                 }
                 if app.active.as_ref() == Some(&id) {
@@ -911,7 +921,16 @@ impl VouyApp {
             return;
         }
 
+        if self.sessions.get(&id).is_some_and(|s| !s.loaded && !s.draft) {
+            self.engine_error = Some(crate::i18n::tr("Reopen this task to retry loading before sending."));
+            cx.notify();
+            return;
+        }
         let mut prompt = Vec::new();
+        if text.to_lowercase().contains("tide") && ["schedule", "create", "set up", "every"].iter().any(|w|text.to_lowercase().contains(w)) {
+            let exe = std::env::current_exe().unwrap_or_default();
+            prompt.push(json!({"type":"text","text":format!("For an explicitly requested recurring Vouy Tide use the installed executable {:?} with arguments tides add <prompt> --name <name> --folder <absolute project> --access read --every <interval>. Check tides --help for valid values first. Confirm unclear schedules or permissions. Verify with tides list.",exe)}));
+        }
         if !text.is_empty() {
             prompt.push(json!({"type": "text", "text": text}));
         }
@@ -1020,9 +1039,9 @@ impl VouyApp {
                     crate::computer::hide_overlay();
                     if let Some(st) = s.started {
                         let u = s.turn_user;
-                        s.turn_secs.insert(u, st.elapsed().as_secs());
+                        s.turn_secs.insert(u, st.elapsed().as_secs().max(1));
                         let ord = s.items[..u.min(s.items.len())].iter().filter(|i| matches!(i, Item::User { .. })).count();
-                        crate::session::save_turn_secs(&s.id, ord, st.elapsed().as_secs());
+                        crate::session::save_turn_secs(&s.id, ord, st.elapsed().as_secs().max(1));
                     }
                     s.close_thoughts();
                     let title = s.title.clone().unwrap_or_else(|| crate::i18n::tr("Task"));
@@ -1038,7 +1057,7 @@ impl VouyApp {
                         crate::config::notify(&crate::i18n::tr(if ok { "Task finished" } else { "Task stopped" }), &title);
                     }
                     if ok && crate::db::pref("sound").and_then(|v| v.as_bool()).unwrap_or(true) {
-                        crate::config::play_done_sound();
+                        std::thread::spawn(crate::config::play_done_sound);
                     }
                     if let Some(to) = crate::config::imessage_to() {
                         let text = crate::config::human_status(&title, ok);
@@ -1074,7 +1093,7 @@ impl VouyApp {
                     app.start_turn(sid, prompt, cx);
                 }
                 app.sync_awake();
-                app.refresh_threads();
+                app.sync_thread_titles();
                 cx.notify();
             });
         })
@@ -1804,6 +1823,10 @@ impl VouyApp {
                 self.insert_thread(&id, &cwd, title);
             }
         }
+        self.sync_thread_titles();
+    }
+
+    fn sync_thread_titles(&mut self) {
         for p in &mut self.projects {
             for t in &mut p.threads {
                 if let Some(s) = self.sessions.get(&t.id)
@@ -2393,9 +2416,9 @@ impl VouyApp {
                     crate::computer::hide_overlay();
                     if let Some(st) = s.started {
                         let u = s.turn_user;
-                        s.turn_secs.insert(u, st.elapsed().as_secs());
+                        s.turn_secs.insert(u, st.elapsed().as_secs().max(1));
                         let ord = s.items[..u.min(s.items.len())].iter().filter(|i| matches!(i, Item::User { .. })).count();
-                        crate::session::save_turn_secs(&s.id, ord, st.elapsed().as_secs());
+                        crate::session::save_turn_secs(&s.id, ord, st.elapsed().as_secs().max(1));
                     }
                     s.close_thoughts();
                     s.items.push(Item::Error(if tail.is_empty() { "Session disconnected. Send again to reconnect.".into() } else { tail }));
