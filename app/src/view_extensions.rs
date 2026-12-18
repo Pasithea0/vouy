@@ -1,5 +1,6 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 
 use gpui::{AnyElement, Context, Entity, IntoElement, ParentElement, SharedString, Styled, Subscription, div, prelude::*, px, relative};
 use serde_json::Value;
@@ -21,19 +22,43 @@ pub enum Tab {
     Plugins,
 }
 
-const TABS: [(Tab, &str); 5] = [(Tab::Connectors, "Connectors"), (Tab::Servers, "MCP servers"), (Tab::Skills, "Skills"), (Tab::Agents, "Subagents and rules"), (Tab::Plugins, "Hooks")];
-
+#[derive(Clone, Debug)]
 pub struct Server {
     pub name: String,
     pub source: String,
     pub transport: String,
     pub status: String,
+    pub tools: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MarketItem {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub description: String,
+    pub category: String,
+    pub rating: String,
+    pub rating_val: f32,
+    pub installs: String,
+    pub stars: String,
+    pub avatar_url: String,
+    pub avatar_path: Option<PathBuf>,
+    pub github_url: String,
+    pub page_url: String,
+    pub featured: bool,
+    pub starter: bool,
+    pub is_mcp: bool,
 }
 
 pub struct Ext {
-    market: [Vec<String>; 2],
+    market: [Vec<MarketItem>; 2],
     pages: [usize; 2],
     loading: [bool; 2],
+    tag: [String; 2],
+    selected: [Option<String>; 2],
+    subtab: [usize; 2],
+    avatar_inflight: HashSet<String>,
     scroll: gpui::ScrollHandle,
     pub open: bool,
     pub tab: Tab,
@@ -42,6 +67,14 @@ pub struct Ext {
     pub target: Entity<TextInput>,
     pub agent_name: Entity<TextInput>,
     pub repo: Entity<TextInput>,
+    tg_open: bool,
+    tg_allow_all: bool,
+    tg_all_models: bool,
+    tg_token: Entity<TextInput>,
+    tg_owner: Entity<TextInput>,
+    tg_models: Entity<TextInput>,
+    tg_proc: Option<Child>,
+    tg_status: Option<(bool, String)>,
     pub servers: Vec<Server>,
     pub skills: Vec<config::Skill>,
     pub busy: Option<String>,
@@ -49,15 +82,119 @@ pub struct Ext {
     pub hooks: Option<Result<crate::hooks::HookList, String>>,
 }
 
+fn telegram_config_path() -> PathBuf {
+    config::dir().join("telegram.json")
+}
+
+fn load_telegram_config() -> Value {
+    std::fs::read_to_string(telegram_config_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn save_telegram_config(token: &str, owner: &str, models: &str, allow_all: bool, all_models: bool, enabled: bool) {
+    let val = serde_json::json!({
+        "token": token,
+        "owner": owner,
+        "models": models,
+        "allow_all": allow_all,
+        "all_models": all_models,
+        "enabled": enabled,
+    });
+    let _ = config::write_private(&telegram_config_path(), &val);
+}
+
+fn spawn_telegram_process(token: &str, owner: &str, models: &str, allow_all: bool) -> Result<Child, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("telegram")
+        .env("VOUY_TELEGRAM_TOKEN", token)
+        .env("VOUY_TELEGRAM_OWNER", owner)
+        .env("VOUY_TELEGRAM_MODELS", models)
+        .env("VOUY_TELEGRAM_ALLOW_ALL", if allow_all { "1" } else { "0" })
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn().map_err(|e| e.to_string())
+}
+
 impl Ext {
     pub fn new(cx: &mut Context<VouyApp>) -> (Self, Vec<Subscription>) {
-        let search = cx.new(|cx| TextInput::new("Search marketplace, servers, and skills...", cx).translated());
+        let search = cx.new(|cx| TextInput::new("Search marketplace, tags, servers, and skills...", cx).translated());
         let name = cx.new(|cx| TextInput::new("Name", cx).translated());
         let target = cx.new(|cx| TextInput::new("URL or command", cx).translated());
         let agent_name = cx.new(|cx| TextInput::new("Agent name", cx).translated());
         let repo = cx.new(|cx| TextInput::new("Git address of a skill, like github.com/user/skill", cx).translated());
-        let subs = [&search, &name, &target, &agent_name, &repo].iter().map(|e| cx.subscribe(*e, |_, _, _: &InputEvent, cx| cx.notify())).collect();
-        (Self { market: Default::default(), pages: [0; 2], loading: [false; 2], scroll: gpui::ScrollHandle::new(), open: false, tab: Tab::Connectors, search, name, target, agent_name, repo, servers: vec![], skills: vec![], busy: None, status: None, hooks: None }, subs)
+        let tg_token = cx.new(|cx| TextInput::new("Bot token from @BotFather", cx).masked());
+        let tg_owner = cx.new(|cx| TextInput::new("Your numeric Telegram user ID", cx));
+        let tg_models = cx.new(|cx| TextInput::new("Allowed models (optional, comma-separated)", cx));
+        let cfg = load_telegram_config();
+        let saved_token = cfg["token"].as_str().unwrap_or("").to_string();
+        let saved_owner = cfg["owner"].as_str().map(str::to_string)
+            .or_else(|| crate::db::pref("telegram_owner").and_then(|v| v.as_str().map(str::to_string)))
+            .unwrap_or_default();
+        let saved_models = cfg["models"].as_str().map(str::to_string)
+            .or_else(|| crate::db::pref("telegram_models").and_then(|v| v.as_str().map(str::to_string)))
+            .unwrap_or_default();
+        let tg_allow_all = cfg["allow_all"].as_bool().unwrap_or(false);
+        let tg_all_models = cfg["all_models"].as_bool().unwrap_or(saved_models.is_empty());
+        let tg_enabled = cfg["enabled"].as_bool().unwrap_or(false);
+        if !saved_token.is_empty() {
+            tg_token.update(cx, |i, cx| i.set_text(saved_token.clone(), cx));
+        }
+        if !saved_owner.is_empty() {
+            tg_owner.update(cx, |i, cx| i.set_text(saved_owner.clone(), cx));
+        }
+        if !saved_models.is_empty() {
+            tg_models.update(cx, |i, cx| i.set_text(saved_models.clone(), cx));
+        }
+        let (tg_proc, tg_status) = if tg_enabled && saved_token.contains(':') && saved_owner.parse::<i64>().unwrap_or(0) > 0 {
+            let eff_models = if tg_all_models { "" } else { saved_models.as_str() };
+            match spawn_telegram_process(&saved_token, &saved_owner, eff_models, tg_allow_all) {
+                Ok(child) => (Some(child), Some((true, tr("Telegram bot is running in the background")))),
+                Err(e) => (None, Some((false, e))),
+            }
+        } else {
+            (None, None)
+        };
+        let subs = [&search, &name, &target, &agent_name, &repo, &tg_token, &tg_owner, &tg_models]
+            .iter()
+            .map(|e| cx.subscribe(*e, |_, _, _: &InputEvent, cx| cx.notify()))
+            .collect();
+        (
+            Self {
+                market: Default::default(),
+                pages: [0; 2],
+                loading: [false; 2],
+                tag: ["All".into(), "All".into()],
+                selected: [None, None],
+                subtab: [0, 0],
+                avatar_inflight: HashSet::new(),
+                scroll: gpui::ScrollHandle::new(),
+                open: false,
+                tab: Tab::Connectors,
+                search,
+                name,
+                target,
+                agent_name,
+                repo,
+                tg_open: false,
+                tg_allow_all,
+                tg_all_models,
+                tg_token,
+                tg_owner,
+                tg_models,
+                tg_proc,
+                tg_status,
+                servers: vec![],
+                skills: vec![],
+                busy: None,
+                status: None,
+                hooks: None,
+            },
+            subs,
+        )
     }
 }
 
@@ -119,8 +256,37 @@ const CONNECTORS: [Conn; 40] = [
 
 const SPOTIFY: Conn = c("Spotify", "spotify", "Life", "");
 
+const STARTER_SKILLS: [(&str, &str, &str); 6] = [
+    ("release-review", "Developer", "Compare the current diff to the changelog, flag migration risks and missing tests. Report findings by file and line without publishing."),
+    ("trace-a-bug", "Debugging", "Find a minimal reproduction, trace inputs through the failing path, add a focused regression test, and apply the smallest fix."),
+    ("brief-me", "Research", "Read the supplied documents and summarize decisions, owners, and open questions. Cite the source for each claim and flag contradictions."),
+    ("accessibility-review", "UI & UX", "Check keyboard navigation, focus order, accessible names, contrast, and reduced motion. Separate verified failures from untested cases."),
+    ("cost-audit", "Performance", "Trace model requests and retries to separate cached tokens, fresh input, and output. Identify duplicate context and unnecessary spend."),
+    ("handover", "Documentation", "Summarize changed files, tests, known risks, and remaining work cleanly without modifying files or exposing private paths."),
+];
+
 fn slug(name: &str) -> String {
     name.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
+}
+
+fn avatars_dir() -> PathBuf {
+    config::dir().join("cache").join("avatars")
+}
+
+fn avatar_cache_path(url: &str) -> PathBuf {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in url.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let ext = if url.ends_with(".jpg") || url.ends_with(".jpeg") {
+        "jpg"
+    } else if url.ends_with(".webp") {
+        "webp"
+    } else {
+        "png"
+    };
+    avatars_dir().join(format!("{h:016x}.{ext}"))
 }
 
 fn run_cli(args: Vec<String>) -> Result<String, String> {
@@ -146,10 +312,47 @@ fn list_servers() -> Vec<Server> {
                     source: s["source"].as_str().unwrap_or("").to_string(),
                     transport: s["transport"].as_str().unwrap_or("").to_string(),
                     status: s["status"].as_str().unwrap_or("").to_string(),
+                    tools: s["tools"].as_array().map(|t| t.len()),
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn launch_mcp_login(name: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let cmd = format!("'{}' mcp login '{}'", exe.display().to_string().replace('\'', "'\\''"), name.replace('\'', "'\\''"));
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("osascript")
+            .args([
+                "-e",
+                &format!(r#"tell application "Terminal" to do script "{cmd}""#),
+                "-e",
+                r#"tell application "Terminal" to activate"#,
+            ])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd.exe")
+            .creation_flags(0x10)
+            .args(["/d", "/k", &format!("\"{}\" mcp login \"{name}\"", exe.display())])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("x-terminal-emulator")
+            .args(["-e", exe.to_string_lossy().as_ref(), "mcp", "login", name])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
 }
 
 fn agents_dir() -> PathBuf {
@@ -171,6 +374,300 @@ fn agent_list() -> Vec<(String, String, PathBuf)> {
 
 fn open_path(p: &std::path::Path) {
     config::reveal(p);
+}
+
+fn decode_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn strip_tags_to_tokens(html: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_tag = false;
+    let mut in_svg = false;
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !in_tag && bytes[i] == b'<' {
+            let rest = &html[i..];
+            if rest.starts_with("<svg") {
+                in_svg = true;
+            } else if rest.starts_with("</svg") {
+                in_svg = false;
+            }
+            let t = decode_entities(cur.trim());
+            if !t.is_empty() {
+                tokens.push(t);
+            }
+            cur.clear();
+            in_tag = true;
+            i += 1;
+            continue;
+        }
+        if in_tag {
+            if bytes[i] == b'>' {
+                in_tag = false;
+            }
+            i += 1;
+            continue;
+        }
+        if !in_svg {
+            if let Some(ch) = html[i..].chars().next() {
+                cur.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let t = decode_entities(cur.trim());
+    if !t.is_empty() {
+        tokens.push(t);
+    }
+    tokens
+}
+
+fn extract_attr(chunk: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let start = chunk.find(&needle)? + needle.len();
+    let end = chunk[start..].find('"')? + start;
+    Some(decode_entities(&chunk[start..end]))
+}
+
+fn is_date_token(s: &str) -> bool {
+    let months = ["Jan ", "Feb ", "Mar ", "Apr ", "May ", "Jun ", "Jul ", "Aug ", "Sep ", "Oct ", "Nov ", "Dec "];
+    months.iter().any(|m| s.starts_with(m)) && s.len() <= 16
+}
+
+fn is_metric_token(s: &str) -> bool {
+    if s.is_empty() || s.len() > 8 {
+        return false;
+    }
+    let s = s.strip_suffix('k').or_else(|| s.strip_suffix('M')).unwrap_or(s);
+    s.chars().all(|c| c.is_ascii_digit() || c == '.') && s.chars().any(|c| c.is_ascii_digit())
+}
+
+fn is_noise_token(s: &str) -> bool {
+    matches!(
+        s,
+        "Github" | "GitHub" | "npm" | "pypi" | "docker" | "PREMIUM" | "Featured" | "Local Service" | "Remote Service" | "Hosted" | "A" | "B" | "C" | "D" | "F"
+    )
+}
+
+fn extract_github_urls(html: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let marker = "https://github.com/";
+    let mut pos = 0;
+    while let Some(rel) = html[pos..].find(marker) {
+        let start = pos + rel;
+        let tail = &html[start..];
+        let end = tail.find(|c: char| matches!(c, '"' | '\\' | '<' | '>' | ' ' | '\n' | '\r' | '\t' | ',' | '}')).unwrap_or(tail.len());
+        let url = &tail[..end];
+        pos = start + end.max(1);
+        if url.ends_with(".png") || url.ends_with(".jpg") || url.len() <= marker.len() + 2 {
+            continue;
+        }
+        let after = &html[pos..html.len().min(pos + 220)];
+        if let Some(q) = after.find("\\\"") {
+            let id_start = q + 2;
+            if let Some(q2) = after[id_start..].find("\\\"") {
+                let candidate = &after[id_start..id_start + q2];
+                if candidate.len() > 3 && candidate.len() < 140 && candidate.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) && candidate.contains('-') {
+                    map.entry(candidate.to_string()).or_insert_with(|| url.to_string());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn parse_lobehub_items(html: &str, is_mcp: bool) -> Vec<MarketItem> {
+    let section = if is_mcp { "mcp" } else { "skills" };
+    let href_prefix = format!("href=\"/{section}/");
+    let gh_map = extract_github_urls(html);
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    let mut pos = 0;
+
+    while let Some(rel) = html[pos..].find(&href_prefix) {
+        let start = pos + rel + href_prefix.len();
+        let Some(id_end_rel) = html[start..].find('"') else { break };
+        let id = &html[start..start + id_end_rel];
+        pos = start + id_end_rel + 1;
+
+        if id.len() <= 2 || id.len() >= 140 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) || !seen.insert(id.to_string()) {
+            continue;
+        }
+
+        let Some(open_end_rel) = html[pos..].find('>') else { continue };
+        pos += open_end_rel + 1;
+        let Some(close_rel) = html[pos..].find("</a>") else { continue };
+        let card_html = &html[pos..pos + close_rel];
+        pos += close_rel + 4;
+
+        let avatar_url = extract_attr(card_html, "src")
+            .filter(|u| u.starts_with("https://") && (u.contains("github.com") || u.contains("lobe") || u.contains("avatar") || u.ends_with(".png") || u.ends_with(".jpg") || u.ends_with(".webp")))
+            .unwrap_or_default();
+
+        let tokens = strip_tags_to_tokens(card_html);
+        if tokens.is_empty() {
+            continue;
+        }
+
+        let featured = tokens.iter().any(|t| t == "Featured");
+        let mut title = String::new();
+        if let Some(h2_start) = card_html.find("<h2")
+            && let Some(gt) = card_html[h2_start..].find('>')
+            && let Some(end) = card_html[h2_start + gt..].find("</h2>")
+        {
+            title = strip_tags_to_tokens(&card_html[h2_start + gt + 1..h2_start + gt + end]).join(" ");
+        }
+        if title.is_empty() {
+            title = title_case_slug(id);
+        }
+
+        let mut rating = String::new();
+        let mut rating_val = 0.0f32;
+        let mut author = String::new();
+        let mut description = String::new();
+        let mut category = String::new();
+        let mut metrics = Vec::new();
+
+        for tok in &tokens {
+            if tok == &title || is_noise_token(tok) || is_date_token(tok) || tok.contains("data-discover") || tok.ends_with("\">") {
+                continue;
+            }
+            if tok.len() <= 2 && tok.chars().all(|c| c.is_ascii_uppercase()) {
+                continue;
+            }
+            if rating.is_empty() && tok.len() == 3 && tok.as_bytes().get(1) == Some(&b'.') && tok.bytes().enumerate().all(|(i, b)| i == 1 || b.is_ascii_digit()) {
+                if let Ok(v) = tok.parse::<f32>()
+                    && (0.0..=5.0).contains(&v)
+                {
+                    rating = tok.clone();
+                    rating_val = v;
+                    continue;
+                }
+            }
+            if is_metric_token(tok) {
+                metrics.push(tok.clone());
+                continue;
+            }
+            if description.is_empty() && tok.len() >= 36 {
+                description = tok.clone();
+                continue;
+            }
+            if author.is_empty() && tok.len() >= 2 && tok.len() <= 36 {
+                author = tok.clone();
+                continue;
+            }
+            if category.is_empty() && tok.len() >= 4 && tok.len() <= 32 && tok != &author {
+                category = tok.clone();
+            }
+        }
+
+        if author.is_empty() {
+            author = id.split('-').next().unwrap_or("community").to_string();
+        }
+        if description.is_empty() {
+            description = if is_mcp {
+                format!("MCP server maintained by {author}.")
+            } else {
+                format!("Reusable skill playbook maintained by {author}.")
+            };
+        }
+
+        let installs = metrics.first().cloned().unwrap_or_default();
+        let stars = metrics.get(1).cloned().unwrap_or_default();
+        let github_url = gh_map
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| format!("https://github.com/{author}"));
+        let page_url = format!("https://lobehub.com/{section}/{id}");
+        let cached = if !avatar_url.is_empty() {
+            let p = avatar_cache_path(&avatar_url);
+            if p.is_file() { Some(p) } else { None }
+        } else {
+            None
+        };
+
+        items.push(MarketItem {
+            id: id.to_string(),
+            title,
+            author,
+            description,
+            category,
+            rating,
+            rating_val,
+            installs,
+            stars,
+            avatar_url,
+            avatar_path: cached,
+            github_url,
+            page_url,
+            featured,
+            starter: false,
+            is_mcp,
+        });
+    }
+
+    items
+}
+
+fn starter_market_items() -> Vec<MarketItem> {
+    STARTER_SKILLS
+        .iter()
+        .map(|(name, cat, detail)| MarketItem {
+            id: (*name).to_string(),
+            title: (*name).to_string(),
+            author: "vouy".to_string(),
+            description: (*detail).to_string(),
+            category: (*cat).to_string(),
+            rating: String::new(),
+            rating_val: 5.0,
+            installs: String::new(),
+            stars: String::new(),
+            avatar_url: String::new(),
+            avatar_path: None,
+            github_url: "https://github.com/mohameodo/vouy".to_string(),
+            page_url: String::new(),
+            featured: true,
+            starter: true,
+            is_mcp: false,
+        })
+        .collect()
+}
+
+fn title_case_slug(s: &str) -> String {
+    s.split(['-', '_', '.'])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut ch = w.chars();
+            match ch.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + ch.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn initials(title: &str) -> String {
+    let mut out = String::new();
+    for ch in title.chars().filter(|c| c.is_alphanumeric()) {
+        out.extend(ch.to_uppercase());
+        if out.len() >= 2 {
+            break;
+        }
+    }
+    if out.is_empty() { "V".into() } else { out }
 }
 
 impl VouyApp {
@@ -254,14 +751,255 @@ impl VouyApp {
         .detach();
     }
 
+    fn check_server(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.ext.busy.is_some() {
+            return;
+        }
+        self.ext.busy = Some(name.clone());
+        self.ext.status = None;
+        cx.notify();
+        let n2 = name.clone();
+        let task = cx.background_executor().spawn(async move {
+            let text = run_cli(vec!["mcp".into(), "show".into(), n2, "--json".into()])?;
+            let v: Value = serde_json::from_str(text.trim()).map_err(|e| e.to_string())?;
+            let st = v["status"].as_str().unwrap_or("unknown").to_string();
+            let count = v["tools"].as_array().map(|a| a.len()).unwrap_or(0);
+            Ok::<_, String>((st, count))
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.ext.busy = None;
+                match res {
+                    Ok((st, count)) => {
+                        if let Some(s) = app.ext.servers.iter_mut().find(|s| s.name == name) {
+                            s.status = st.clone();
+                            s.tools = Some(count);
+                        }
+                        app.ext.status = Some((true, format!("{name}: {st} ({count} tools)")));
+                    }
+                    Err(e) => {
+                        if let Some(s) = app.ext.servers.iter_mut().find(|s| s.name == name) {
+                            s.status = "needs sign-in".into();
+                        }
+                        app.ext.status = Some((false, format!("{name}: {e}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn fetch_avatars(&mut self, urls: Vec<String>, cx: &mut Context<Self>) {
+        let mut to_fetch = Vec::new();
+        for url in urls {
+            if url.is_empty() || self.ext.avatar_inflight.contains(&url) {
+                continue;
+            }
+            let path = avatar_cache_path(&url);
+            if path.is_file() {
+                continue;
+            }
+            self.ext.avatar_inflight.insert(url.clone());
+            to_fetch.push((url, path));
+        }
+        if to_fetch.is_empty() {
+            return;
+        }
+        let dir = avatars_dir();
+        let task = cx.background_executor().spawn(async move {
+            let _ = std::fs::create_dir_all(&dir);
+            let mut done = Vec::new();
+            for (url, path) in to_fetch.into_iter().take(24) {
+                let tmp = path.with_extension("part");
+                let ok = engine::silent_cmd("curl")
+                    .args(["-q", "-fsSL", "--max-time", "8", "--max-filesize", "512000", "-o"])
+                    .arg(&tmp)
+                    .arg(&url)
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if ok && tmp.is_file() && std::fs::rename(&tmp, &path).is_ok() {
+                    done.push((url, path));
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+            done
+        });
+        cx.spawn(async move |this, cx| {
+            let done = task.await;
+            let _ = this.update(cx, |app, cx| {
+                for (url, path) in done {
+                    app.ext.avatar_inflight.remove(&url);
+                    for list in &mut app.ext.market {
+                        for item in list.iter_mut() {
+                            if item.avatar_url == url {
+                                item.avatar_path = Some(path.clone());
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_market(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.ext.loading[idx] {
+            return;
+        }
+        self.ext.loading[idx] = true;
+        let is_mcp = idx == 0;
+        let section = if is_mcp { "mcp" } else { "skills" };
+        let page = self.ext.pages[idx] + 1;
+        let task = cx.background_executor().spawn(async move {
+            let url = format!("https://lobehub.com/{section}?page={page}");
+            let result = engine::silent_cmd("curl")
+                .args(["-q", "-fsSL", "--max-time", "12", "--max-filesize", "6000000", "-A", "Mozilla/5.0", &url])
+                .output()
+                .ok()
+                .filter(|r| r.status.success())?;
+            let html = String::from_utf8(result.stdout).ok()?;
+            Some(parse_lobehub_items(&html, is_mcp))
+        });
+        cx.spawn(async move |this, cx| {
+            let results = task.await;
+            let _ = this.update(cx, |a, cx| {
+                a.ext.loading[idx] = false;
+                let before = a.ext.market[idx].len();
+                let mut avatars = Vec::new();
+                for item in results.unwrap_or_default() {
+                    if !a.ext.market[idx].iter().any(|x| x.id == item.id) {
+                        if !item.avatar_url.is_empty() && item.avatar_path.is_none() {
+                            avatars.push(item.avatar_url.clone());
+                        }
+                        a.ext.market[idx].push(item);
+                    }
+                }
+                if a.ext.market[idx].len() > before {
+                    a.ext.pages[idx] = page;
+                    a.ext.status = None;
+                    a.fetch_avatars(avatars, cx);
+                } else if a.ext.pages[idx] == 0 {
+                    a.ext.status = Some((false, tr("Could not load marketplace items. Try again.")));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn install_starter(&mut self, name: String, detail: String, cx: &mut Context<Self>) {
+        let dir = config::skills_dir().join(&name);
+        let result = std::fs::create_dir_all(config::skills_dir())
+            .and_then(|_| std::fs::create_dir_all(&dir))
+            .and_then(|_| std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: {detail}\n---\n\n{detail}\n")));
+        self.ext.status = Some(match result {
+            Ok(()) => (true, tr("Skill installed")),
+            Err(e) => (false, e.to_string()),
+        });
+        self.ext_refresh(cx);
+        cx.notify();
+    }
+
+    fn install_market_skill(&mut self, url: String, cx: &mut Context<Self>) {
+        if url.is_empty() || self.ext.busy.is_some() {
+            return;
+        }
+        self.ext.busy = Some("skill-import".into());
+        self.ext.status = None;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move { import_skill(&url) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.ext.busy = None;
+                app.ext.status = Some(match res {
+                    Ok(name) => {
+                        app.ext.repo.update(cx, |r, cx| r.clear(cx));
+                        (true, crate::tf!("Skill {name} added", name = name))
+                    }
+                    Err(e) => (false, e),
+                });
+                app.ext_refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_telegram(&mut self, cx: &mut Context<Self>) {
+        let token = self.ext.tg_token.read(cx).text().trim().to_string();
+        let owner = self.ext.tg_owner.read(cx).text().trim().to_string();
+        let models = if self.ext.tg_all_models {
+            String::new()
+        } else {
+            self.ext.tg_models.read(cx).text().trim().to_string()
+        };
+        if !token.contains(':') {
+            self.ext.tg_status = Some((false, tr("Enter a valid bot token from @BotFather")));
+            cx.notify();
+            return;
+        }
+        if owner.parse::<i64>().unwrap_or(0) <= 0 {
+            self.ext.tg_status = Some((false, tr("Enter your numeric Telegram user ID")));
+            cx.notify();
+            return;
+        }
+        let _ = crate::db::set_pref("telegram_owner", serde_json::json!(owner));
+        let _ = crate::db::set_pref("telegram_models", serde_json::json!(models));
+        let _ = crate::db::set_pref("telegram_allow_all", serde_json::json!(self.ext.tg_allow_all));
+        save_telegram_config(&token, &owner, &models, self.ext.tg_allow_all, self.ext.tg_all_models, true);
+        if let Some(mut child) = self.ext.tg_proc.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        match spawn_telegram_process(&token, &owner, &models, self.ext.tg_allow_all) {
+            Ok(child) => {
+                self.ext.tg_proc = Some(child);
+                self.ext.tg_status = Some((true, tr("Telegram bot is running in the background")));
+            }
+            Err(e) => {
+                self.ext.tg_status = Some((false, e));
+            }
+        }
+        cx.notify();
+    }
+
+    fn stop_telegram(&mut self, cx: &mut Context<Self>) {
+        let token = self.ext.tg_token.read(cx).text().trim().to_string();
+        let owner = self.ext.tg_owner.read(cx).text().trim().to_string();
+        let models = self.ext.tg_models.read(cx).text().trim().to_string();
+        save_telegram_config(&token, &owner, &models, self.ext.tg_allow_all, self.ext.tg_all_models, false);
+        if let Some(mut child) = self.ext.tg_proc.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.ext.tg_status = Some((true, tr("Telegram bot stopped")));
+            cx.notify();
+        }
+    }
+
     fn ext_text_button(&self, id: impl Into<gpui::ElementId>, label: String, strong: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let t = *Theme::get(cx);
-        div().id(id).flex_none().px(px(6.)).py(px(3.)).rounded(px(7.)).cursor_pointer().text_size(px(12.5)).text_color(if strong { t.text } else { t.muted }).hover(|s| s.bg(t.hover).text_color(t.text)).child(label)
+        div()
+            .id(id)
+            .flex_none()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded_full()
+            .cursor_pointer()
+            .text_size(px(12.5))
+            .text_color(if strong { t.text } else { t.muted })
+            .hover(|s| s.bg(t.hover).text_color(t.text))
+            .child(label)
     }
 
     fn ext_title(&self, label: &str, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
-        div().pt(px(22.)).pb(px(6.)).text_size(px(12.)).text_color(t.faint).child(tr(label)).into_any_element()
+        div().pt(px(20.)).pb(px(8.)).text_size(px(12.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.faint).child(tr(label)).into_any_element()
     }
 
     fn ext_row(&self, lead: AnyElement, title: String, sub: Option<String>, action: AnyElement, wide: bool, cx: &mut Context<Self>) -> gpui::Div {
@@ -288,25 +1026,139 @@ impl VouyApp {
             .child(action)
     }
 
+    fn ext_search_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        div()
+            .h(px(36.))
+            .mb(px(12.))
+            .px(px(14.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded_full()
+            .bg(t.field)
+            .child(icon("search", 14., t.faint))
+            .child(div().flex_1().min_w_0().text_size(px(13.)).child(self.ext.search.clone()))
+            .into_any_element()
+    }
+
+    fn avatar_box(&self, item: &MarketItem, size: f32, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        if let Some(path) = &item.avatar_path {
+            return gpui::img(path.clone())
+                .size(px(size))
+                .flex_none()
+                .rounded(px((size * 0.28).round()))
+                .object_fit(gpui::ObjectFit::Cover)
+                .into_any_element();
+        }
+        div()
+            .size(px(size))
+            .flex_none()
+            .rounded(px((size * 0.28).round()))
+            .bg(t.selected)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px((size * 0.34).round()))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(t.soft)
+            .child(initials(&item.title))
+            .into_any_element()
+    }
+
+    fn telegram_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let running = self.ext.tg_proc.is_some();
+        div()
+            .mb(px(12.))
+            .p(px(18.))
+            .rounded(px(20.))
+            .bg(t.hover)
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(14.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text).child(tr("Telegram Bot Setup")))
+                    .child(div().text_size(px(12.5)).text_color(if running { t.good } else { t.muted }).child(tr(if running { "Running" } else { "Stopped" }))),
+            )
+            .child(div().text_size(px(12.5)).text_color(t.muted).child(tr("Create a bot with @BotFather, then enter your token and numeric Telegram user ID (from @userinfobot).")))
+            .child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.)).text_color(t.muted).child(tr("Bot token"))).child(field(&self.ext.tg_token, cx)))
+            .child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.)).text_color(t.muted).child(tr("Your Telegram user ID"))).child(field(&self.ext.tg_owner, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(13.)).text_color(t.text).child(tr("Allow all models")))
+                    .child(crate::ui::toggle("tg-all-models", self.ext.tg_all_models, cx).on_click(cx.listener(|this, _, _, cx| {
+                        this.ext.tg_all_models = !this.ext.tg_all_models;
+                        cx.notify();
+                    }))),
+            )
+            .when(!self.ext.tg_all_models, |d| {
+                d.child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.)).text_color(t.muted).child(tr("Allowed models"))).child(field(&self.ext.tg_models, cx)))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(13.)).text_color(t.text).child(tr("Allow all tool actions")))
+                    .child(crate::ui::toggle("tg-allow-all", self.ext.tg_allow_all, cx).on_click(cx.listener(|this, _, _, cx| {
+                        this.ext.tg_allow_all = !this.ext.tg_allow_all;
+                        cx.notify();
+                    }))),
+            )
+            .children(self.ext.tg_status.as_ref().map(|(ok, msg)| {
+                div().text_size(px(12.)).text_color(if *ok { t.good } else { t.danger }).child(msg.clone())
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(button("tg-start", tr(if running { "Restart bot" } else { "Start bot" }), true, cx).on_click(cx.listener(|this, _, _, cx| this.start_telegram(cx))))
+                    .when(running, |d| {
+                        d.child(button("tg-stop", tr("Stop"), false, cx).on_click(cx.listener(|this, _, _, cx| this.stop_telegram(cx))))
+                    })
+                    .child(self.ext_text_button("tg-hide", tr("Close"), false, cx).on_click(cx.listener(|this, _, _, cx| {
+                        this.ext.tg_open = false;
+                        cx.notify();
+                    }))),
+            )
+            .into_any_element()
+    }
+
     fn page_connectors(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
         let q = self.ext.search.read(cx).text().trim().to_lowercase();
-        let mut out = vec![
-            div()
-                .h(px(36.))
-                .mb(px(6.))
-                .px(px(14.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .rounded_full()
-                .bg(t.field)
-                .child(icon("search", 14., t.faint))
-                .child(div().flex_1().min_w_0().text_size(px(13.)).child(self.ext.search.clone()))
-                .into_any_element(),
-        ];
+        let mut out = vec![self.ext_search_bar(cx)];
         if q.is_empty() || "telegram".contains(&q) {
-            out.push(self.ext_row(icon("brands/telegram",18.,t.soft).into_any_element(),"Telegram".into(),Some("Private bot · run vouy telegram".into()),self.ext_text_button("telegram-docs",tr("Set up"),true,cx).on_click(|_,_,cx|cx.open_url("https://vo.uy/docs/telegram")).into_any_element(),false,cx).into_any_element());
+            let tg_running = self.ext.tg_proc.is_some();
+            out.push(
+                self.ext_row(
+                    icon("brands/telegram", 18., t.soft).into_any_element(),
+                    "Telegram".into(),
+                    Some(if tg_running { tr("Bot running in background") } else { tr("Private bot · set up right here") }),
+                    self.ext_text_button("telegram-setup", tr(if self.ext.tg_open { "Hide" } else { "Set up" }), true, cx)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ext.tg_open = !this.ext.tg_open;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    true,
+                    cx,
+                )
+                .into_any_element(),
+            );
+            if self.ext.tg_open {
+                out.push(self.telegram_panel(cx));
+            }
         }
         let mut shown = 0;
         let all: Vec<&Conn> = CONNECTORS.iter().chain(std::iter::once(&SPOTIFY)).collect();
@@ -324,14 +1176,23 @@ impl VouyApp {
                 let connected = self.ext.servers.iter().any(|s| s.name == sl);
                 let busy = self.ext.busy.as_deref() == Some(c.name);
                 let action: AnyElement = if connected {
-                    div().text_size(px(12.5)).text_color(t.muted).child(tr("Connected")).into_any_element()
+                    let s2 = sl.clone();
+                    self.ext_text_button(SharedString::from(format!("conn-login-{sl}")), tr("Sign in"), true, cx)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.ext.status = Some(match launch_mcp_login(&s2) {
+                                Ok(()) => (true, crate::tf!("Opening sign-in for {name} in Terminal", name = s2)),
+                                Err(e) => (false, e),
+                            });
+                            cx.notify();
+                        }))
+                        .into_any_element()
                 } else if busy {
                     div().text_size(px(12.5)).text_color(t.muted).child(tr("Connecting")).into_any_element()
                 } else {
                     let (name, url) = (c.name, c.url);
                     self.ext_text_button(SharedString::from(format!("conn-{sl}")), tr("Connect"), true, cx)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ext_run(name.to_string(), vec!["mcp".into(), "add".into(), "--global".into(), slug(name), url.into()], "Server added", cx);
+                            this.ext_run(name.to_string(), vec!["mcp".into(), "add".into(), "--global".into(), slug(name), url.into()], "Server added — click Sign in to authenticate", cx);
                         }))
                         .into_any_element()
                 };
@@ -345,93 +1206,175 @@ impl VouyApp {
         out
     }
 
-    fn ext_search_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn preview_panel(&self, idx: usize, item: &MarketItem, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
+        let installed = !item.is_mcp && self.ext.skills.iter().any(|sk| sk.path.ends_with(&item.id));
+        let gh = item.github_url.clone();
+        let id = item.id.clone();
+        let detail = item.description.clone();
+        let is_starter = item.starter;
+        let is_mcp = item.is_mcp;
+        let install_btn: AnyElement = if installed {
+            div().px(px(12.)).py(px(6.)).rounded_full().bg(t.field).text_size(px(12.5)).text_color(t.muted).child(tr("Installed")).into_any_element()
+        } else if is_starter {
+            button("prev-install-starter", tr("Install"), true, cx)
+                .on_click(cx.listener(move |this, _, _, cx| this.install_starter(id.clone(), detail.clone(), cx)))
+                .into_any_element()
+        } else if !is_mcp && gh.starts_with("https://github.com/") {
+            let repo_url = gh.clone();
+            button("prev-install-skill", tr("Install"), true, cx)
+                .on_click(cx.listener(move |this, _, _, cx| this.install_market_skill(repo_url.clone(), cx)))
+                .into_any_element()
+        } else {
+            let p_url = item.page_url.clone();
+            button("prev-install-mcp", tr("Install"), true, cx)
+                .on_click(move |_, _, cx| cx.open_url(&p_url))
+                .into_any_element()
+        };
+
         div()
-            .h(px(36.))
             .mb(px(14.))
-            .px(px(14.))
+            .p(px(18.))
+            .rounded(px(20.))
+            .bg(t.hover)
             .flex()
-            .items_center()
-            .gap(px(8.))
-            .rounded_full()
-            .bg(t.field)
-            .child(icon("search", 14., t.faint))
-            .child(div().flex_1().min_w_0().text_size(px(13.)).child(self.ext.search.clone()))
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(14.))
+                    .child(self.avatar_box(item, 48., cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text).truncate().child(item.title.clone()))
+                                    .when(item.featured, |d| {
+                                        d.child(div().px(px(7.)).py(px(2.)).rounded_full().bg(t.field).text_size(px(11.)).text_color(t.text).child(tr("Featured")))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .text_size(px(12.5))
+                                    .text_color(t.muted)
+                                    .child(item.author.clone())
+                                    .when(!item.rating.is_empty(), |d| d.child(format!("★ {}", item.rating)))
+                                    .when(!item.stars.is_empty(), |d| d.child(format!("· {} stars", item.stars)))
+                                    .when(!item.category.is_empty(), |d| d.child(format!("· {}", item.category))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("prev-close")
+                            .size(px(28.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(t.selected))
+                            .child(icon("close", 14., t.muted))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ext.selected[idx] = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(div().text_size(px(13.5)).line_height(px(20.)).text_color(t.soft).child(item.description.clone()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .when(!gh.is_empty(), |d| {
+                                let g = gh.clone();
+                                d.child(
+                                    button("prev-github", tr("GitHub"), false, cx)
+                                        .on_click(move |_, _, cx| cx.open_url(&g)),
+                                )
+                            }),
+                    )
+                    .child(install_btn),
+            )
             .into_any_element()
     }
 
-    fn ext_badge(&self, name: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn market_card(&self, idx: usize, item: &MarketItem, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
-        div()
-            .size(px(32.))
-            .flex_none()
-            .rounded(px(10.))
-            .bg(t.selected)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(icon(name, 15., t.soft))
-            .into_any_element()
-    }
-
-    fn load_market(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if self.ext.loading[idx] {
-            return;
-        }
-        self.ext.loading[idx] = true;
-        let section = if idx == 0 { "mcp" } else { "skills" };
-        let page = self.ext.pages[idx] + 1;
-        let task = cx.background_executor().spawn(async move {
-            let url = format!("https://lobehub.com/{section}?page={page}");
-            let result = engine::silent_cmd("curl").args(["-q", "-fsS", "--max-time", "12", "--max-filesize", "6000000", &url]).output().ok().filter(|r| r.status.success())?;
-            let html = String::from_utf8(result.stdout).ok()?;
-            let prefix = format!("href=\"/{section}/");
-            let mut ids = Vec::new();
-            for id in html.split(&prefix).skip(1).filter_map(|part| part.split_once('"').map(|p| p.0)) {
-                if id.len() > 2 && id.len() < 140 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) && !ids.iter().any(|s| s == id) {
-                    ids.push(id.to_string());
-                }
-            }
-            Some(ids)
-        });
-        cx.spawn(async move |this, cx| {
-            let results = task.await;
-            let _ = this.update(cx, |a, cx| {
-                a.ext.loading[idx] = false;
-                let before = a.ext.market[idx].len();
-                for id in results.unwrap_or_default() {
-                    if !a.ext.market[idx].contains(&id) {
-                        a.ext.market[idx].push(id);
+        let id_sel = item.id.clone();
+        let selected = self.ext.selected[idx].as_deref() == Some(item.id.as_str());
+        let installed = !item.is_mcp && self.ext.skills.iter().any(|sk| sk.path.ends_with(&item.id));
+        let desc = if item.description.chars().count() > 118 {
+            item.description.chars().take(118).collect::<String>() + "…"
+        } else {
+            item.description.clone()
+        };
+        let gh = item.github_url.clone();
+        let meta = match (item.author.is_empty(), item.rating.is_empty()) {
+            (false, false) => format!("{} · ★ {}", item.author, item.rating),
+            (false, true) => item.author.clone(),
+            (true, false) => format!("★ {}", item.rating),
+            (true, true) => String::new(),
+        };
+        let card_install_id = item.id.clone();
+        let card_install_desc = item.description.clone();
+        let card_install_gh = item.github_url.clone();
+        let card_install_page = item.page_url.clone();
+        let card_is_starter = item.starter;
+        let card_is_mcp = item.is_mcp;
+        let card_action: AnyElement = if installed {
+            div().text_size(px(12.)).text_color(t.good).child(tr("Installed")).into_any_element()
+        } else {
+            self.ext_text_button(SharedString::from(format!("mkt-inst-{idx}-{}", item.id)), tr("Install"), true, cx)
+                .bg(t.field)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if card_is_starter {
+                        this.install_starter(card_install_id.clone(), card_install_desc.clone(), cx);
+                    } else if !card_is_mcp && card_install_gh.starts_with("https://github.com/") {
+                        this.install_market_skill(card_install_gh.clone(), cx);
+                    } else if !card_install_page.is_empty() {
+                        cx.open_url(&card_install_page);
                     }
-                }
-                if a.ext.market[idx].len() > before {
-                    a.ext.pages[idx] = page;
-                    a.ext.status = None;
-                } else if a.ext.pages[idx] == 0 {
-                    a.ext.status = Some((false, tr("Could not load marketplace items. Try again.")));
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
+                }))
+                .into_any_element()
+        };
 
-    fn market_card(&self, id: gpui::ElementId, ic: &str, title: String, preview: String, badge: Option<&str>, action: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
         div()
-            .id(id)
             .w(relative(0.5))
             .p(px(5.))
             .child(
                 div()
+                    .id(SharedString::from(format!("mkt-c-{idx}-{}", item.id)))
                     .h_full()
-                    .min_h(px(108.))
-                    .p(px(14.))
-                    .rounded(px(16.))
-                    .bg(t.hover)
+                    .min_h(px(138.))
+                    .p(px(15.))
+                    .rounded(px(18.))
+                    .bg(if selected { t.selected } else { t.hover })
                     .hover(|s| s.bg(t.selected))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.ext.selected[idx] = Some(id_sel.clone());
+                        cx.notify();
+                    }))
                     .flex()
                     .flex_col()
                     .justify_between()
@@ -440,60 +1383,152 @@ impl VouyApp {
                         div()
                             .flex()
                             .items_start()
-                            .gap(px(10.))
-                            .child(self.ext_badge(ic, cx))
+                            .gap(px(11.))
+                            .child(self.avatar_box(item, 38., cx))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(3.))
+                                    .gap(px(2.))
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap(px(6.))
-                                            .child(div().min_w_0().truncate().text_size(px(13.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(title))
-                                            .children(badge.map(|b| {
-                                                div()
-                                                    .flex_none()
-                                                    .px(px(6.))
-                                                    .py(px(1.))
-                                                    .rounded_full()
-                                                    .bg(t.field)
-                                                    .text_size(px(10.5))
-                                                    .text_color(t.muted)
-                                                    .child(tr(b))
-                                            })),
+                                            .child(div().min_w_0().truncate().text_size(px(13.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text).child(item.title.clone()))
+                                            .when(item.featured, |d| {
+                                                d.child(div().flex_none().px(px(6.)).py(px(1.)).rounded_full().bg(t.field).text_size(px(10.5)).text_color(t.soft).child(tr("Featured")))
+                                            })
+                                            .when(installed, |d| {
+                                                d.child(div().flex_none().px(px(6.)).py(px(1.)).rounded_full().bg(t.field).text_size(px(10.5)).text_color(t.good).child(tr("Installed")))
+                                            }),
                                     )
-                                    .child(div().text_size(px(12.)).line_height(px(16.5)).text_color(t.muted).child(preview)),
-                            ),
+                                    .child(div().text_size(px(12.)).text_color(t.muted).truncate().child(meta)),
+                            )
+                            .when(!gh.is_empty(), |d| {
+                                let g = gh.clone();
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!("mkt-gh-{idx}-{}", item.id)))
+                                        .size(px(26.))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.bg(t.field))
+                                        .child(icon("brands/github", 14., t.muted))
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.open_url(&g);
+                                        }),
+                                )
+                            }),
                     )
-                    .child(div().flex().items_center().justify_end().child(action)),
+                    .child(div().text_size(px(12.5)).line_height(px(17.5)).text_color(t.soft).child(desc))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(card_action)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .text_size(px(11.5))
+                                    .text_color(t.faint)
+                                    .when(!item.installs.is_empty(), |d| d.child(item.installs.clone()))
+                                    .when(!item.stars.is_empty(), |d| d.child(format!("★ {}", item.stars))),
+                            ),
+                    ),
             )
             .into_any_element()
     }
 
-    fn market_cards_grid(&self, idx: usize, extra_cards: Vec<AnyElement>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn market_section(&self, idx: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
-        let section = if idx == 0 { "mcp" } else { "skills" };
-        let ic = if idx == 0 { "ext-server" } else { "ext-skills" };
         let q = self.ext.search.read(cx).text().trim().to_lowercase();
-        let q_slug = q.replace(' ', "-");
-        let mut out = vec![self.ext_title("Marketplace", cx)];
-        let mut cards = extra_cards;
-        for (i, id) in self.ext.market[idx].iter().enumerate().filter(|(_, id)| q.is_empty() || id.to_lowercase().contains(&q_slug) || id.replace('-', " ").to_lowercase().contains(&q)).take(120) {
-            let url = format!("https://lobehub.com/{section}/{id}");
-            let (title, preview) = format_market_id(id, idx == 0);
-            let action = self.ext_text_button(("mkt-open", i), tr("Preview ↗"), true, cx).on_click(move |_, _, cx| cx.open_url(&url)).into_any_element();
-            cards.push(self.market_card(SharedString::from(format!("mkt-c-{idx}-{i}")).into(), ic, title, preview, None, action, cx));
+        let active_tag = self.ext.tag[idx].clone();
+        let mut all_items: Vec<MarketItem> = if idx == 1 { starter_market_items() } else { vec![] };
+        all_items.extend(self.ext.market[idx].iter().cloned());
+
+        let mut tags: Vec<String> = vec!["All".into(), "Featured".into(), "Top rated".into()];
+        for it in &all_items {
+            if !it.category.is_empty() && !tags.contains(&it.category) && tags.len() < 11 {
+                tags.push(it.category.clone());
+            }
         }
-        if cards.is_empty() && !self.ext.loading[idx] {
-            out.push(div().py(px(12.)).text_size(px(13.)).text_color(t.muted).child(tr(if q.is_empty() { "No items loaded yet" } else { "Nothing matches" })).into_any_element());
+
+        let mut out = vec![self.ext_title("Marketplace", cx)];
+        let tag_row = div()
+            .pb(px(10.))
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(tags.into_iter().enumerate().map(|(ti, tag)| {
+                let is_on = active_tag == tag;
+                let tg = tag.clone();
+                div()
+                    .id(SharedString::from(format!("mkt-tag-{idx}-{ti}")))
+                    .h(px(28.))
+                    .px(px(12.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .bg(if is_on { t.accent } else { t.hover })
+                    .text_color(if is_on { t.on_accent } else { t.soft })
+                    .hover(|s| if is_on { s } else { s.bg(t.selected).text_color(t.text) })
+                    .child(tr(&tag))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.ext.tag[idx] = tg.clone();
+                        cx.notify();
+                    }))
+            }));
+        out.push(tag_row.into_any_element());
+
+        if let Some(sel_id) = &self.ext.selected[idx]
+            && let Some(sel) = all_items.iter().find(|it| &it.id == sel_id)
+        {
+            out.push(self.preview_panel(idx, sel, cx));
+        }
+
+        let mut filtered: Vec<&MarketItem> = all_items
+            .iter()
+            .filter(|it| {
+                let matches_tag = match active_tag.as_str() {
+                    "All" => true,
+                    "Featured" => it.featured,
+                    "Top rated" => it.rating_val >= 4.0 || it.starter,
+                    other => it.category.eq_ignore_ascii_case(other),
+                };
+                if !matches_tag {
+                    return false;
+                }
+                q.is_empty()
+                    || it.title.to_lowercase().contains(&q)
+                    || it.author.to_lowercase().contains(&q)
+                    || it.description.to_lowercase().contains(&q)
+                    || it.category.to_lowercase().contains(&q)
+                    || it.id.to_lowercase().contains(&q)
+            })
+            .collect();
+        if active_tag == "Top rated" {
+            filtered.sort_by(|a, b| b.rating_val.partial_cmp(&a.rating_val).unwrap_or(std::cmp::Ordering::Equal));
+        }
+
+        if filtered.is_empty() && !self.ext.loading[idx] {
+            out.push(div().py(px(14.)).text_size(px(13.)).text_color(t.muted).child(tr(if q.is_empty() { "No items loaded yet" } else { "Nothing matches" })).into_any_element());
         } else {
+            let cards: Vec<AnyElement> = filtered.into_iter().take(120).map(|it| self.market_card(idx, it, cx)).collect();
             out.push(div().mx(px(-5.)).flex().flex_wrap().children(cards).into_any_element());
         }
+
         let footer_label = if self.ext.loading[idx] {
             "Loading..."
         } else if self.ext.pages[idx] == 0 {
@@ -503,64 +1538,107 @@ impl VouyApp {
         };
         out.push(
             div()
-                .pt(px(10.))
+                .pt(px(12.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .gap(px(8.))
                 .when(self.ext.loading[idx], |d| d.child(crate::ui::spinner(SharedString::from(format!("mkt-spin-{idx}")), 13., t.muted)))
-                .child(
-                    button(SharedString::from(format!("mkt-more-{idx}")), tr(footer_label), false, cx).on_click(cx.listener(move |this, _, _, cx| {
-                        this.load_market(idx, cx);
-                    })),
-                )
+                .child(button(SharedString::from(format!("mkt-more-{idx}")), tr(footer_label), false, cx).on_click(cx.listener(move |this, _, _, cx| this.load_market(idx, cx))))
                 .into_any_element(),
         );
         out
     }
 
+    fn subtab_bar(&self, idx: usize, installed_label: &str, count: usize, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let active = self.ext.subtab[idx];
+        let tabs = [(0usize, tr("Marketplace")), (1usize, format!("{} ({count})", tr(installed_label)))];
+        div()
+            .pb(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .children(tabs.into_iter().map(|(i, label)| {
+                let on = active == i;
+                div()
+                    .id(SharedString::from(format!("ext-subtab-{idx}-{i}")))
+                    .h(px(32.))
+                    .px(px(14.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .text_size(px(13.))
+                    .font_weight(if on { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
+                    .bg(if on { t.selected } else { gpui::transparent_black() })
+                    .text_color(if on { t.text } else { t.muted })
+                    .hover(|s| if on { s } else { s.bg(t.hover).text_color(t.text) })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.ext.subtab[idx] = i;
+                        cx.notify();
+                    }))
+            }))
+            .into_any_element()
+    }
+
     fn page_servers(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
-        let mut out = vec![self.ext_search_bar(cx), self.ext_title("Configured servers", cx)];
+        let mut out = vec![
+            self.subtab_bar(0, "Installed", self.ext.servers.len(), cx),
+            self.ext_search_bar(cx),
+        ];
+        if self.ext.subtab[0] == 0 {
+            out.extend(self.market_section(0, cx));
+            return out;
+        }
         if self.ext.servers.is_empty() {
-            out.push(
-                div()
-                    .p(px(14.))
-                    .rounded(px(14.))
-                    .bg(t.hover)
-                    .text_size(px(13.))
-                    .text_color(t.muted)
-                    .child(tr("No MCP servers configured yet"))
-                    .into_any_element(),
-            );
+            out.push(div().p(px(14.)).rounded(px(16.)).bg(t.hover).text_size(px(13.)).text_color(t.muted).child(tr("No MCP servers configured yet")).into_any_element());
         } else {
             let mut list = div().flex().flex_col().gap(px(6.));
             for (i, s) in self.ext.servers.iter().enumerate() {
                 let (name, flag) = (s.name.clone(), if s.source == "project" { "--project" } else { "--global" });
                 let busy = self.ext.busy.as_deref() == Some(s.name.as_str());
-                let status_lower = s.status.to_ascii_lowercase();
-                let healthy = status_lower.contains("connect") || status_lower.contains("ready") || status_lower.contains("ok") || status_lower.contains("running");
-                let dot_color = if healthy { t.good } else if status_lower.contains("err") || status_lower.contains("fail") { t.danger } else { t.faint };
                 let scope = if s.source == "project" { tr("Project") } else { tr("Global") };
-                let action = if busy {
-                    div().text_size(px(12.5)).text_color(t.muted).child(tr("Connecting")).into_any_element()
+                let detail = match s.tools {
+                    Some(n) => format!("{} · {n} tools · {scope}", if s.status.is_empty() { tr("Ready") } else { s.status.clone() }),
+                    None => format!("{} · {scope}", if s.status.is_empty() { tr("Idle") } else { s.status.clone() }),
+                };
+                let is_http = s.transport.eq_ignore_ascii_case("http") || s.transport.eq_ignore_ascii_case("sse");
+                let n_login = name.clone();
+                let n_check = name.clone();
+                let action: AnyElement = if busy {
+                    div().flex().items_center().gap(px(6.)).text_size(px(12.5)).text_color(t.muted).child(crate::ui::spinner(("srv-spin", i), 12., t.muted)).child(tr("Working")).into_any_element()
                 } else {
-                    self.ext_text_button(("srv-rm", i), tr("Remove"), false, cx)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .when(is_http, |d| {
+                            d.child(self.ext_text_button(("srv-login", i), tr("Sign in"), true, cx).on_click(cx.listener(move |this, _, _, cx| {
+                                this.ext.status = Some(match launch_mcp_login(&n_login) {
+                                    Ok(()) => (true, crate::tf!("Opening sign-in for {name} in Terminal", name = n_login)),
+                                    Err(e) => (false, e),
+                                });
+                                cx.notify();
+                            })))
+                        })
+                        .child(self.ext_text_button(("srv-chk", i), tr("Check"), false, cx).on_click(cx.listener(move |this, _, _, cx| this.check_server(n_check.clone(), cx))))
+                        .child(self.ext_text_button(("srv-rm", i), tr("Remove"), false, cx).on_click(cx.listener(move |this, _, _, cx| {
                             this.ext_run(name.clone(), vec!["mcp".into(), "remove".into(), flag.into(), name.clone()], "Server removed", cx);
-                        }))
+                        })))
                         .into_any_element()
                 };
                 list = list.child(
                     div()
-                        .px(px(12.))
-                        .py(px(10.))
-                        .rounded(px(14.))
+                        .px(px(14.))
+                        .py(px(11.))
+                        .rounded(px(16.))
                         .bg(t.hover)
                         .flex()
                         .items_center()
                         .gap(px(12.))
-                        .child(self.ext_badge("ext-server", cx))
                         .child(
                             div()
                                 .flex_1()
@@ -573,17 +1651,10 @@ impl VouyApp {
                                         .flex()
                                         .items_center()
                                         .gap(px(8.))
-                                        .child(div().text_size(px(13.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).truncate().child(s.name.clone()))
+                                        .child(div().text_size(px(13.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text).truncate().child(s.name.clone()))
                                         .child(div().px(px(7.)).py(px(1.)).rounded_full().bg(t.field).text_size(px(11.)).text_color(t.muted).child(s.transport.clone())),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(div().size(px(6.)).rounded_full().bg(dot_color))
-                                        .child(div().text_size(px(12.)).text_color(t.muted).truncate().child(format!("{} · {scope}", if s.status.is_empty() { tr("Ready") } else { s.status.clone() }))),
-                                ),
+                                .child(div().text_size(px(12.)).text_color(t.muted).truncate().child(detail)),
                         )
                         .child(action),
                 );
@@ -617,31 +1688,27 @@ impl VouyApp {
                 })))
                 .into_any_element(),
         );
-        out.extend(self.market_cards_grid(0, vec![], cx));
         out
     }
 
     fn ext_skills(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
-        let q = self.ext.search.read(cx).text().trim().to_lowercase();
-        let mut out = vec![self.ext_search_bar(cx), self.ext_title("Installed skills", cx)];
+        let mut out = vec![
+            self.subtab_bar(1, "Installed", self.ext.skills.len(), cx),
+            self.ext_search_bar(cx),
+        ];
+        if self.ext.subtab[1] == 0 {
+            out.extend(self.market_section(1, cx));
+            return out;
+        }
         if self.ext.skills.is_empty() {
-            out.push(
-                div()
-                    .p(px(14.))
-                    .rounded(px(14.))
-                    .bg(t.hover)
-                    .text_size(px(13.))
-                    .text_color(t.muted)
-                    .child(tr("No skills installed yet"))
-                    .into_any_element(),
-            );
+            out.push(div().p(px(14.)).rounded(px(16.)).bg(t.hover).text_size(px(13.)).text_color(t.muted).child(tr("No skills installed yet")).into_any_element());
         } else {
             let mut list = div().flex().flex_col().gap(px(6.));
             for (i, sk) in self.ext.skills.iter().enumerate() {
                 let mut desc = sk.description.clone();
-                if desc.chars().count() > 110 {
-                    desc = desc.chars().take(110).collect::<String>() + "…";
+                if desc.chars().count() > 120 {
+                    desc = desc.chars().take(120).collect::<String>() + "…";
                 }
                 let (p1, p2) = (sk.path.clone(), sk.path.clone());
                 let action = div()
@@ -658,14 +1725,13 @@ impl VouyApp {
                     })));
                 list = list.child(
                     div()
-                        .px(px(12.))
-                        .py(px(10.))
-                        .rounded(px(14.))
+                        .px(px(14.))
+                        .py(px(11.))
+                        .rounded(px(16.))
                         .bg(t.hover)
                         .flex()
                         .items_center()
                         .gap(px(12.))
-                        .child(self.ext_badge("ext-skills", cx))
                         .child(
                             div()
                                 .flex_1()
@@ -673,7 +1739,7 @@ impl VouyApp {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
-                                .child(div().text_size(px(13.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).truncate().child(sk.name.clone()))
+                                .child(div().text_size(px(13.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text).truncate().child(sk.name.clone()))
                                 .child(div().text_size(px(12.)).text_color(t.muted).truncate().child(desc)),
                         )
                         .child(action),
@@ -681,40 +1747,6 @@ impl VouyApp {
             }
             out.push(list.into_any_element());
         }
-        let mut starter_cards = vec![];
-        for (i, (name, detail)) in [
-            ("release-review", "Compare the current diff to the changelog, flag migration risks and missing tests."),
-            ("trace-a-bug", "Find a minimal reproduction, add a regression test, and apply the smallest fix."),
-            ("brief-me", "Summarize supplied documents with decisions, owners, and open questions."),
-            ("accessibility-review", "Check keyboard flow, focus order, accessible names, and contrast."),
-            ("cost-audit", "Trace model requests and retries to find duplicate context and token waste."),
-            ("handover", "Summarize changed files, tests, known risks, and remaining work cleanly."),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if self.ext.skills.iter().any(|sk| sk.path.ends_with(name)) {
-                continue;
-            }
-            if !q.is_empty() && !name.to_lowercase().contains(&q) && !detail.to_lowercase().contains(&q) {
-                continue;
-            }
-            let title = title_case_slug(name);
-            let action = self.ext_text_button(("starter", i), tr("Install"), true, cx).on_click(cx.listener(move |this, _, _, cx| {
-                let dir = config::skills_dir().join(name);
-                let result = std::fs::create_dir_all(config::skills_dir())
-                    .and_then(|_| std::fs::create_dir(&dir))
-                    .and_then(|_| std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: {detail}\n---\n\n{detail}\n")));
-                this.ext.status = Some(match result {
-                    Ok(()) => (true, tr("Skill installed")),
-                    Err(e) => (false, e.to_string()),
-                });
-                this.ext_refresh(cx);
-                cx.notify();
-            })).into_any_element();
-            starter_cards.push(self.market_card(SharedString::from(format!("starter-c-{i}")).into(), "ext-skills", title, detail.to_string(), Some("Starter"), action, cx));
-        }
-        out.extend(self.market_cards_grid(1, starter_cards, cx));
         let importing = self.ext.busy.as_deref() == Some("skill-import");
         out.push(
             div()
@@ -725,28 +1757,7 @@ impl VouyApp {
                 .child(div().flex_1().child(field(&self.ext.repo, cx)))
                 .child(button("import-skill", tr(if importing { "Importing" } else { "Import" }), true, cx).on_click(cx.listener(|this, _, _, cx| {
                     let url = this.ext.repo.read(cx).text().trim().to_string();
-                    if url.is_empty() || this.ext.busy.is_some() {
-                        return;
-                    }
-                    this.ext.busy = Some("skill-import".into());
-                    cx.notify();
-                    let task = cx.background_executor().spawn(async move { import_skill(&url) });
-                    cx.spawn(async move |this, cx| {
-                        let res = task.await;
-                        let _ = this.update(cx, |app, cx| {
-                            app.ext.busy = None;
-                            app.ext.status = Some(match res {
-                                Ok(name) => {
-                                    app.ext.repo.update(cx, |r, cx| r.clear(cx));
-                                    (true, crate::tf!("Skill {name} added", name = name))
-                                }
-                                Err(e) => (false, e),
-                            });
-                            app.ext_refresh(cx);
-                            cx.notify();
-                        });
-                    })
-                    .detach();
+                    this.install_market_skill(url, cx);
                 })))
                 .into_any_element(),
         );
@@ -945,7 +1956,7 @@ impl VouyApp {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(760.))
+                    .max_w(px(780.))
                     .mx_auto()
                     .px(px(32.))
                     .pt(px(24.))
@@ -992,36 +2003,28 @@ fn import_skill(input: &str) -> Result<String, String> {
     Ok(name)
 }
 
-fn title_case_slug(s: &str) -> String {
-    s.split(['-', '_', '.'])
-        .filter(|w| !w.is_empty())
-        .map(|w| {
-            let mut ch = w.chars();
-            match ch.next() {
-                Some(first) => first.to_uppercase().collect::<String>() + ch.as_str(),
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn format_market_id(id: &str, is_mcp: bool) -> (String, String) {
-    let raw = id.trim_matches('/');
-    let (owner, slug) = match raw.split_once('-') {
-        Some((a, b)) if !a.is_empty() && !b.is_empty() && a.len() <= 18 => (Some(a), b),
-        _ => (None, raw),
-    };
-    let title = title_case_slug(raw);
-    let preview = match (owner, is_mcp) {
-        (Some(o), true) => format!("MCP server · {}", o),
-        (None, true) => format!("MCP server · {}", slug),
-        (Some(o), false) => format!("Skill playbook · {}", o),
-        (None, false) => format!("Skill playbook · {}", slug),
-    };
-    (title, preview)
-}
-
 pub fn configured_server_names(app: &VouyApp) -> Vec<String> {
     app.ext.servers.iter().map(|s| s.name.clone()).collect()
+}
+
+#[test]
+fn parses_lobehub_skill_card() {
+    let html = r#"<a href="/skills/openclaw-skills-capability-evolver" data-discover="true"><img src="https://github.com/openclaw.png" /><h2>capability-evolver</h2><span>Featured</span><span>4.1</span><span>openclaw</span><p>A self-evolution engine for AI agents that analyzes runtime history and improves workflows safely.</p><span>Agent-to-Agent Protocols</span><span>Dec 18, 2026</span><span>1.9k</span><span>2.6k</span></a>"#;
+    let items = parse_lobehub_items(html, false);
+    assert_eq!(items.len(), 1);
+    let it = &items[0];
+    assert_eq!(it.title, "capability-evolver");
+    assert_eq!(it.author, "openclaw");
+    assert!(!it.author.contains("data-discover"));
+    assert_eq!(it.rating, "4.1");
+    assert!(it.featured);
+    assert_eq!(it.category, "Agent-to-Agent Protocols");
+    assert_eq!(it.avatar_url, "https://github.com/openclaw.png");
+    assert_eq!(it.installs, "1.9k");
+    assert_eq!(it.stars, "2.6k");
+}
+
+#[test]
+fn decodes_html_entities() {
+    assert_eq!(decode_entities("AI &amp; LLMs &lt;pro&gt;"), "AI & LLMs <pro>");
 }

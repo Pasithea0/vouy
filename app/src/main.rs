@@ -24,6 +24,7 @@ mod update;
 mod usage;
 mod model_catalog;
 mod apple_fm;
+mod cli_bridge;
 mod bg_task;
 mod assets;
 mod brand;
@@ -235,6 +236,7 @@ fn main() {
         config::share_saved_keys();
         i18n::init();
         apple_fm::start();
+        cli_bridge::start();
         db::init();
         let system_dark = !matches!(cx.window_appearance(), gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight);
         cx.set_global(theme::Theme::resolve(&theme::Theme::pref(), system_dark));

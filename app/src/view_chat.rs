@@ -929,8 +929,36 @@ impl VouyApp {
                 continue;
             }
             if let Some(&secs) = durations.get(&bi) {
-                out.push(div().pt(px(12.)).text_size(px(12.5)).text_color(t.muted)
-                    .child(crate::tf!("Worked for {n}", n = fmt_secs(secs))).into_any_element());
+                let key = format!("wk-empty-{}-{bi}", s.id);
+                let open = self.open_tools.contains(&key);
+                let k2 = key.clone();
+                let hdr = div()
+                    .id(SharedString::from(key))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .text_color(t.muted)
+                    .hover(|d| d.text_color(t.soft))
+                    .child(crate::tf!("Worked for {n}", n = fmt_secs(secs)))
+                    .child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(&k2, cx)));
+                out.push(
+                    div()
+                        .pt(px(12.))
+                        .flex()
+                        .flex_col()
+                        .child(hdr)
+                        .when(open, |d| {
+                            d.child(
+                                div()
+                                    .pt(px(6.))
+                                    .child(self.rule(cx).text_size(px(12.5)).text_color(t.faint).child(tr("No tool calls or thinking recorded for this reply"))),
+                            )
+                        })
+                        .into_any_element(),
+                );
             }
             let anchor_idx = block_anchor(&blocks[bi]);
             let (kind, el) = self.render_block(s, &blocks, bi, running, &mut last_user, cx);

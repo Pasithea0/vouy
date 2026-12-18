@@ -56,6 +56,8 @@ pub struct Prefs {
     pub search: Entity<TextInput>,
     pub provider_search: Entity<TextInput>,
     pub color_target: Option<&'static str>,
+    pub cli_status: std::collections::HashMap<String, (bool, String)>,
+    pub cli_checked: bool,
 }
 
 impl Prefs {
@@ -137,6 +139,8 @@ impl Prefs {
                 search,
                 provider_search,
                 color_target: None,
+                cli_status: std::collections::HashMap::new(),
+                cli_checked: false,
             },
             subs,
         )
@@ -179,6 +183,9 @@ impl VouyApp {
             .detach();
         }
         self.reload_providers();
+        if section == Section::Providers {
+            self.refresh_cli_status(cx);
+        }
         self.prefs.engine_path = engine::binary().display().to_string();
         let (url, np) = config::proxy();
         self.prefs.proxy.update(cx, |i, cx| i.set_text(url, cx));
@@ -734,6 +741,76 @@ impl VouyApp {
             .into_any_element()
     }
 
+    pub fn refresh_cli_status(&mut self, cx: &mut Context<Self>) {
+        if self.prefs.cli_checked {
+            return;
+        }
+        self.prefs.cli_checked = true;
+        let task = cx.background_executor().spawn(async {
+            let mut out = std::collections::HashMap::new();
+            for c in &crate::integrations::CLIENTS {
+                out.insert(c.binary.to_string(), crate::integrations::check_status(c.binary));
+            }
+            out
+        });
+        cx.spawn(async move |this, cx| {
+            let map = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.prefs.cli_status = map;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn connect_cli_provider(&mut self, binary: &'static str, cx: &mut Context<Self>) {
+        let (name, default_model) = if binary == "agy" {
+            let first = crate::cli_bridge::agy_models().into_iter().next().map(|(id, _)| format!("antigravity/{id}")).unwrap_or_default();
+            (crate::cli_bridge::AGY_PROVIDER, first)
+        } else {
+            (crate::cli_bridge::CLAUDE_PROVIDER, "claude-code/claude-sonnet-4-5".into())
+        };
+        let Some(url) = crate::cli_bridge::base_url_for(name) else {
+            self.engine_error = Some(tr("Local model bridge is unavailable"));
+            cx.notify();
+            return;
+        };
+        match config::add_provider(name, &url, "openai-chat-completions", &default_model, false) {
+            Ok(()) => {
+                let (active, providers) = config::providers();
+                self.prefs.active = active;
+                self.prefs.providers = providers;
+                self.last_config.clear();
+                self.prefs.status = Some((true, crate::tf!("{name} connected", name = name)));
+            }
+            Err(e) => {
+                self.engine_error = Some(e);
+            }
+        }
+        cx.notify();
+    }
+
+    fn disconnect_cli_provider(&mut self, binary: &'static str, cx: &mut Context<Self>) {
+        let name = if binary == "agy" {
+            crate::cli_bridge::AGY_PROVIDER
+        } else {
+            crate::cli_bridge::CLAUDE_PROVIDER
+        };
+        match config::remove_provider(name) {
+            Ok(()) => {
+                let (active, providers) = config::providers();
+                self.prefs.active = active;
+                self.prefs.providers = providers;
+                self.last_config.clear();
+                self.prefs.status = Some((true, crate::tf!("{name} disconnected", name = name)));
+            }
+            Err(e) => {
+                self.engine_error = Some(e);
+            }
+        }
+        cx.notify();
+    }
+
     fn page_providers(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
         let q = self.prefs.provider_search.read(cx).text().trim().to_ascii_lowercase();
@@ -765,20 +842,70 @@ impl VouyApp {
         for c in &crate::integrations::CLIENTS {
             if !hits(c.name, c.command) && !hits(c.name, c.hint) { continue; }
             let installed = crate::integrations::is_installed(c.binary);
-            let sub = if installed {
+            let status_entry = self.prefs.cli_status.get(c.binary);
+            let connected = status_entry.is_some_and(|(ok, _)| *ok);
+            let provider_id = match c.binary {
+                "claude" => Some(crate::cli_bridge::CLAUDE_PROVIDER),
+                "agy" => Some(crate::cli_bridge::AGY_PROVIDER),
+                _ => None,
+            };
+            let in_picker = provider_id.is_some_and(|pid| self.prefs.providers.iter().any(|p| p.name == pid));
+            let sub = if connected {
+                status_entry.map(|(_, s)| s.clone()).unwrap_or_else(|| "Connected".into())
+            } else if installed {
                 format!("{} · {}", c.command, tr("CLI ready"))
             } else {
                 format!("{} · {}", tr(c.hint), c.command)
             };
             let command = c.command;
-            let action = button(SharedString::from(format!("cli-{}", c.binary)), tr(if installed { "Connect" } else { "Open terminal" }), false, cx)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Err(e) = crate::integrations::launch(command) {
-                        this.engine_error = Some(format!("{command}: {e}"));
+            let install_url = c.install_url;
+            let binary = c.binary;
+            let action = if connected && in_picker {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().text_size(px(12.5)).text_color(t.good).child(tr("Connected")))
+                    .child(button(SharedString::from(format!("cli-disc-{binary}")), tr("Disconnect"), false, cx).on_click(cx.listener(move |this, _, _, cx| {
+                        this.disconnect_cli_provider(binary, cx);
+                    })))
+                    .into_any_element()
+            } else if connected {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(provider_id.is_some(), |d| {
+                        d.child(button(SharedString::from(format!("cli-use-{binary}")), tr("Use models"), true, cx).on_click(cx.listener(move |this, _, _, cx| {
+                            this.connect_cli_provider(binary, cx);
+                        })))
+                    })
+                    .child(div().text_size(px(12.5)).text_color(t.good).child(tr("Connected")))
+                    .into_any_element()
+            } else if installed {
+                button(SharedString::from(format!("cli-{binary}")), tr("Connect"), false, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.prefs.cli_checked = false;
+                        if let Err(e) = crate::integrations::launch(command) {
+                            this.engine_error = Some(format!("{command}: {e}"));
+                        }
                         cx.notify();
-                    }
-                }))
-                .into_any_element();
+                    }))
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(button(SharedString::from(format!("cli-inst-{binary}")), tr("Install"), false, cx).on_click(move |_, _, cx| cx.open_url(install_url)))
+                    .child(button(SharedString::from(format!("cli-{binary}")), tr("Connect"), false, cx).on_click(cx.listener(move |this, _, _, cx| {
+                        this.prefs.cli_checked = false;
+                        if let Err(e) = crate::integrations::launch(command) {
+                            this.engine_error = Some(format!("{command}: {e}"));
+                        }
+                        cx.notify();
+                    })))
+                    .into_any_element()
+            };
             rows.push(self.row(c.name, Some(sub), action, cx).into_any_element());
         }
         if !rows.is_empty() {

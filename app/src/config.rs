@@ -332,18 +332,38 @@ pub fn leave_apple_default() {
 
 pub fn migrate_legacy_model() {
     let mut s = settings();
-    let Some(provider) = s["provider"].as_str().map(str::to_string) else { return };
-    if s["models"][provider.as_str()].as_str().is_some_and(|model| !model.trim().is_empty()) {
-        return;
+    let mut repaired = false;
+    if let Some(providers) = s["providers"].as_object_mut() {
+        for (name, cfg) in providers.iter_mut() {
+            if cfg["protocol"].as_str() == Some("openai-compatible") {
+                cfg["protocol"] = json!("openai-chat-completions");
+                repaired = true;
+            }
+            if (name == "antigravity" || name == "claude-code")
+                && let Some(u) = cfg["base_url"].as_str().map(str::to_string)
+                && u.starts_with("http://127.0.0.1:")
+                && u.ends_with("/v1")
+                && !u.contains(&format!("/{name}/v1"))
+            {
+                let next = u.replacen("/v1", &format!("/{name}/v1"), 1);
+                cfg["base_url"] = json!(next);
+                repaired = true;
+            }
+        }
     }
-    let Some(model) = s["model"].as_str().map(str::to_string).filter(|model| !model.trim().is_empty()) else { return };
-    if !s["providers"].get(&provider).is_some() && !PRESETS.iter().any(|p| p.name == provider) && !BUILTIN.iter().any(|b| b.0 == provider) {
-        return;
+    if let Some(provider) = s["provider"].as_str().map(str::to_string)
+        && !s["models"][provider.as_str()].as_str().is_some_and(|model| !model.trim().is_empty())
+        && let Some(model) = s["model"].as_str().map(str::to_string).filter(|model| !model.trim().is_empty())
+        && (s["providers"].get(&provider).is_some() || PRESETS.iter().any(|p| p.name == provider) || BUILTIN.iter().any(|b| b.0 == provider))
+    {
+        let prefix = format!("{provider}/");
+        let model = model.strip_prefix(&prefix).unwrap_or(&model).to_string();
+        obj(&mut s, "models").insert(provider, json!(model));
+        repaired = true;
     }
-    let prefix = format!("{provider}/");
-    let model = model.strip_prefix(&prefix).unwrap_or(&model).to_string();
-    obj(&mut s, "models").insert(provider, json!(model));
-    let _ = save_settings(&s);
+    if repaired {
+        let _ = save_settings(&s);
+    }
 }
 
 pub fn set_default_model(value: &str) {

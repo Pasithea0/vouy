@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <title>Vouy</title>
+  <link rel="stylesheet" href="./style.css" />
+  <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <div id="app" class="app" data-state="idle">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="brandBtn" class="brand-btn" type="button" aria-label="Vouy">
+          <svg class="wordmark" viewBox="-2 -2 394 104" aria-hidden="true">
+            <path fill="currentColor" fill-rule="nonzero" d="M0,0 H42 V5 H35 L53,78 L83,5 H74 V0 H96 V5 H90 L52,100 H45 L9,5 H0 Z M124,0 h50 v10 h-50 Z M114,10 h70 v10 h-70 Z M104,20 h30 v10 h-30 Z M164,20 h30 v10 h-30 Z M104,30 h20 v10 h-20 Z M174,30 h20 v10 h-20 Z M104,40 h20 v10 h-20 Z M174,40 h20 v10 h-20 Z M104,50 h20 v10 h-20 Z M174,50 h20 v10 h-20 Z M104,60 h20 v10 h-20 Z M174,60 h20 v10 h-20 Z M104,70 h30 v10 h-30 Z M164,70 h30 v10 h-30 Z M114,80 h70 v10 h-70 Z M124,90 h50 v10 h-50 Z M 204 0 H 230 C 226 20 234 35 230 50 C 228 62 230 72 246 74 C 262 72 264 62 262 50 C 258 35 266 20 262 0 H 288 C 284 20 292 35 288 52 C 286 84 270 100 246 100 C 222 100 206 84 204 52 C 200 35 208 20 204 0 Z M 298 0 H 332 L 346 30 L 360 0 H 390 L 360 56 V 90 H 370 V 100 H 322 V 90 H 332 V 56 Z"/>
+          </svg>
+        </button>
+        <button id="projectChip" class="chip" type="button" aria-label="Switch project or model">
+          <span id="projectChipLabel">@vouy</span>
+          <svg class="icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M4.5 6.25L8 9.75L11.5 6.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="connectBtn" class="icon-btn" type="button" aria-label="Server connection" title="Server connection">
+          <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M8.25 11.75L11.75 8.25M6.5 13.5L5.25 14.75C4.00736 15.9926 1.99264 15.9926 0.75 14.75V14.75C-0.492641 13.5074 -0.492641 11.4926 0.75 10.25L2 9M13.5 6.5L14.75 5.25C15.9926 4.00736 18.0074 4.00736 19.25 5.25V5.25C20.4926 6.49264 20.4926 8.50736 19.25 9.75L18 11" transform="translate(2 2) scale(0.8)" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+          </svg>
+        </button>
+        <button id="settingsBtn" class="icon-btn" type="button" aria-label="Settings" title="Settings">
+          <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M3.5 6H16.5M3.5 14H16.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            <circle cx="7" cy="6" r="2" fill="var(--canvas)" stroke="currentColor" stroke-width="1.6"/>
+            <circle cx="13" cy="14" r="2" fill="var(--canvas)" stroke="currentColor" stroke-width="1.6"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main id="chatScroll" class="chat-scroll" aria-live="polite">
+      <div id="emptyState" class="empty-state">
+        <p class="empty-title">Ready when you are</p>
+        <p class="empty-subtitle">Message your workspace, mention a <code>@project</code>, or type <code>/</code> for commands.</p>
+        <div class="quick-pills" id="quickPills">
+          <button class="pill-btn" type="button" data-insert="@">@project</button>
+          <button class="pill-btn" type="button" data-run="/projects">/projects</button>
+          <button class="pill-btn" type="button" data-run="/status">/status</button>
+          <button class="pill-btn" type="button" data-run="/help">/help</button>
+        </div>
+      </div>
+
+      <div id="messageList" class="message-list"></div>
+    </main>
+
+    <footer class="composer-dock">
+      <div id="autocompletePopover" class="popover" role="listbox" aria-label="Suggestions" hidden></div>
+
+      <form id="composerForm" class="composer-pill" autocomplete="off">
+        <textarea
+          id="composerInput"
+          class="composer-input"
+          rows="1"
+          placeholder="Message Vouy, @project, or /command…"
+          aria-label="Message input"
+          enterkeyhint="send"
+        ></textarea>
+        <button id="sendBtn" class="send-btn" type="submit" aria-label="Send message" disabled>
+          <svg class="icon-sm" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path d="M9 14.25V3.75M9 3.75L4.5 8.25M9 3.75L13.5 8.25" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </form>
+    </footer>
+
+    <!-- Backdrop for sheets -->
+    <div id="sheetBackdrop" class="sheet-backdrop" hidden></div>
+
+    <!-- Server Connection Sheet -->
+    <section id="connectionSheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="connectionSheetTitle" hidden>
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-header">
+        <div>
+          <h2 id="connectionSheetTitle" class="sheet-title">Server Connection</h2>
+          <p id="connectionSubtitle" class="sheet-subtitle">Optional remote endpoint for Vouy</p>
+        </div>
+        <button class="icon-btn sheet-close" type="button" data-close-sheet aria-label="Close">
+          <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M5.5 5.5L14.5 14.5M14.5 5.5L5.5 14.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <form id="connectionForm" class="sheet-body">
+        <div class="field-group">
+          <label class="field-label" for="serverUrlInput">Server URL</label>
+          <input
+            id="serverUrlInput"
+            class="field-input"
+            type="url"
+            inputmode="url"
+            placeholder="https://vouy.example.com"
+            spellcheck="false"
+            autocapitalize="off"
+          />
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="serverTokenInput">Passkey / Token</label>
+          <input
+            id="serverTokenInput"
+            class="field-input"
+            type="password"
+            placeholder="Optional bearer token or passkey"
+            spellcheck="false"
+            autocapitalize="off"
+          />
+        </div>
+
+        <div id="connectionNotice" class="sheet-note" hidden></div>
+
+        <div class="sheet-actions">
+          <button id="disconnectBtn" class="btn btn-ghost" type="button">Use Local Mode</button>
+          <button id="saveConnectionBtn" class="btn btn-primary" type="submit">Connect &amp; Save</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Settings Sheet -->
+    <section id="settingsSheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="settingsSheetTitle" hidden>
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-header">
+        <div>
+          <h2 id="settingsSheetTitle" class="sheet-title">Settings</h2>
+          <p id="settingsSubtitle" class="sheet-subtitle">Workspace &amp; model preferences</p>
+        </div>
+        <button class="icon-btn sheet-close" type="button" data-close-sheet aria-label="Close">
+          <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M5.5 5.5L14.5 14.5M14.5 5.5L5.5 14.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="sheet-body">
+        <div class="section-block">
+          <div class="section-label">Project</div>
+          <div id="projectPicker" class="option-list" role="radiogroup" aria-label="Project"></div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-label">Model</div>
+          <div id="modelPicker" class="option-list" role="radiogroup" aria-label="Model"></div>
+        </div>
+
+        <div class="sheet-actions sheet-actions-split">
+          <button id="openConnectFromSettingsBtn" class="btn btn-ghost" type="button">Connection</button>
+          <button id="clearChatBtn" class="btn btn-danger" type="button">Clear Chat</button>
+        </div>
+      </div>
+    </section>
+  </div>
+</body>
+</html>
