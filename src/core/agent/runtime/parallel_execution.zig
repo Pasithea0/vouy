@@ -125,7 +125,7 @@ fn isConcurrentHostCall(registry: tool_dispatch.Registry, call: ToolCall) bool {
 /// Each running host call holds one of the host's pending requests, which
 /// journal barriers and permission prompts share, so a group stays well
 /// below that limit. Later calls form the next group.
-const max_parallel_host_calls = 16;
+const max_parallel_host_calls = 50;
 
 fn parallelHostPrefixLen(registry: tool_dispatch.Registry, calls: []const ToolCall) usize {
     var len: usize = 0;

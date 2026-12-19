@@ -321,7 +321,18 @@ impl VouyApp {
         let (tx, mut rx) = mpsc::unbounded::<(u64, Incoming)>();
         cx.spawn(async move |this, cx| {
             while let Some((key, msg)) = rx.next().await {
-                if this.update(cx, |app, cx| app.incoming(key, msg, cx)).is_err() {
+                let mut batch = vec![(key, msg)];
+                while batch.len() < 64 {
+                    match rx.try_next() {
+                        Ok(Some(next)) => batch.push(next),
+                        _ => break,
+                    }
+                }
+                if this.update(cx, |app, cx| {
+                    for (k, m) in batch {
+                        app.incoming(k, m, cx);
+                    }
+                }).is_err() {
                     break;
                 }
             }
@@ -2124,7 +2135,11 @@ impl VouyApp {
                                 self.scroll.scroll_to_bottom();
                             }
                             if update_kind == "tool_call_update" && matches!(update_status, "completed" | "failed") {
-                                self.refresh_git(cx);
+                                let tool_kind = params["update"]["kind"].as_str().unwrap_or("");
+                                let mutating = !matches!(tool_kind, "read" | "search" | "list" | "think" | "fetch");
+                                if mutating && self.right_panel {
+                                    self.refresh_git(cx);
+                                }
                             }
                         }
                     }

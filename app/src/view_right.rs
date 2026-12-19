@@ -2052,29 +2052,50 @@ impl VouyApp {
             let mut rows = div().flex().flex_col().gap(px(10.));
             for (i, c) in subagents.into_iter().enumerate() {
                 let failed = c.status == "failed";
-                let live = c.running() && !failed;
+                let dispatched = !failed && (c.output.contains("works on it now") || c.output.contains("Sent to "));
+                let live = (c.running() && !failed) || dispatched;
                 let name = agent_label(&c);
-                let status = if failed { tr("Failed") } else if live { tr("Running") } else { tr("Done") };
-                let last = last_line(&c.output);
+                let model = c.input["model"].as_str().or_else(|| c.input["request"]["model"].as_str()).unwrap_or("");
+                let status = if failed { tr("Failed") } else if live { tr("Working") } else { tr("Done") };
+                let clean_out = serde_json::from_str::<serde_json::Value>(c.output.trim())
+                    .ok()
+                    .and_then(|v| v.get("result").and_then(|r| r.as_str()).map(str::to_string))
+                    .unwrap_or_else(|| c.output.clone());
+                let prompt = c.input["message"]
+                    .as_str()
+                    .or_else(|| c.input["request"]["message"].as_str())
+                    .or_else(|| c.input["prompt"].as_str())
+                    .unwrap_or("");
+                let summary = if !prompt.is_empty() && dispatched {
+                    prompt.lines().next().unwrap_or(prompt).to_string()
+                } else {
+                    last_line(&clean_out)
+                };
                 rows = rows.child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
+                        .gap(px(3.))
+                        .p(px(8.))
+                        .rounded(px(10.))
+                        .bg(t.hover)
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.))
+                                .gap(px(6.))
                                 .child(if live {
                                     shimmer(SharedString::from(format!("tka-{i}")), name, 12.5, cx).into_any_element()
                                 } else {
                                     div().min_w_0().truncate().text_size(px(12.5)).text_color(if failed { t.danger } else { t.text }).child(name).into_any_element()
                                 })
+                                .when(!model.is_empty(), |d| {
+                                    d.child(div().px(px(5.)).py(px(1.)).rounded(px(5.)).bg(t.field).text_size(px(10.)).text_color(t.muted).child(crate::brand::model_name(model)))
+                                })
                                 .child(div().flex_1())
-                                .child(div().flex_none().text_size(px(11.5)).text_color(if failed { t.danger } else { t.faint }).child(status)),
+                                .child(div().flex_none().text_size(px(11.5)).text_color(if failed { t.danger } else if live { t.soft } else { t.faint }).child(status)),
                         )
-                        .when(!last.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.muted).child(last))),
+                        .when(!summary.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.muted).child(summary))),
                 );
             }
             list = list.child(div().flex().flex_col().gap(px(8.)).child(div().text_size(px(11.5)).text_color(t.faint).child(tr("Subagents"))).child(rows));

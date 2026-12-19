@@ -527,7 +527,7 @@ fn effective_interact_yield_time(has_input: bool, requested_ms: u32) u32 {
     if (!has_input) {
         return @min(
             @max(requested_ms, managed_contract.default_wait_ceiling_ms),
-            managed_contract.max_wait_ceiling_ms,
+            managed_contract.max_yield_time_ms,
         );
     }
     return @min(requested_ms, managed_contract.max_yield_time_ms);

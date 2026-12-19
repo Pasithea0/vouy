@@ -4,7 +4,7 @@ pub mod text_input;
 
 use std::time::Duration;
 
-use gpui::{Animation, AnimationExt, AnyElement, App, ClickEvent, ElementId, Entity, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, StyledText, Svg, TextRun, Transformation, Window, div, font, percentage, prelude::*, px, svg};
+use gpui::{Animation, AnimationExt, AnyElement, App, ClickEvent, ElementId, Entity, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, Svg, Transformation, Window, div, percentage, prelude::*, px, svg};
 
 use crate::theme::Theme;
 use text_input::TextInput;
@@ -23,60 +23,7 @@ pub fn spinner(id: impl Into<ElementId>, size: f32, color: Hsla) -> impl IntoEle
 
 pub fn shimmer(id: impl Into<ElementId>, text: impl Into<SharedString>, size: f32, cx: &App) -> impl IntoElement {
     let t = *Theme::get(cx);
-    let dark = t.is_dark();
     let text: SharedString = text.into();
-    let base = Hsla { a: 0.68, ..t.muted };
-    let hi = if dark {
-        Hsla { l: (t.text.l + 0.1).min(1.0), a: 1.0, ..t.text }
-    } else {
-        Hsla { l: (t.text.l - 0.08).max(0.0), a: 1.0, ..t.text }
-    };
-    let tint = Hsla {
-        h: t.accent.h,
-        s: (t.accent.s * 0.85).clamp(0.0, 0.9),
-        l: if dark { 0.78 } else { 0.48 },
-        a: 1.0,
-    };
-    let chars: Vec<char> = text.chars().collect();
-    let shared = text.clone();
-    let make = move |d: f32| {
-        let n = chars.len().max(1) as f32;
-        let band = (n * 0.44).max(4.6);
-        let active = (d / 0.84).min(1.0);
-        let eased = active * active * (3.0 - 2.0 * active);
-        let pos = -band * 1.4 + eased * (n + band * 2.8);
-        let fade = if d > 0.84 { 0.0 } else { 1.0 };
-        let runs = chars
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let x = (i as f32 + 0.5 - pos) / band;
-                let k = (-x * x * 1.25).exp() * fade;
-                let crest = (k * k).clamp(0.0, 1.0) * 0.32;
-                let lr = base.l + (hi.l - base.l) * k;
-                let color = Hsla {
-                    h: if crest > 0.02 { tint.h } else { base.h + (hi.h - base.h) * k },
-                    s: base.s + (tint.s - base.s) * crest,
-                    l: lr + (tint.l - lr) * crest,
-                    a: base.a + (hi.a - base.a) * k,
-                };
-                TextRun {
-                    len: c.len_utf8(),
-                    font: gpui::Font {
-                        weight: if k > 0.45 { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL },
-                        fallbacks: Some(crate::assets::emoji_fallbacks()),
-                        ..font("Geist")
-                    },
-                    color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                }
-            })
-            .collect::<Vec<_>>();
-        StyledText::new(shared.clone()).with_runs(runs)
-    };
-    let first = make(0.);
     div()
         .h(px(size + 8.))
         .flex()
@@ -84,7 +31,13 @@ pub fn shimmer(id: impl Into<ElementId>, text: impl Into<SharedString>, size: f3
         .flex_none()
         .text_size(px(size))
         .line_height(px(size + 8.))
-        .child(first.with_animation(id, Animation::new(Duration::from_millis(1650)).repeat().with_easing(gpui::linear), move |_, d| make(d)))
+        .text_color(t.soft)
+        .child(text)
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(1400)).repeat().with_easing(gpui::ease_in_out),
+            |el, p| el.opacity(0.42 + ((p * std::f32::consts::TAU).sin() * 0.5 + 0.5) * 0.58),
+        )
 }
 
 pub fn working_indicator(id: impl Into<SharedString>, text: impl Into<SharedString>, cx: &App) -> impl IntoElement {

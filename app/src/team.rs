@@ -183,7 +183,7 @@ fn query_one(t: &Target, prompt: &str) -> Value {
 
 fn consultation_limit(models: &[String]) -> usize {
     models.iter().map(|m|m.trim().to_ascii_lowercase()).filter(|m|!m.is_empty())
-        .collect::<std::collections::HashSet<_>>().len().clamp(1, 3)
+        .collect::<std::collections::HashSet<_>>().len().clamp(1, 12)
 }
 
 fn is_trivial_greeting(prompt: &str) -> bool {
@@ -256,6 +256,8 @@ mod tests {
 fn bounded_consultation() {
     assert_eq!(consultation_limit(&[]),1);
     assert_eq!(consultation_limit(&["A".into(),"a".into()]),1);
-    assert_eq!(consultation_limit(&["a".into(),"b".into(),"c".into(),"d".into()]),3);
+    assert_eq!(consultation_limit(&["a".into(),"b".into(),"c".into(),"d".into()]),4);
+    let many: Vec<String> = (0..15).map(|i| format!("m{i}")).collect();
+    assert_eq!(consultation_limit(&many),12);
     assert!(!is_trivial_greeting("Hi 修复"));
 }

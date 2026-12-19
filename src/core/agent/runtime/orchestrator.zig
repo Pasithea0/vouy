@@ -8695,7 +8695,7 @@ fn processQueuedPromptLoop(
                 debug_trace.eventf("history", "assistant_tail_continued", step_ctx, "messages={d}", .{noted_messages.len});
             }
             last_gateway_message_count = gateway_instructions.items.len + request_messages.len;
-            const effective_step_effort = if (trivial_turn_mode and effort_tier == .auto)
+            const effective_step_effort = if (trivial_turn_mode)
                 turn_router.lowestEffortForTrivial(request_capabilities)
             else
                 step_effort;

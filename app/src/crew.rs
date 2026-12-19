@@ -572,8 +572,8 @@ pub fn load_checkpoint(bot_id: &str) -> Option<Value> {
 pub fn max_concurrent_agents() -> usize {
     crate::db::pref("max_concurrent_agents")
         .and_then(|v| v.as_u64())
-        .unwrap_or(4)
-        .clamp(1, 12) as usize
+        .unwrap_or(8)
+        .clamp(1, 50) as usize
 }
 
 fn matches_current(text: &str, current: &str) -> bool {

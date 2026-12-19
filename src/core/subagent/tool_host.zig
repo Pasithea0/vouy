@@ -3138,7 +3138,7 @@ pub const Runtime = struct {
 
     /// How many idle subagents a new subagent's start names; it counts the
     /// rest.
-    const max_named_idle: usize = 8;
+    const max_named_idle: usize = 24;
 
     /// The names of this host's subagents other than `except_child_id` that
     /// `status` would list as idle with no message waiting, in its order:
@@ -3165,7 +3165,7 @@ pub const Runtime = struct {
     }
 
     /// How many subagents the owner's list names; it counts the rest.
-    const max_team_listed: usize = 20;
+    const max_team_listed: usize = 50;
 
     /// The owner's subagents as one runtime note: each one's name, what it
     /// is doing, how its last work ended, and what it is for, with how to

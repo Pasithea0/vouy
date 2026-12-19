@@ -299,7 +299,23 @@ fn openCandidateAt(arena: Allocator, workspace_root: []const u8, absolute_match:
     return openNoFollowCandidate(arena, workspace_root, absolute_match);
 }
 
+fn isMacosDataless(path: []const u8) bool {
+    if (comptime builtin.target.os.tag != .macos) return false;
+    var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len >= stack_buf.len) return false;
+    @memcpy(stack_buf[0..path.len], path);
+    stack_buf[path.len] = 0;
+    const path_z: [*:0]const u8 = stack_buf[0..path.len :0];
+    var st: std.c.Stat = undefined;
+    if (std.c.fstatat(std.c.AT.FDCWD, path_z, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) return false;
+    return (st.flags & 0x40000000) != 0;
+}
+
 fn openNoFollowCandidate(arena: Allocator, workspace_root: []const u8, absolute_match: []const u8) Allocator.Error!?std.Io.File {
+    if (isMacosDataless(absolute_match)) {
+        debug_trace.logf("core", "grep_files skipped dataless cloud file path={s}", .{absolute_match});
+        return null;
+    }
     // O_NONBLOCK keeps the open from waiting on a FIFO, and reads of a regular file ignore it.
     var flags: std.posix.O = .{
         .ACCMODE = .RDONLY,

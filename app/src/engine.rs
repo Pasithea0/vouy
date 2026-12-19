@@ -460,7 +460,7 @@ fn document_create_tool() -> Value {
 fn team_ask_tool() -> Value {
     json!({
         "name": "team_ask",
-        "description": "Ask one reviewer only when a concrete uncertainty remains after local checks. Specify up to three distinct models for an explicit comparison. Send minimal evidence, never the full transcript.",
+        "description": "Consult up to 12 distinct models in parallel for architecture, review, or multi-perspective answers. Send minimal evidence, never the full transcript.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -529,15 +529,11 @@ fn computer_use_tool() -> Value {
             "required": ["action"]
         }
     });
-    let mut step = tool["inputSchema"].clone();
-    let actions = step["properties"]["action"]["enum"].as_array_mut().unwrap();
-    actions.retain(|action| action != "batch");
-    step["properties"].as_object_mut().unwrap().remove("continue_on_error");
     tool["inputSchema"]["properties"]["actions"] = json!({
         "type": "array",
         "description": "Ordered steps, each with an action and its arguments, e.g. [{\"action\":\"wait\",\"ms\":500}].",
         "maxItems": 32,
-        "items": step
+        "items": {"type": "object", "required": ["action"]}
     });
     tool
 }
@@ -610,4 +606,4 @@ pub const FOLLOWUP_TAG: &str = "[[followups:";
 
 const PERSISTENT_INSTRUCTIONS: &str = " Persistent mode is ON: work autonomously end-to-end without stopping for routine check-ins, diagnose and fix build or test failures yourself, and only stop when the task is verified complete or truly blocked on user input.";
 
-const HOST_INSTRUCTIONS: &str = "Answer directly. For implementation, inspect only relevant files, batch independent reads and edits, then run one focused check. For a standalone static page use plain HTML and CSS unless asked otherwise. Skip scaffolding, dependency installs and planning for trivial work. If the same failure repeats, change approach or report the blocker. Stop when verified. Use team_ask only on explicit request. For desktop tasks inspect_state before screenshots and batch safe actions. Ask before sensitive or irreversible actions including purchases, deletion, login and sending messages. When asked to notify, remind, or send a message/image/file to the user on Telegram, run `vouy telegram-send '<message>'` (adding `--file <path>` for images or documents). Use concise Markdown.";
+const HOST_INSTRUCTIONS: &str = "Answer directly. For implementation, inspect only relevant files, batch independent reads and edits, then run one focused check. For a standalone static page use plain HTML and CSS unless asked otherwise. Skip scaffolding, dependency installs and planning for trivial work. If the same failure repeats, change approach or report the blocker. Never poll or wait indefinitely on a hanging command or long build: check status once, diagnose stalls or timeouts, and if a long-running task is still running in the background, leave it running and tell the user clearly what is running and where its logs are so you can finish cleanly. Stop when verified. You can spawn up to 50 parallel subagents with the `subagent` tool (and pass `model` per subagent to pick faster or stronger models), or run a team via `team_ask` / `crew_delegate` when parallel work finishes tasks faster. For desktop tasks inspect_state before screenshots and batch safe actions. Ask before sensitive or irreversible actions including purchases, deletion, login and sending messages. When asked to notify, remind, or send a message/image/file to the user on Telegram, run `vouy telegram-send '<message>'` (adding `--file <path>` for images or documents). Use concise Markdown.";

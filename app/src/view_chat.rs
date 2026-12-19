@@ -164,6 +164,16 @@ fn desktop_title(c: &ToolCall) -> Option<String> {
     })
 }
 
+fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}...", head.trim_end())
+    } else {
+        head
+    }
+}
+
 fn tool_icon(c: &ToolCall) -> &'static str {
     if c.name == "computer_use" {
         return "desktop-action";
@@ -191,7 +201,50 @@ fn tool_icon(c: &ToolCall) -> &'static str {
 
 fn is_agent(c: &ToolCall) -> bool {
     let t = c.title.to_lowercase();
-    c.input["request"]["agent"].is_string() || c.input["agent"].is_string() || t.contains("subagent") || t.starts_with("agent") || t.starts_with("task")
+    c.name == "team_ask"
+        || c.name == "crew_delegate"
+        || c.input["request"]["agent"].is_string()
+        || c.input["agent"].is_string()
+        || t.contains("subagent")
+        || t.starts_with("agent")
+        || t.starts_with("task")
+}
+
+fn is_subagent_dispatched(c: &ToolCall) -> bool {
+    is_agent(c)
+        && c.status != "failed"
+        && (c.output.contains("works on it now") || c.output.contains("Sent to "))
+}
+
+fn clean_agent_output(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(res) = val.get("result").and_then(|v| v.as_str()) {
+            return res.to_string();
+        }
+        if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+            return err.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn agent_name_and_model(c: &ToolCall) -> (Option<String>, Option<String>, Option<String>) {
+    let name = c.input["agent"]
+        .as_str()
+        .or_else(|| c.input["request"]["agent"].as_str())
+        .map(str::to_string);
+    let model = c.input["model"]
+        .as_str()
+        .or_else(|| c.input["request"]["model"].as_str())
+        .map(str::to_string);
+    let prompt = c.input["message"]
+        .as_str()
+        .or_else(|| c.input["request"]["message"].as_str())
+        .or_else(|| c.input["prompt"].as_str())
+        .or_else(|| c.input["task"].as_str())
+        .map(str::to_string);
+    (name, model, prompt)
 }
 
 fn is_explore(c: &ToolCall) -> bool {
@@ -202,8 +255,11 @@ fn verb(c: &ToolCall) -> String {
     if let Some(title) = desktop_title(c) {
         return title;
     }
-    let live = c.running() && c.status != "failed";
+    let live = (c.running() && c.status != "failed") || is_subagent_dispatched(c);
     if is_agent(c) {
+        if c.name == "team_ask" {
+            return tr(if live { "Consulting team" } else { "Team responded" });
+        }
         return tr(if live { "Running agent" } else { "Agent finished" });
     }
     let v = match c.kind.as_str() {
@@ -416,11 +472,6 @@ impl VouyApp {
                     } else {
                         shimmer(SharedString::from(format!("shm-{idx}")), tr("Thinking"), 13., cx).into_any_element()
                     })
-                    .when(!open, |d| {
-                        d.children(thought_preview(body).map(|preview| {
-                            div().min_w_0().truncate().text_size(px(13.)).text_color(t.soft).child(format!("· {preview}"))
-                        }))
-                    })
                     .child(div().flex_none().child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint)))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(&k2, cx))),
             )
@@ -506,9 +557,20 @@ impl VouyApp {
         let adds = lines.iter().filter(|l| l.0 == '+').count();
         let dels = lines.len() - adds;
         let failed = call.status == "failed";
-        let live = call.running() && !failed;
+        let dispatched = is_subagent_dispatched(call);
+        let live = (call.running() && !failed) || dispatched;
         let group = SharedString::from(format!("tool-{}", call.id));
-        let label = if call.kind == "edit" && !subject.is_empty() { base(&subject) } else if subject.is_empty() { call.diffs.first().map(|d| base(&d.path)).unwrap_or_default() } else { subject.clone() };
+        let (agent_name, agent_model, agent_prompt) = if is_agent(call) { agent_name_and_model(call) } else { (None, None, None) };
+        let label = if let Some(aname) = &agent_name {
+            aname.clone()
+        } else if call.kind == "edit" && !subject.is_empty() {
+            base(&subject)
+        } else if subject.is_empty() {
+            call.diffs.first().map(|d| base(&d.path)).unwrap_or_default()
+        } else {
+            subject.clone()
+        };
+        let has_body = has_body || agent_prompt.is_some();
         div()
             .flex()
             .flex_col()
@@ -539,32 +601,58 @@ impl VouyApp {
                         div().flex_none().text_size(px(13.)).line_height(px(21.)).text_color(if failed { t.danger } else { t.muted }).child(verb(call)).into_any_element()
                     })
                     .when(!label.is_empty(), |d| {
-                        let one_line: String = label
-                            .lines()
-                            .map(str::trim)
-                            .find(|l| !l.is_empty())
-                            .unwrap_or("")
-                            .chars()
-                            .take(72)
-                            .collect();
+                        let first_line = label.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+                        let one_line = truncate_ellipsis(first_line, 68);
                         d.child(div().min_w_0().truncate().font_family("Geist Mono").text_size(px(12.)).text_color(t.soft).child(one_line))
+                    })
+                    .when_some(agent_model.clone(), |d, m| {
+                        d.child(div().flex_none().px(px(6.)).py(px(1.)).rounded(px(6.)).bg(t.hover).text_size(px(11.)).text_color(t.muted).child(crate::brand::model_name(&m)))
                     })
                     .when(!live && !failed && call.kind != "edit" && call.diffs.is_empty(), |d| {
                         let line = call.output.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('{') && !l.starts_with('['));
                         match line {
                             Some(l) => {
-                                let short = l.split_whitespace().take(12).collect::<Vec<_>>().join(" ").chars().take(48).collect::<String>();
+                                let joined = l.split_whitespace().take(12).collect::<Vec<_>>().join(" ");
+                                let short = truncate_ellipsis(&joined, 48);
                                 d.child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.faint).child(short))
                             }
                             None => d,
                         }
                     })
                     .when(adds + dels > 0, |d| d.child(div().flex().gap(px(5.)).font_family("Geist Mono").text_size(px(12.)).child(div().text_color(t.good).child(format!("+{adds}"))).child(div().text_color(t.danger).child(format!("-{dels}")))))
-                    .when(has_body, |d| d.child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint).invisible().group_hover(group, |s| s.visible())))
+                    .when(has_body, |d| d.child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint)))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(&id, cx))),
             )
             .when(open && has_body, |d| {
-                if !lines.is_empty() {
+                if is_agent(call) {
+                    let clean_out = clean_agent_output(&call.output);
+                    let mut body = self.rule(cx).flex().flex_col().gap(px(8.)).py(px(4.));
+                    if let Some(prompt) = agent_prompt.as_ref().filter(|p| !p.trim().is_empty()) {
+                        body = body.child(
+                            div()
+                                .px(px(10.))
+                                .py(px(7.))
+                                .rounded(px(10.))
+                                .bg(t.hover)
+                                .text_size(px(12.5))
+                                .line_height(px(19.))
+                                .text_color(t.text)
+                                .whitespace_normal()
+                                .child(prompt.clone()),
+                        );
+                    }
+                    if !clean_out.is_empty() {
+                        body = body.child(
+                            div()
+                                .text_size(px(12.5))
+                                .line_height(px(19.))
+                                .text_color(t.soft)
+                                .whitespace_normal()
+                                .child(clean_out),
+                        );
+                    }
+                    d.child(body)
+                } else if !lines.is_empty() {
                     let total = lines.len();
                     let mut body = self.rule(cx).flex().flex_col().font_family("Geist Mono").text_size(px(12.)).line_height(px(19.));
                     for (sign, l) in lines.into_iter().take(60) {
@@ -716,7 +804,7 @@ impl VouyApp {
                 Some(c) => div().flex().min_w_0().overflow_hidden().items_center().gap(px(5.))
                     .child(shimmer(SharedString::from(format!("rns-{key}")), verb(c), 13., cx))
                     .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.soft)
-                        .child(c.subject().split_whitespace().take(14).collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>()))
+                        .child(truncate_ellipsis(&c.subject().split_whitespace().take(14).collect::<Vec<_>>().join(" "), 68)))
                     .into_any_element(),
                 None => div().text_size(px(13.)).line_height(px(21.)).text_color(t.muted).group_hover(group.clone(), |s| s.text_color(t.soft)).child(summary).into_any_element(),
             })
@@ -1001,14 +1089,12 @@ impl VouyApp {
                     .flex_col()
                     .children(out)
                     .when(!s.loaded, |d| d.child(crate::ui::working_indicator("load-task", tr("Opening task"), cx)))
-                    .when(running && !last_live && perm.is_none(), |d| {
-                        let step_n = s.items.len();
-                        let status = crate::ui::creative_status(
-                            "Vouy",
-                            active_tool_hint.as_ref().map(|(k, subj)| (k.as_str(), subj.as_str())),
-                            None,
-                            step_n,
-                        );
+                    .when(running && perm.is_none(), |d| {
+                        let status = if let Some((k, subj)) = active_tool_hint.as_ref() {
+                            crate::ui::creative_status("Vouy", Some((k.as_str(), subj.as_str())), None, s.items.len())
+                        } else {
+                            tr("Vouy is cooking...")
+                        };
                         d.child(div().pt(px(12.)).child(crate::ui::working_indicator("work-live", status, cx)))
                     })
                     .when_some(s.recovery.clone().filter(|_| running), |d, msg| d.child(crate::ui::appear("recovery", div().pt(px(8.)).flex().items_center().gap(px(8.)).child(icon("alert", 13., t.danger)).child(div().text_size(px(12.5)).text_color(t.danger).child(msg)).child(div().text_size(px(12.5)).text_color(t.faint).child(tr("Press stop to cancel"))), 4.)))

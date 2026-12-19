@@ -664,11 +664,26 @@ pub fn openAppendNoFollow(dir: std.Io.Dir, sub_path: []const u8) !std.Io.File {
 /// Opens an existing read-only regular file according to `final_symlink`.
 /// Hardlinks are accepted. Following a link does not authorize its target;
 /// the caller owns that policy and the returned file.
+pub fn isMacosDatalessAt(dir_fd: std.posix.fd_t, sub_path: []const u8) bool {
+    if (comptime builtin.target.os.tag != .macos) return false;
+    var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (sub_path.len >= stack_buf.len) return false;
+    @memcpy(stack_buf[0..sub_path.len], sub_path);
+    stack_buf[sub_path.len] = 0;
+    const path_z: [*:0]const u8 = stack_buf[0..sub_path.len :0];
+    var st: std.c.Stat = undefined;
+    if (std.c.fstatat(dir_fd, path_z, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) return false;
+    return (st.flags & 0x40000000) != 0;
+}
+
 pub fn openExistingReadOnlyRegularFile(
     dir: std.Io.Dir,
     sub_path: []const u8,
     final_symlink: FinalSymlinkPolicy,
 ) !std.Io.File {
+    if (comptime builtin.target.os.tag == .macos) {
+        if (isMacosDatalessAt(dir.handle, sub_path)) return error.WouldBlock;
+    }
     return openExistingRegularFileWithPolicy(dir, sub_path, .{
         .mode = .read_only,
         .final_symlink = final_symlink,

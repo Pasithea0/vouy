@@ -2398,7 +2398,7 @@ impl VouyApp {
         let cache_warming = crate::config::cache_warming_enabled();
         let max_agents = crate::crew::max_concurrent_agents();
         let mut conc_seg = div().flex().p(px(3.)).gap(px(2.)).rounded(px(10.)).bg(t.selected);
-        for n in [2usize, 4, 6, 8] {
+        for n in [4usize, 8, 16, 32, 50] {
             let on = max_agents == n;
             conc_seg = conc_seg.child(
                 div()
