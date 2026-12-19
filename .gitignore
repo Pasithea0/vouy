@@ -94,3 +94,5 @@ test-results/
 /HANDOFF*.md
 /docs/*handoff*.md
 /app/screenshots/
+
+dev/mobile/

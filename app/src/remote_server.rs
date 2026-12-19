@@ -961,7 +961,36 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, rate_limiter: Arc<RateL
             ("GET", "/api/projects") => {
                 write_http_response(&mut stream, 200, origin, Some(&json!({"ok": true, "projects": projects_json()})));
             }
+            ("GET", "/api/crew") => {
+                let bots: Vec<Value> = crate::crew::load_bots()
+                    .into_iter()
+                    .map(|b| json!({
+                        "id": b.id,
+                        "name": b.name,
+                        "role": b.role,
+                        "accent_hex": b.accent_hex,
+                        "avatar_idx": b.avatar_idx,
+                        "model": b.model,
+                        "status": b.status,
+                        "mood": b.mood,
+                    }))
+                    .collect();
+                write_http_response(&mut stream, 200, origin, Some(&json!({"ok": true, "crew": bots})));
+            }
+            ("GET", "/api/models") => {
+                let (default_model, items) = collect_remote_models();
+                write_http_response(&mut stream, 200, origin, Some(&json!({
+                    "ok": true,
+                    "default": default_model,
+                    "models": items,
+                })));
+            }
             ("GET", "/api/status") => {
+                let (default_model, items) = collect_remote_models();
+                let model_ids: Vec<String> = items
+                    .iter()
+                    .filter_map(|v| v["id"].as_str().map(String::from))
+                    .collect();
                 let body = json!({
                     "ok": true,
                     "os": std::env::consts::OS,
@@ -970,6 +999,10 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, rate_limiter: Arc<RateL
                     "remote_control": remote_control_enabled(),
                     "tunnel_tools": detect_tunnel_tools(),
                     "tunnel_url": tunnel_url(),
+                    "language": crate::i18n::code(),
+                    "model": default_model,
+                    "models": model_ids,
+                    "model_items": items,
                 });
                 write_http_response(&mut stream, 200, origin, Some(&body));
             }
@@ -1010,6 +1043,15 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, rate_limiter: Arc<RateL
                 match run_engine_print(prompt, &cwd) {
                     Ok(reply) => write_http_response(&mut stream, 200, origin, Some(&json!({"ok": true, "reply": reply}))),
                     Err(e) => write_http_response(&mut stream, 500, origin, Some(&json!({"ok": false, "error": e}))),
+                }
+            }
+            ("POST", "/api/notify") => {
+                let body_json: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+                let text = body_json.get("text").and_then(|v| v.as_str());
+                let file = body_json.get("file").and_then(|v| v.as_str()).map(std::path::PathBuf::from);
+                match crate::integrations::send_telegram_proactive(text, file.as_deref()) {
+                    Ok(()) => write_http_response(&mut stream, 200, origin, Some(&json!({"ok": true}))),
+                    Err(e) => write_http_response(&mut stream, 400, origin, Some(&json!({"ok": false, "error": e}))),
                 }
             }
             ("POST", "/api/tides/trigger") => {
@@ -1127,7 +1169,7 @@ pub fn start_local_background(port: u16) -> Result<(), String> {
     if state.running {
         return Ok(());
     }
-    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("Failed to bind 127.0.0.1:{port}: {e}"))?;
+    let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|e| format!("Failed to bind 0.0.0.0:{port}: {e}"))?;
     let stop = Arc::new(AtomicBool::new(false));
     state.stop = Some(stop.clone());
     state.running = true;
@@ -1139,6 +1181,66 @@ pub fn start_local_background(port: u16) -> Result<(), String> {
         s.stop = None;
     });
     Ok(())
+}
+
+fn collect_remote_models() -> (Option<String>, Vec<Value>) {
+    let (default_model, providers) = crate::config::providers();
+    let mut ids: Vec<String> = Vec::new();
+    let mut push_unique = |id: String| {
+        if !id.is_empty() && !ids.contains(&id) {
+            ids.push(id);
+        }
+    };
+    if let Some(m) = default_model.as_ref() {
+        push_unique(m.clone());
+    }
+    for p in providers.iter().filter(|p| p.connected) {
+        if let Some(m) = p.model.as_ref().filter(|s| !s.is_empty()) {
+            let full = if m.contains('/') { m.clone() } else { format!("{}/{m}", p.name) };
+            push_unique(full);
+        }
+    }
+    let settings_path = crate::config::dir().join("settings.json");
+    if let Ok(raw) = std::fs::read_to_string(settings_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+    {
+        if let Some(obj) = val.get("models").and_then(|v| v.as_object()) {
+            for key in obj.keys() {
+                push_unique(key.clone());
+            }
+        }
+        if let Some(provs) = val.get("providers").and_then(|v| v.as_object()) {
+            for (pname, pval) in provs {
+                if let Some(m) = pval.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let full = if m.contains('/') { m.to_string() } else { format!("{pname}/{m}") };
+                    push_unique(full);
+                }
+            }
+        }
+    }
+    let items: Vec<Value> = ids
+        .into_iter()
+        .map(|id| {
+            let (provider, model_part) = id.split_once('/').unwrap_or(("", id.as_str()));
+            let name = crate::brand::model_name(model_part);
+            let icon = crate::brand::provider_icon(provider, model_part).unwrap_or("");
+            json!({
+                "id": id,
+                "name": name,
+                "provider": provider,
+                "icon": icon,
+            })
+        })
+        .collect();
+    (default_model, items)
+}
+
+pub fn auto_start_if_paired() {
+    let doc = read_remote_json();
+    let has_passkeys = doc["passkey_hashes"].as_array().is_some_and(|a| !a.is_empty());
+    if has_passkeys || has_password() || remote_control_enabled() {
+        let _ = start_local_background(server_port());
+    }
 }
 
 pub fn stop_local_background() {

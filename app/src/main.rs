@@ -75,6 +75,27 @@ fn main() {
     let args = core_engine::normalize_args(std::env::args().collect());
     match args.get(1).map(String::as_str) {
         Some("telegram") => { if let Err(error)=integrations::telegram(){ eprintln!("{error}"); std::process::exit(1); } return; }
+        Some("telegram-send") => {
+            let mut text_parts: Vec<String> = Vec::new();
+            let mut file_path: Option<std::path::PathBuf> = None;
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--file" && i + 1 < args.len() {
+                    file_path = Some(std::path::PathBuf::from(&args[i + 1]));
+                    i += 2;
+                } else {
+                    text_parts.push(args[i].clone());
+                    i += 1;
+                }
+            }
+            let msg = text_parts.join(" ");
+            let text_opt = if msg.trim().is_empty() { None } else { Some(msg.as_str()) };
+            if let Err(error) = integrations::send_telegram_proactive(text_opt, file_path.as_deref()) {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Some("copilot-token") => std::process::exit(copilot::print_token()),
         Some("kimi-token") => std::process::exit(kimi::print_token()),
         Some("provider-key") => std::process::exit(config::print_provider_key(args.get(2).map(String::as_str).unwrap_or_default())),
@@ -238,6 +259,7 @@ fn main() {
         apple_fm::start();
         cli_bridge::start();
         db::init();
+        remote_server::auto_start_if_paired();
         let system_dark = !matches!(cx.window_appearance(), gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight);
         cx.set_global(theme::Theme::resolve(&theme::Theme::pref(), system_dark));
         ui::text_input::bind_keys(cx);

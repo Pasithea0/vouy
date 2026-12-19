@@ -58,6 +58,7 @@ pub struct Prefs {
     pub color_target: Option<&'static str>,
     pub cli_status: std::collections::HashMap<String, (bool, String)>,
     pub cli_checked: bool,
+    pub pair_qr: Option<(String, std::path::PathBuf)>,
 }
 
 impl Prefs {
@@ -141,6 +142,7 @@ impl Prefs {
                 color_target: None,
                 cli_status: std::collections::HashMap::new(),
                 cli_checked: false,
+                pair_qr: None,
             },
             subs,
         )
@@ -1733,22 +1735,86 @@ impl VouyApp {
                     .into_any_element(),
                 self.row(
                     tr("Pair mobile app"),
-                    Some(tr("Copy a vouy://pair link with this server URL and a fresh 256-bit token for iOS, Android, or QR pairing.")),
-                    button("remote-pair-link", tr("Copy pair link"), true, cx)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !crate::remote_server::is_running() {
-                                let _ = crate::remote_server::start_local_background(port);
-                            }
-                            let tok = crate::remote_server::generate_passkey_token();
-                            let url = crate::remote_server::tunnel_url().unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
-                            let pair_uri = format!("vouy://pair?url={url}&token={tok}");
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(pair_uri));
-                            this.done(Ok(()), "Mobile pair link copied", false, cx);
-                        }))
+                    Some(tr("Scan the QR code in the Vouy iOS/Android app or copy the vouy://pair link.")),
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(
+                            button("remote-qr", tr(if self.prefs.pair_qr.is_some() { "Refresh QR" } else { "Show QR code" }), true, cx)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !crate::remote_server::is_running() {
+                                        let _ = crate::remote_server::start_local_background(port);
+                                    }
+                                    let tok = crate::remote_server::generate_passkey_token();
+                                    let url = crate::remote_server::tunnel_url().unwrap_or_else(|| format!("http://{}:{port}", local_lan_ip()));
+                                    let pair_uri = format!("vouy://pair?url={url}&token={tok}");
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(pair_uri.clone()));
+                                    match generate_pair_qr(&pair_uri) {
+                                        Ok(path) => {
+                                            this.prefs.pair_qr = Some((pair_uri, path));
+                                            this.done(Ok(()), "QR code ready & link copied", false, cx);
+                                        }
+                                        Err(e) => {
+                                            this.done(Err(e), "", false, cx);
+                                        }
+                                    }
+                                })),
+                        )
+                        .child(
+                            button("remote-pair-link", tr("Copy link"), false, cx)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !crate::remote_server::is_running() {
+                                        let _ = crate::remote_server::start_local_background(port);
+                                    }
+                                    let tok = crate::remote_server::generate_passkey_token();
+                                    let url = crate::remote_server::tunnel_url().unwrap_or_else(|| format!("http://{}:{port}", local_lan_ip()));
+                                    let pair_uri = format!("vouy://pair?url={url}&token={tok}");
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(pair_uri));
+                                    this.done(Ok(()), "Mobile pair link copied", false, cx);
+                                })),
+                        )
                         .into_any_element(),
                     cx,
                 )
                 .into_any_element(),
+                div()
+                    .when_none(&self.prefs.pair_qr, |d| d.hidden())
+                    .children(self.prefs.pair_qr.as_ref().map(|(uri, path)| {
+                        div()
+                            .p(px(16.))
+                            .rounded(px(18.))
+                            .bg(t.hover)
+                            .flex()
+                            .items_center()
+                            .gap(px(16.))
+                            .child(
+                                div()
+                                    .p(px(10.))
+                                    .rounded(px(14.))
+                                    .bg(gpui::white())
+                                    .child(gpui::img(path.clone()).size(px(148.)).rounded(px(6.))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(div().text_size(px(13.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text).child(tr("Scan with Vouy mobile")))
+                                    .child(div().text_size(px(12.)).text_color(t.muted).child(tr("Open Vouy on iOS or Android, tap Pair, and scan this code. It works on your local network or active tunnel.")))
+                                    .child(div().text_size(px(11.)).font_family("Geist Mono").text_color(t.faint).truncate().child(uri.clone()))
+                                    .child(
+                                        div().pt(px(4.)).child(
+                                            button("remote-qr-hide", tr("Hide QR"), false, cx).on_click(cx.listener(|this, _, _, cx| {
+                                                this.prefs.pair_qr = None;
+                                                cx.notify();
+                                            })),
+                                        ),
+                                    ),
+                            )
+                    }))
+                    .into_any_element(),
                 self.row(
                     tr("Passkey pairing token"),
                     Some(tr("256-bit cryptographic token for pairing mobile or web clients (AES-256-GCM + salted auth).")),
@@ -1785,16 +1851,64 @@ impl VouyApp {
                 self.row(
                     tr("Kokoro voice"),
                     Some(kokoro_sub),
-                    div()
-                        .px(px(10.))
-                        .py(px(4.))
-                        .rounded_full()
-                        .bg(t.field)
-                        .text_size(px(11.5))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(if kokoro_ready { t.text } else { t.muted })
-                        .child(tr(if kokoro_ready { "Ready" } else { "Not installed" }))
-                        .into_any_element(),
+                    if kokoro_ready {
+                        div()
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded_full()
+                            .bg(t.field)
+                            .text_size(px(11.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(t.text)
+                            .child(tr("Ready"))
+                            .into_any_element()
+                    } else {
+                        button("install-kokoro", tr("Install"), true, cx)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let cmd = "python3 -m venv \"$HOME/.vouy/venv\" && \"$HOME/.vouy/venv/bin/pip\" install -U kokoro-onnx soundfile";
+                                #[cfg(target_os = "macos")]
+                                let res = std::process::Command::new("osascript")
+                                    .args(["-e", &format!(r#"tell application "Terminal" to do script "{}""#, cmd.replace('"', r#"\""#)), "-e", r#"tell application "Terminal" to activate"#])
+                                    .spawn()
+                                    .map(|_| ())
+                                    .map_err(|e| e.to_string());
+                                #[cfg(not(target_os = "macos"))]
+                                let res = Ok(());
+                                this.done(res, "Opened Kokoro installer in Terminal", false, cx);
+                            }))
+                            .into_any_element()
+                    },
+                    cx,
+                )
+                .into_any_element(),
+                self.row(
+                    tr("System voice"),
+                    Some(tr("Built-in OS speech synthesis (works offline with zero setup).")),
+                    div().px(px(10.)).py(px(4.)).rounded_full().bg(t.field).text_size(px(11.5)).text_color(t.text).child(tr("Ready")).into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
+                self.row(
+                    tr("Whisper (local dictation)"),
+                    Some(tr("Install OpenAI Whisper locally for fast offline voice-to-text.")),
+                    if crate::integrations::is_installed("whisper") {
+                        div().px(px(10.)).py(px(4.)).rounded_full().bg(t.field).text_size(px(11.5)).text_color(t.text).child(tr("Ready")).into_any_element()
+                    } else {
+                        button("install-whisper", tr("Install"), false, cx)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let cmd = "python3 -m venv \"$HOME/.vouy/venv\" && \"$HOME/.vouy/venv/bin/pip\" install -U openai-whisper";
+                                #[cfg(target_os = "macos")]
+                                let res = std::process::Command::new("osascript")
+                                    .args(["-e", &format!(r#"tell application "Terminal" to do script "{}""#, cmd.replace('"', r#"\""#)), "-e", r#"tell application "Terminal" to activate"#])
+                                    .spawn()
+                                    .map(|_| ())
+                                    .map_err(|e| e.to_string());
+                                #[cfg(not(target_os = "macos"))]
+                                let res = Ok(());
+                                this.done(res, "Opened Whisper installer in Terminal", false, cx);
+                            }))
+                            .into_any_element()
+                    },
                     cx,
                 )
                 .into_any_element(),
@@ -2710,5 +2824,82 @@ impl VouyApp {
                     .child(body),
             )
             .into_any_element()
+    }
+}
+
+fn local_lan_ip() -> String {
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                let ip = addr.ip();
+                if !ip.is_loopback() {
+                    return ip.to_string();
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    for iface in ["en0", "en1"] {
+        if let Ok(out) = std::process::Command::new("ipconfig").args(["getifaddr", iface]).output() {
+            if out.status.success() {
+                let ip = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !ip.is_empty() {
+                    return ip;
+                }
+            }
+        }
+    }
+    "127.0.0.1".into()
+}
+
+fn generate_pair_qr(uri: &str) -> Result<std::path::PathBuf, String> {
+    let dir = config::dir().join("cache");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let out = dir.join(format!("pair-qr-{stamp}.png"));
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+import Foundation
+import CoreImage
+import AppKit
+let uri = CommandLine.arguments[1]
+let outPath = CommandLine.arguments[2]
+guard let data = uri.data(using: .utf8),
+      let filter = CIFilter(name: "CIQRCodeGenerator") else { exit(1) }
+filter.setValue(data, forKey: "inputMessage")
+filter.setValue("M", forKey: "inputCorrectionLevel")
+guard let ci = filter.outputImage else { exit(2) }
+let scaled = ci.transformed(by: CGAffineTransform(scaleX: 12, y: 12))
+let rep = NSCIImageRep(ciImage: scaled)
+let ns = NSImage(size: rep.size)
+ns.addRepresentation(rep)
+guard let tiff = ns.tiffRepresentation,
+      let bmp = NSBitmapImageRep(data: tiff),
+      let png = bmp.representation(using: .png, properties: [:]) else { exit(3) }
+try png.write(to: URL(fileURLWithPath: outPath))
+"#;
+        let out_cmd = crate::engine::silent_cmd("swift")
+            .args(["-e", script, uri])
+            .arg(&out)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out_cmd.status.success() && out.is_file() {
+            return Ok(out);
+        }
+        let detail = String::from_utf8_lossy(&out_cmd.stderr).trim().to_string();
+        if detail.is_empty() {
+            Err("Could not render QR code".into())
+        } else {
+            Err(format!("Could not render QR code: {detail}"))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = uri;
+        Err("Use Copy link on this platform".into())
     }
 }

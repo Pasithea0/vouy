@@ -151,7 +151,11 @@ fn incoming(m: &Value, id: i64, now: u64) -> Option<&str> {
     {
         return None;
     }
-    m["text"].as_str().map(str::trim).filter(|s| !s.is_empty())
+    m["text"]
+        .as_str()
+        .or_else(|| m["caption"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn known_projects() -> Vec<(String, std::path::PathBuf)> {
@@ -199,6 +203,152 @@ fn extract_at_project(text: &str, projects: &[(String, std::path::PathBuf)]) -> 
     }
     (picked, kept.join(" "))
 }
+
+fn send_multipart(token: &str, method: &str, chat_id: i64, field: &str, file: &std::path::Path) -> bool {
+    let url = format!("https://api.telegram.org/bot{token}/{method}");
+    crate::engine::silent_cmd("curl")
+        .args(["-q", "-fsS", "--max-time", "45", "-F"])
+        .arg(format!("chat_id={chat_id}"))
+        .arg("-F")
+        .arg(format!("{field}=@{}", file.display()))
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn find_shareable_files(reply: &str, cwd: &std::path::Path) -> Vec<(bool, std::path::PathBuf)> {
+    let mut found = Vec::new();
+    let home = dirs::home_dir();
+    for raw in reply.split(|c: char| c.is_whitespace() || matches!(c, '`' | '\'' | '"' | '(' | ')' | ',' | ';')) {
+        let tok = raw.trim_end_matches('.');
+        if tok.len() < 5 {
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        let is_img = [".png", ".jpg", ".jpeg", ".webp", ".gif"].iter().any(|ext| lower.ends_with(ext));
+        let is_doc = [".pdf", ".md", ".txt", ".zip", ".html", ".csv"].iter().any(|ext| lower.ends_with(ext));
+        if !is_img && !is_doc {
+            continue;
+        }
+        let candidate = if let Some(rest) = tok.strip_prefix("~/") {
+            match &home {
+                Some(h) => h.join(rest),
+                None => continue,
+            }
+        } else {
+            let p = std::path::PathBuf::from(tok);
+            if p.is_absolute() { p } else { cwd.join(p) }
+        };
+        if !candidate.is_file() {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&candidate) else { continue };
+        if meta.len() == 0 || meta.len() > 20 * 1024 * 1024 {
+            continue;
+        }
+        if !found.iter().any(|(_, existing)| existing == &candidate) {
+            found.push((is_img, candidate));
+        }
+        if found.len() >= 4 {
+            break;
+        }
+    }
+    found
+}
+
+fn chunk_message(text: &str, max_chars: usize) -> Vec<String> {
+    if text.chars().count() <= max_chars {
+        return vec![text.to_string()];
+    }
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    for line in text.lines() {
+        let line_len = line.chars().count() + 1;
+        if !cur.is_empty() && cur.chars().count() + line_len > max_chars {
+            chunks.push(cur.trim_end().to_string());
+            cur.clear();
+        }
+        cur.push_str(line);
+        cur.push('\n');
+    }
+    if !cur.trim().is_empty() {
+        chunks.push(cur.trim_end().to_string());
+    }
+    chunks
+}
+
+fn send_reply_chunks(token: &str, id: i64, msg: &str, app_url: Option<&str>) -> Result<(), String> {
+    let chunks = chunk_message(msg, 3800);
+    let last = chunks.len().saturating_sub(1);
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        let mut payload = json!({
+            "chat_id": id,
+            "text": chunk,
+            "link_preview_options": {"is_disabled": true}
+        });
+        if i == last && let Some(url) = app_url {
+            payload["reply_markup"] = json!({
+                "inline_keyboard": [[{
+                    "text": "Open Vouy",
+                    "web_app": {"url": url}
+                }]]
+            });
+        }
+        api(token, "sendMessage", payload)?;
+    }
+    Ok(())
+}
+
+pub fn load_saved_telegram_creds() -> Result<(String, i64), String> {
+    let env_token = std::env::var("VOUY_TELEGRAM_TOKEN").unwrap_or_default();
+    let env_owner = std::env::var("VOUY_TELEGRAM_OWNER")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    if env_owner > 0 && env_token.contains(':') {
+        return Ok((env_token, env_owner));
+    }
+    let path = crate::config::dir().join("telegram.json");
+    let raw = std::fs::read_to_string(&path).map_err(|_| "Telegram is not configured yet. Connect it in Vouy Settings.".to_string())?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| format!("Invalid telegram.json: {e}"))?;
+    let token = val["token"].as_str().unwrap_or_default().trim().to_string();
+    let owner = val["owner_id"]
+        .as_str()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .or_else(|| val["owner_id"].as_i64())
+        .or_else(|| val["owner"].as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        .or_else(|| val["owner"].as_i64())
+        .unwrap_or(0);
+    if owner <= 0 || !token.contains(':') {
+        return Err("Telegram token or owner ID missing in ~/.vouy/telegram.json.".into());
+    }
+    Ok((token, owner))
+}
+
+pub fn send_telegram_proactive(text: Option<&str>, file_path: Option<&std::path::Path>) -> Result<(), String> {
+    let (token, id) = load_saved_telegram_creds()?;
+    if let Some(msg) = text.map(str::trim).filter(|s| !s.is_empty()) {
+        send_reply_chunks(&token, id, msg, None)?;
+    }
+    if let Some(path) = file_path {
+        if !path.is_file() {
+            return Err(format!("Attachment not found: {}", path.display()));
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        let is_img = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif");
+        let (method, field) = if is_img { ("sendPhoto", "photo") } else { ("sendDocument", "document") };
+        let _ = api(&token, "sendChatAction", json!({"chat_id": id, "action": if is_img { "upload_photo" } else { "upload_document" }}));
+        if !send_multipart(&token, method, id, field, path) {
+            return Err(format!("Failed to upload {} to Telegram.", path.display()));
+        }
+    }
+    Ok(())
+}
+
+const TELEGRAM_SYSTEM: &str = "You are Vouy, texting the user directly on Telegram. Talk like a sharp, friendly human teammate — direct, warm, natural, concise. No robotic filler or boilerplate. You have full access to the active project folder and tools. If you generate or inspect an image or document worth sending, include its exact path so it attaches automatically. You can also send proactive messages, reminders, images, or files anytime with `vouy telegram-send \"<message>\" --file <path>`.";
 
 pub fn telegram() -> Result<(), String> {
     let token = std::env::var("VOUY_TELEGRAM_TOKEN").unwrap_or_default();
@@ -275,42 +425,26 @@ pub fn telegram() -> Result<(), String> {
         let Some(text) = incoming(&update["message"], id, now) else {
             continue;
         };
-        let send = |msg: &str| {
-            let mut payload = json!({
-                "chat_id": id,
-                "text": msg.chars().take(3800).collect::<String>(),
-                "protect_content": true,
-                "link_preview_options": {"is_disabled": true}
-            });
-            if let Some(url) = &app_url {
-                payload["reply_markup"] = json!({
-                    "inline_keyboard": [[{
-                        "text": "Open Vouy App",
-                        "web_app": {"url": url}
-                    }]]
-                });
-            }
-            api(&token, "sendMessage", payload)
-        };
+        let send = |msg: &str| send_reply_chunks(&token, id, msg, app_url.as_deref());
         let projects = known_projects();
         let active_name = active_cwd.file_name().and_then(|n| n.to_str()).unwrap_or("home").to_string();
 
         let reply = if text == "/help" || text == "/start" {
-            "Just text me normally like your agent.\n\nTag a project anytime with @name (for example: @vouy run tests).\n\nCommands:\n/projects  List projects\n/use NAME  Switch active project\n/models    Available models\n/model ID  Switch model\n/status    Current project & model\n/app       Open Vouy mini app".into()
+            "Hey — just text me like you'd text a teammate.\n\nTag a project anytime with @name (like \"@vouy check tests\"). I'll send back images and files automatically when I make or find them.\n\n/projects  Your projects\n/use NAME  Switch project\n/models    Available models\n/model ID  Switch model\n/status    What I'm on right now\n/app       Open the mini app".into()
         } else if text == "/status" {
             let m = model.as_deref().unwrap_or("default");
-            let perm = if allow_all { "allow all actions" } else { "ask before sensitive actions" };
-            format!("Project: {active_name}\nModel: {m}\nPermissions: {perm}")
+            let perm = if allow_all { "full access" } else { "asks before sensitive actions" };
+            format!("On {active_name} using {m} ({perm}).")
         } else if text == "/app" {
             match &app_url {
-                Some(_) => "Tap below to open the Vouy mini app.".into(),
-                None => "Set VOUY_TELEGRAM_APP_URL to an HTTPS URL hosting dev/mobile to launch the mini app.".into(),
+                Some(_) => "Here's the mini app:".into(),
+                None => "Host dev/mobile over HTTPS and set VOUY_TELEGRAM_APP_URL to launch it here.".into(),
             }
         } else if text == "/projects" {
             if projects.is_empty() {
-                format!("Active: {active_name}\nNo projects saved yet in Vouy.")
+                format!("I'm in {active_name} right now. No other projects saved in Vouy yet.")
             } else {
-                let mut lines = vec!["Your projects (use @name or /use name):".to_string()];
+                let mut lines = vec!["Projects I can jump into (@name or /use name):".to_string()];
                 for (name, path) in &projects {
                     let mark = if path == &active_cwd { " (active)" } else { "" };
                     lines.push(format!("- {name}{mark}"));
@@ -321,26 +455,26 @@ pub fn telegram() -> Result<(), String> {
             match find_project(&projects, target) {
                 Some((name, path)) => {
                     active_cwd = path.clone();
-                    format!("Switched to {name}")
+                    format!("Got it, switched to {name}.")
                 }
-                None => "Project not found. Send /projects to see your list.".into(),
+                None => "Didn't find that project — send /projects to see the list.".into(),
             }
         } else if text == "/models" {
             if choices.is_empty() {
-                "All connected models are enabled. Send /model ID to pick one, or /model default to reset.".into()
+                "Using all connected models. Send /model ID to pick one, or /model default to reset.".into()
             } else {
-                format!("Current: {}\nAllowed: {}", model.as_deref().unwrap_or("default"), choices.join(", "))
+                format!("Currently on {}. Available: {}", model.as_deref().unwrap_or("default"), choices.join(", "))
             }
         } else if let Some(name) = text.strip_prefix("/model ") {
             let name = name.trim();
             if name == "default" {
                 model = None;
-                "Using default model".to_string()
+                "Back on the default model.".to_string()
             } else if choices.is_empty() || choices.iter().any(|c| c == name) {
                 model = Some(name.to_owned());
-                format!("Using {name}")
+                format!("Switched to {name}.")
             } else {
-                "Choose a model from /models".into()
+                "Pick one from /models.".into()
             }
         } else {
             let raw = text.strip_prefix("/ask ").unwrap_or(text);
@@ -349,7 +483,7 @@ pub fn telegram() -> Result<(), String> {
                 active_cwd = dir;
                 if prompt.is_empty() {
                     let name = active_cwd.file_name().and_then(|n| n.to_str()).unwrap_or("project");
-                    send(&format!("Switched to {name}. What should we work on?"))?;
+                    send(&format!("On {name} now — what do you need?"))?;
                     continue;
                 }
             }
@@ -365,21 +499,42 @@ pub fn telegram() -> Result<(), String> {
                 .args([
                     "ask",
                     if allow_all { "--allow-all" } else { "--ask" },
+                    "--system",
+                    TELEGRAM_SYSTEM,
                     "--no-color",
                     "--timeout",
-                    "100",
+                    "300",
                 ]);
             if let Some(m) = &model {
                 cmd.arg("--model").arg(m);
             }
-            match cmd.arg("--").arg(prompt).stdin(Stdio::null()).stderr(Stdio::null()).output() {
-                Ok(o) if o.status.success() && !o.stdout.is_empty() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+            let out_text = match cmd.arg("--").arg(prompt).stdin(Stdio::null()).output() {
                 Ok(o) if !o.stdout.is_empty() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-                _ => "Could not complete that. Check provider connection and permissions in Vouy.".into(),
+                Ok(o) if !o.stderr.is_empty() => {
+                    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    format!("Ran into an error: {}", err.lines().next().unwrap_or(&err))
+                }
+                _ => "Ran into a snag on that — check that your provider is connected in Vouy and try again.".into(),
+            };
+            let files = find_shareable_files(&out_text, &active_cwd);
+            send(&out_text)?;
+            for (is_img, path) in files {
+                let (method, field) = if is_img { ("sendPhoto", "photo") } else { ("sendDocument", "document") };
+                let _ = api(&token, "sendChatAction", json!({"chat_id": id, "action": if is_img { "upload_photo" } else { "upload_document" }}));
+                let _ = send_multipart(&token, method, id, field, &path);
             }
+            continue;
         };
         send(&reply)?;
     }
+}
+
+#[test]
+fn chunks_long_telegram_replies() {
+    let long = (0..100).map(|i| format!("Line {i}: some helpful output text")).collect::<Vec<_>>().join("\n");
+    let parts = chunk_message(&long, 400);
+    assert!(parts.len() > 2);
+    assert!(parts.iter().all(|p| p.chars().count() <= 400));
 }
 
 #[test]
