@@ -92,13 +92,13 @@ impl VouyApp {
             .children(key.map(|k| div().text_size(px(11.5)).text_color(t.faint).invisible().group_hover(group, |s| s.visible()).child(k)))
     }
 
-    fn render_threads(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_threads(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let t = crate::theme::sidebar_palette(cx);
         let query = if self.searching { self.search.read(cx).text().to_lowercase() } else { String::new() };
         let mut list = div().flex().flex_col().px(px(8.)).pb(px(16.));
         for p in &self.projects {
             let content = if query.len() >= 3 && self.content_hits.0 == query.trim() { Some(&self.content_hits.1) } else { None };
-            let matches: Vec<&threads::Thread> = p
+            let mut matches: Vec<&threads::Thread> = p
                 .threads
                 .iter()
                 .filter(|th| if query.is_empty() {
@@ -113,6 +113,9 @@ impl VouyApp {
                         })
                 })
                 .collect();
+            if !self.show_archived {
+                matches.sort_by_key(|th| !self.pinned_threads.contains(&th.id));
+            }
             if !query.is_empty() && matches.is_empty() {
                 continue;
             }
@@ -150,6 +153,7 @@ impl VouyApp {
                                 icon_button(SharedString::from(format!("ps-{}", p.path)), "more", 15.5, cx, cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     let key = format!("style:{path3}");
+                                    this.menu_pos = None;
                                     this.menu = if this.menu.as_deref() == Some(key.as_str()) { None } else { Some(key) };
                                     cx.notify();
                                 }))
@@ -157,7 +161,7 @@ impl VouyApp {
                                 .rounded(px(7.))
                                 .when(!style_open, |d| d.invisible().group_hover(group.clone(), |s| s.visible())),
                             )
-                            .children(style_open.then(|| self.project_style_menu(&p.path, cx)))
+                            .children(style_open.then(|| self.project_style_menu(&p.path, window, cx)))
                     })
                     .child(
                         icon_button(SharedString::from(format!("pn-{}", p.path)), "plus", 15.5, cx, cx.listener(move |this, _, _, cx| {
@@ -169,9 +173,10 @@ impl VouyApp {
                         .invisible()
                         .group_hover(group, |s| s.visible()),
                     )
-                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, _, _, cx| {
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
                         cx.stop_propagation();
                         this.menu = Some(format!("style:{context_path}"));
+                        this.menu_pos = Some(e.position);
                         cx.notify();
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -194,6 +199,9 @@ impl VouyApp {
                 let title = th.title.clone();
                 let hover_id = th.id.clone();
                 let context_id = th.id.clone();
+                let is_archived = self.archived.contains(&th.id);
+                let is_pinned = !is_archived && self.pinned_threads.contains(&th.id);
+                let ctx_open = self.menu.as_deref() == Some(format!("thread:{}", th.id).as_str());
                 let confirm = self.menu.as_deref() == Some(format!("del:{}", th.id).as_str());
                 let show_actions = confirm || self.hover_thread.as_deref() == Some(th.id.as_str());
                 let has_children = !th.children.is_empty();
@@ -221,13 +229,16 @@ impl VouyApp {
                                 cx.notify();
                             }
                         }))
-                        .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, _, _, cx| {
+                        .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            this.hover_thread = Some(context_id.clone());
+                            this.menu = Some(format!("thread:{context_id}"));
+                            this.menu_pos = Some(e.position);
                             cx.notify();
                         }))
                         .tooltip(move |_, cx| cx.new(|_| ThreadTitleTooltip(title.clone())).into())
+                        .when(is_pinned, |d| d.child(icon("pin", 11.5, if sel { t.soft } else { t.faint })))
                         .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(if sel { t.text } else { t.muted }).child(th.title.clone()))
+                        .children(ctx_open.then(|| self.thread_context_menu(&th.id, is_archived, is_pinned, window, cx)))
                         .when(has_children, |d| {
                             let toggle_id = th.id.clone();
                             d.child(
@@ -256,7 +267,7 @@ impl VouyApp {
                             )
                         })
                         .when(show_actions, |d| d
-                            .child({
+                            .when(!is_archived, |d| d.child({
                                 let id = th.id.clone();
                                 div()
                                     .id(SharedString::from(format!("tf-{}", th.id)))
@@ -273,7 +284,7 @@ impl VouyApp {
                                         cx.stop_propagation();
                                         this.fork_thread(id.clone(), cx);
                                     }))
-                            })
+                            }))
                             .child({
                                 let id = th.id.clone();
                                 div()
@@ -652,7 +663,7 @@ impl VouyApp {
                 .child(
                     self.sidebar_scroll.attach(
                         div().id("threads").flex_1().min_h_0().overflow_y_scroll()
-                            .when(!self.projects_hidden, |d| d.child(div().pb(px(30.)).child(self.render_threads(cx)))),
+                            .when(!self.projects_hidden, |d| d.child(div().pb(px(30.)).child(self.render_threads(window, cx)))),
                     )
                 )
                 .child(
@@ -744,7 +755,102 @@ impl VouyApp {
             .child(icon_button("nav-fwd", "arrow-right", 20., cx, cx.listener(|this, _, _, cx| this.go_forward(cx))).when(!fwd, |d| d.opacity(0.35)))
     }
 
-    fn project_style_menu(&self, path: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn clamp_context_pos(pos: gpui::Point<gpui::Pixels>, menu_w: f32, menu_h: f32, window: &Window) -> gpui::Point<gpui::Pixels> {
+        let vp = window.viewport_size();
+        let margin = 8.0_f32;
+        let max_x = (f32::from(vp.width) - menu_w - margin).max(margin);
+        let max_y = (f32::from(vp.height) - menu_h - margin).max(margin);
+        gpui::point(
+            px(f32::from(pos.x).clamp(margin, max_x)),
+            px(f32::from(pos.y).clamp(margin, max_y)),
+        )
+    }
+
+    fn thread_context_menu(&self, id: &str, is_archived: bool, is_pinned: bool, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = *Theme::get(cx);
+        let (id_pin, id_fork, id_arch, id_del) = (id.to_string(), id.to_string(), id.to_string(), id.to_string());
+        let row = |item_id: &'static str, ic: &'static str, label: String, color: gpui::Hsla| {
+            div()
+                .id(item_id)
+                .h(px(30.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.hover))
+                .text_size(px(13.))
+                .text_color(color)
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(icon(ic, 15.5, color))
+                .child(label)
+        };
+        let menu_w = 188.0_f32;
+        let menu_h = if is_archived { 80.0_f32 } else { 144.0_f32 };
+        let pos = self.menu_pos.unwrap_or_else(|| gpui::point(px(16.), px(16.)));
+        let clamped = Self::clamp_context_pos(pos, menu_w, menu_h, window);
+        let panel = div()
+            .id("thread-ctx-menu")
+            .w(px(menu_w))
+            .p(px(5.))
+            .rounded(px(12.))
+            .bg(t.menu)
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                this.menu_pos = None;
+                cx.notify();
+            }))
+            .when(!is_archived, |d| {
+                d.child(
+                    row(
+                        "tm-pin",
+                        if is_pinned { "pin-off" } else { "pin" },
+                        tr(if is_pinned { "Unpin" } else { "Pin to top" }),
+                        t.soft,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_pin_thread(id_pin.clone(), cx);
+                    })),
+                )
+                .child(row("tm-fork", "fork", tr("Fork"), t.soft).on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.menu = None;
+                    this.menu_pos = None;
+                    this.fork_thread(id_fork.clone(), cx);
+                })))
+            })
+            .child(
+                row(
+                    "tm-archive",
+                    "archive",
+                    tr(if is_archived { "Unarchive" } else { "Archive" }),
+                    t.soft,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_archive(id_arch.clone(), cx);
+                })),
+            )
+            .child(row("tm-delete", "trash", tr("Delete"), t.danger).on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.delete_thread(id_del.clone(), cx);
+            })));
+        gpui::deferred(
+            gpui::anchored()
+                .position(clamped)
+                .snap_to_window_with_margin(px(8.))
+                .child(crate::ui::appear("thread-ctx-pop", panel, -4.)),
+        )
+        .priority(2)
+        .into_any_element()
+    }
+
+    fn project_style_menu(&self, path: &str, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = *Theme::get(cx);
         let archive_ids: Vec<_> = self.projects.iter().filter(|p| p.path == path).flat_map(|p| &p.threads)
             .filter(|t| !self.archived.contains(&t.id) && !self.sessions.get(&t.id).is_some_and(|s|s.running)).map(|t|t.id.clone()).collect();
@@ -791,22 +897,21 @@ impl VouyApp {
                     })),
             );
         }
-        gpui::deferred(
-            gpui::anchored().snap_to_window_with_margin(px(8.)).child(
-                div()
-                    .id("style-menu")
-                    .mt(px(26.))
-                    .p(px(8.))
-                    .rounded(px(14.))
-                    .bg(t.menu)
-                    .shadow_lg()
-                    .occlude()
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.menu = None;
-                        this.renaming = None;
-                        cx.notify();
-                    }))
+        let panel = div()
+            .id("style-menu")
+            .when(self.menu_pos.is_none(), |d| d.mt(px(26.)))
+            .p(px(8.))
+            .rounded(px(14.))
+            .bg(t.menu)
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                this.menu_pos = None;
+                this.renaming = None;
+                cx.notify();
+            }))
                     .when(self.renaming.as_deref() == Some(path), |d| {
                         d.child(
                             div()
@@ -860,7 +965,8 @@ impl VouyApp {
                             })))
                             .when(!archive_ids.is_empty(), |d| d.child(row("pm-archive", "archive", tr("Archive chats"), t.soft).on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.menu=None;
+                                this.menu = None;
+                                this.menu_pos = None;
                                 let mut archived = this.archived.clone();
                                 archived.extend(archive_ids.iter().cloned());
                                 match crate::db::set_pref("archived_threads", serde_json::json!(archived)) {
@@ -873,11 +979,16 @@ impl VouyApp {
                                 cx.stop_propagation();
                                 this.hide_project(p2.clone(), cx);
                             })))
-                    }),
-            ),
-        )
-        .priority(1)
-        .into_any_element()
+                    });
+        let anchor = if let Some(pos) = self.menu_pos {
+            let clamped = Self::clamp_context_pos(pos, 216., 280., window);
+            gpui::anchored().position(clamped).snap_to_window_with_margin(px(8.))
+        } else {
+            gpui::anchored().snap_to_window_with_margin(px(8.))
+        };
+        gpui::deferred(anchor.child(panel))
+            .priority(2)
+            .into_any_element()
     }
 
     pub fn start_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {

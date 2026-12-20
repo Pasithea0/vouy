@@ -888,8 +888,9 @@ impl VouyApp {
                 button(SharedString::from(format!("cli-{binary}")), tr("Connect"), false, cx)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.prefs.cli_checked = false;
-                        if let Err(e) = crate::integrations::launch(command) {
-                            this.engine_error = Some(format!("{command}: {e}"));
+                        match crate::integrations::launch(command) {
+                            Ok(()) => this.prefs.status = Some((true, format!("Opened terminal for `{command}`"))),
+                            Err(e) => this.engine_error = Some(format!("{command}: {e}")),
                         }
                         cx.notify();
                     }))
@@ -901,8 +902,9 @@ impl VouyApp {
                     .child(button(SharedString::from(format!("cli-inst-{binary}")), tr("Install"), false, cx).on_click(move |_, _, cx| cx.open_url(install_url)))
                     .child(button(SharedString::from(format!("cli-{binary}")), tr("Connect"), false, cx).on_click(cx.listener(move |this, _, _, cx| {
                         this.prefs.cli_checked = false;
-                        if let Err(e) = crate::integrations::launch(command) {
-                            this.engine_error = Some(format!("{command}: {e}"));
+                        match crate::integrations::launch(command) {
+                            Ok(()) => this.prefs.status = Some((true, format!("Opened terminal for `{command}`"))),
+                            Err(e) => this.engine_error = Some(format!("{command}: {e}")),
                         }
                         cx.notify();
                     })))

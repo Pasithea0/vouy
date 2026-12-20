@@ -21,13 +21,23 @@ pub const CLIENTS: [Client; 4] = [
 ];
 
 pub fn resolve_binary(binary: &str) -> Option<std::path::PathBuf> {
-    let candidates = [binary.to_string(), format!("{binary}.exe")];
+    #[cfg(windows)]
+    let candidates = [
+        format!("{binary}.exe"),
+        format!("{binary}.cmd"),
+        format!("{binary}.bat"),
+        binary.to_string(),
+    ];
+    #[cfg(not(windows))]
+    let candidates = [binary.to_string()];
+
     let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
     if let Some(home) = dirs::home_dir() {
         for rel in [
             ".local/bin",
+            ".bun/bin",
             ".antigravity/antigravity/bin",
             ".antigravity/bin",
             ".npm-global/bin",
@@ -37,9 +47,30 @@ pub fn resolve_binary(binary: &str) -> Option<std::path::PathBuf> {
             dirs.push(home.join(rel));
         }
     }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            dirs.push(std::path::PathBuf::from(appdata).join("npm"));
+        }
+        if let Some(localappdata) = std::env::var_os("LOCALAPPDATA") {
+            let programs = std::path::PathBuf::from(localappdata).join("Programs");
+            dirs.push(programs.join(binary).join("bin"));
+            dirs.push(programs.join(binary));
+            dirs.push(programs);
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let profile = std::path::PathBuf::from(profile);
+            dirs.push(profile.join(".local").join("bin"));
+            dirs.push(profile.join(".bun").join("bin"));
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         dirs.push(std::path::PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(std::path::PathBuf::from("/usr/local/bin"));
+    }
+    #[cfg(target_os = "linux")]
+    {
         dirs.push(std::path::PathBuf::from("/usr/local/bin"));
     }
     for dir in dirs {
@@ -85,6 +116,20 @@ pub fn check_status(binary: &str) -> (bool, String) {
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+fn prepend_binary_dir_to_path(cmd: &mut Command, command: &str) {
+    let Some(bin_name) = command.split_whitespace().next() else { return };
+    let Some(resolved) = resolve_binary(bin_name) else { return };
+    let Some(bin_dir) = resolved.parent() else { return };
+    let mut paths: Vec<std::path::PathBuf> = vec![bin_dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        cmd.env("PATH", joined);
+    }
+}
+
 pub fn launch(command: &str) -> std::io::Result<()> {
     if !CLIENTS.iter().any(|c| c.command == command) {
         return Err(std::io::ErrorKind::InvalidInput.into());
@@ -101,16 +146,52 @@ pub fn launch(command: &str) -> std::io::Result<()> {
     #[cfg(windows)]
     let child = {
         use std::os::windows::process::CommandExt;
-        Command::new("cmd.exe")
-            .creation_flags(0x10)
-            .args(["/d", "/k", command])
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new("cmd.exe");
+        prepend_binary_dir_to_path(&mut cmd, command);
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .args(["/c", "start", "", "cmd", "/k", command])
             .spawn()?
     };
     #[cfg(target_os = "linux")]
-    let child = Command::new("x-terminal-emulator")
-        .arg("-e")
-        .args(command.split_whitespace())
-        .spawn()?;
+    let child = {
+        let shell_cmd = format!("{command}; printf '\\nPress Enter to close...'; read _");
+        let terminals: [(&str, &[&str]); 8] = [
+            ("x-terminal-emulator", &["-e", "sh", "-lc"]),
+            ("gnome-terminal", &["--", "sh", "-lc"]),
+            ("konsole", &["-e", "sh", "-lc"]),
+            ("xfce4-terminal", &["-x", "sh", "-lc"]),
+            ("kitty", &["sh", "-lc"]),
+            ("alacritty", &["-e", "sh", "-lc"]),
+            ("wezterm", &["start", "--", "sh", "-lc"]),
+            ("xterm", &["-e", "sh", "-lc"]),
+        ];
+        let mut spawned = None;
+        let mut last_err = None;
+        for (term, prefix) in terminals {
+            let Some(term_path) = resolve_binary(term) else { continue };
+            let mut cmd = Command::new(term_path);
+            prepend_binary_dir_to_path(&mut cmd, command);
+            match cmd.args(prefix).arg(&shell_cmd).spawn() {
+                Ok(c) => {
+                    spawned = Some(c);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        match spawned {
+            Some(c) => c,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "No supported terminal emulator found (tried x-terminal-emulator, gnome-terminal, konsole, xfce4-terminal, kitty, alacritty, wezterm, xterm)",
+                    )
+                }));
+            }
+        }
+    };
     std::thread::spawn(move || {
         let _ = {
             let mut c = child;

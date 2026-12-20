@@ -42,9 +42,15 @@ fn read(path: &Path) -> Value {
     std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
 }
 
+#[cfg(windows)]
+unsafe extern "C" {
+    fn vouy_set_private_acl(handle: *mut std::ffi::c_void) -> i32;
+}
+
 fn write(path: &Path, value: &Value, private: bool) -> Result<(), String> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
     let parent = path.parent().ok_or("bad path")?;
@@ -60,20 +66,77 @@ fn write(path: &Path, value: &Value, private: bool) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(if private { 0o600 } else { 0o644 });
     }
-    #[cfg(not(unix))]
-    let _ = private;
 
     let mut file = opts.open(&tmp).map_err(|e| e.to_string())?;
     if let Err(e) = file.write_all(payload.as_bytes()).and_then(|_| file.sync_all()) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.to_string());
     }
-    drop(file);
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
+    #[cfg(windows)]
+    if private {
+        use std::os::windows::io::AsRawHandle;
+        if unsafe { vouy_set_private_acl(file.as_raw_handle()) } == 0 {
+            eprintln!("vouy: could not tighten private ACL on {}; continuing", path.display());
+        }
     }
-    Ok(())
+    #[cfg(not(any(unix, windows)))]
+    let _ = private;
+    drop(file);
+
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let mut fallback_err = None;
+        for attempt in 0..3 {
+            let res = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)
+                .and_then(|mut f| {
+                    f.write_all(payload.as_bytes())?;
+                    f.sync_all()?;
+                    if private {
+                        use std::os::windows::io::AsRawHandle;
+                        if unsafe { vouy_set_private_acl(f.as_raw_handle()) } == 0 {
+                            eprintln!("vouy: could not tighten private ACL on {}; continuing", path.display());
+                        }
+                    }
+                    Ok(())
+                });
+            match res {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Ok(());
+                }
+                Err(e) => {
+                    fallback_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        if let Some(e) = fallback_err {
+            return Err(e.to_string());
+        }
+    }
+
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.map(|e| e.to_string()).unwrap_or_else(|| "write failed".into()))
 }
 
 pub fn write_private(path: &Path, value: &Value) -> Result<(), String> {

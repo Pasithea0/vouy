@@ -144,6 +144,7 @@ pub struct VouyApp {
     pub sim_polling: bool,
     pub sim_error: Option<String>,
     pub menu: Option<String>,
+    pub menu_pos: Option<gpui::Point<gpui::Pixels>>,
     pub open_tools: HashSet<String>,
     pub engine_error: Option<String>,
     pub update: crate::update::State,
@@ -185,6 +186,7 @@ pub struct VouyApp {
     pub model_search: Entity<TextInput>,
     pub catalog_at: Option<Instant>,
     pub archived: std::collections::HashSet<String>,
+    pub pinned_threads: std::collections::HashSet<String>,
     pub content_hits: (String, std::collections::HashSet<String>),
     pub show_archived: bool,
     pub shortcuts_open: bool,
@@ -480,6 +482,7 @@ impl VouyApp {
             sim_polling: false,
             sim_error: None,
             menu: None,
+            menu_pos: None,
             open_tools: HashSet::new(),
             update: Default::default(),
             nav_back: vec![],
@@ -518,6 +521,9 @@ impl VouyApp {
             model_search,
             catalog_at: None,
             archived: crate::threads::archived(),
+            pinned_threads: crate::db::pref("pinned_threads")
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default(),
             content_hits: (String::new(), Default::default()),
             show_archived: false,
             shortcuts_open: false,
@@ -667,6 +673,15 @@ impl VouyApp {
                         } else if let Some(option) = config.iter_mut().find(|c| c.id == cid) {
                             option.current = value;
                         }
+                    }
+                }
+                if let Some((cid, value)) = toon_effort_choice(&config, &cwd)
+                    && let Ok(reply) = engine.request("session/set_config_option", json!({"sessionId": sid, "configId": cid, "value": value})).await
+                {
+                    if let Some(options) = reply["configOptions"].as_array().filter(|list| !list.is_empty()) {
+                        config = options.iter().map(ConfigOption::parse).collect();
+                    } else if let Some(option) = config.iter_mut().find(|c| c.id == cid) {
+                        option.current = value;
                     }
                 }
                 Ok::<_, String>((engine, sid.to_owned(), config))
@@ -2278,6 +2293,8 @@ impl VouyApp {
     }
 
     pub fn toggle_archive(&mut self, id: String, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.menu_pos = None;
         let archive = !self.archived.contains(&id);
         crate::threads::set_archived(&id, archive);
         if archive {
@@ -2288,8 +2305,21 @@ impl VouyApp {
         cx.notify();
     }
 
+    pub fn toggle_pin_thread(&mut self, id: String, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.menu_pos = None;
+        if !self.pinned_threads.remove(&id) {
+            self.pinned_threads.insert(id);
+        }
+        if let Err(e) = crate::db::set_pref("pinned_threads", json!(self.pinned_threads)) {
+            self.engine_error = Some(e);
+        }
+        cx.notify();
+    }
+
     pub fn delete_thread(&mut self, id: String, cx: &mut Context<Self>) {
         self.menu = None;
+        self.menu_pos = None;
         if self.hover_thread.as_deref() == Some(id.as_str()) {
             self.hover_thread = None;
         }
@@ -2303,6 +2333,12 @@ impl VouyApp {
             s.engine.notify("session/cancel", json!({"sessionId": s.id}));
         }
         self.archived.remove(&id);
+        if self.pinned_threads.remove(&id) {
+            let _ = crate::db::set_pref("pinned_threads", json!(self.pinned_threads));
+        }
+        if self.show_archived && self.archived.is_empty() {
+            self.show_archived = false;
+        }
         self.unseen.remove(&id);
         self.inputs.remove(&id);
         self.shown_turns.remove(&id);
@@ -2320,6 +2356,7 @@ impl VouyApp {
 
     pub fn hide_project(&mut self, path: String, cx: &mut Context<Self>) {
         self.menu = None;
+        self.menu_pos = None;
         let key = crate::threads::norm_path(&path);
         if self.renaming.as_deref().is_some_and(|p| crate::threads::norm_path(p) == key) {
             self.renaming = None;
@@ -2364,6 +2401,7 @@ impl VouyApp {
 
     pub fn toggle_pin(&mut self, path: String, cx: &mut Context<Self>) {
         self.menu = None;
+        self.menu_pos = None;
         let _ = crate::db::set_project_pinned(&path, !crate::db::project_pinned(&path));
         self.refresh_threads();
         cx.notify();
@@ -3464,6 +3502,13 @@ pub enum Place {
     Home,
     Attention,
     Settings(crate::view_settings::Section),
+}
+
+pub fn toon_effort_choice(config: &[ConfigOption], cwd: &str) -> Option<(String, String)> {
+    let want = crate::toon_config::load(cwd)?.effort?;
+    let opt = config.iter().find(|c| c.category == "thought_level")?;
+    let val = pick_choice(&opt.options, &want)?;
+    (val != opt.current).then(|| (opt.id.clone(), val))
 }
 
 pub fn remembered_choices(config: &mut [ConfigOption]) -> Vec<(String, String)> {

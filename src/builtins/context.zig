@@ -141,6 +141,26 @@ pub const provider = context_contract.Provider{
 /// (D93). Those rules ride on the step's last tool result
 /// (`carryContextNotes` in src/core/agent/stream_provider.zig, which escapes
 /// the tag in the tool output itself).
+const project_instruction_filenames = [_][]const u8{ "AGENTS.md", "VOUY.md", "vouy.md" };
+
+fn hasLoadedFilename(rules: []const LoadedRule, filename: []const u8) bool {
+    for (rules) |rule| {
+        if (std.mem.eql(u8, std.Io.Dir.path.basename(rule.source), filename)) return true;
+    }
+    return false;
+}
+
+fn hasUsableScopeFilename(usable: []const *RuleCandidate, scope: []const u8, filename: []const u8) bool {
+    for (usable) |candidate| {
+        if (std.mem.eql(u8, candidate.scope, scope) and
+            std.mem.eql(u8, std.Io.Dir.path.basename(candidate.source), filename))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 const project_instruction_guidance =
     "Direct user instructions take precedence over project instructions. " ++
     "When project instructions conflict, follow the narrowest applicable project scope.\n\n" ++
@@ -351,9 +371,9 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
     }
     if (options.attached_omission_summary) |summary| scratch.omission_summary.merge(summary);
 
-    var global_rule: ?LoadedRule = null;
-    var global_source_path: ?[]const u8 = null;
-    var project_rule: ?LoadedRule = null;
+    var global_rules: std.ArrayList(LoadedRule) = .empty;
+    var global_source_paths: std.ArrayList([]const u8) = .empty;
+    var project_rules: std.ArrayList(LoadedRule) = .empty;
 
     if (options.initial) {
         try scratch.addEvaluated(options.workspace_root);
@@ -381,9 +401,15 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
         const home = try canonicalHome(arena, &scratch, options, files);
         if (options.initial) {
             if (home) |home_root| {
-                global_source_path = try profile_paths.rootPath(arena, home_root, &.{"AGENTS.md"});
-                // The profile rule may link to instructions shared elsewhere in home.
-                global_rule = try loadRuleForSelection(arena, &scratch, options, .session_start, files, global_source_path.?, options.context_limits.project_instruction_file_bytes, home_root);
+                for (project_instruction_filenames) |filename| {
+                    if (std.mem.eql(u8, filename, "vouy.md") and hasLoadedFilename(global_rules.items, "VOUY.md")) continue;
+                    const global_source = try profile_paths.rootPath(arena, home_root, &.{filename});
+                    // The profile rule may link to instructions shared elsewhere in home.
+                    if (try loadRuleForSelection(arena, &scratch, options, .session_start, files, global_source, options.context_limits.project_instruction_file_bytes, home_root)) |rule| {
+                        try global_rules.append(arena, rule);
+                        try global_source_paths.append(arena, global_source);
+                    }
+                }
                 if (pathing.pathInside(home_root, options.workspace_root)) {
                     try collectLaunchAncestorCandidates(arena, &scratch, home_root, options.workspace_root, options.delivered_sources);
                 } else {
@@ -392,11 +418,14 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
             }
 
             if (std.Io.Dir.path.isAbsolute(options.workspace_root)) {
-                const project_source = try std.Io.Dir.path.join(arena, &.{ options.workspace_root, "AGENTS.md" });
-                if (global_source_path == null or
-                    !std.mem.eql(u8, global_source_path.?, project_source))
-                {
-                    project_rule = try loadRuleForSelection(arena, &scratch, options, .session_start, files, project_source, options.context_limits.project_instruction_file_bytes, null);
+                for (project_instruction_filenames) |filename| {
+                    if (std.mem.eql(u8, filename, "vouy.md") and hasLoadedFilename(project_rules.items, "VOUY.md")) continue;
+                    const project_source = try std.Io.Dir.path.join(arena, &.{ options.workspace_root, filename });
+                    if (!containsString(global_source_paths.items, project_source)) {
+                        if (try loadRuleForSelection(arena, &scratch, options, .session_start, files, project_source, options.context_limits.project_instruction_file_bytes, null)) |rule| {
+                            try project_rules.append(arena, rule);
+                        }
+                    }
                 }
             } else {
                 try scratch.addOmission(options.workspace_root, .unsafe_target);
@@ -409,6 +438,11 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
 
         for (scratch.candidates.items) |*candidate| {
             if (!outsideReadAllowed(options, candidate.*)) continue;
+            if (std.mem.eql(u8, std.Io.Dir.path.basename(candidate.source), "vouy.md") and
+                hasUsableScopeFilename(usable.items, candidate.scope, "VOUY.md"))
+            {
+                continue;
+            }
             // Launch ancestors are found only at the initial gather, so they load at session start.
             const load_reason: context_contract.InstructionLoadReason = if (candidate.class == .ancestor) .session_start else .nested_traversal;
             switch (try loadRuleFrom(arena, files, candidate.source, options.context_limits.project_instruction_file_bytes, null)) {
@@ -450,7 +484,7 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
     // The prompt shows workspace paths relative to the workspace root, so
     // worktrees of one repository send the same text; records keep them absolute.
     const root = options.workspace_root;
-    if (global_rule) |rule| {
+    for (global_rules.items) |rule| {
         const start = out.written().len;
         try appendSectionFrom(&out, "global-rules", pathing.workspaceRelative(root, rule.source), rule.body);
         try appendProjectInstructionLimitMarker(&out, &scratch, rule.source, pathing.workspaceRelative(root, rule.source), rule.observed_bytes, options.context_limits.project_instruction_file_bytes);
@@ -464,7 +498,7 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
             try rendered_rules.append(arena, .{ .source = candidate.source, .start = start, .end = out.written().len });
         }
     }
-    if (project_rule) |rule| {
+    for (project_rules.items) |rule| {
         const start = out.written().len;
         try appendSectionFrom(&out, "project-rules", pathing.workspaceRelative(root, rule.source), rule.body);
         try appendProjectInstructionLimitMarker(&out, &scratch, rule.source, pathing.workspaceRelative(root, rule.source), rule.observed_bytes, options.context_limits.project_instruction_file_bytes);
@@ -703,21 +737,28 @@ fn appendRuleCandidate(
     class: CandidateClass,
     prior_delivered: []const []const u8,
 ) !bool {
-    const source = try std.Io.Dir.path.join(arena, &.{ scope, "AGENTS.md" });
-    if (containsString(prior_delivered, source)) {
-        if (class == .target and containsString(scratch.remind_sources, source)) try scratch.addReminded(source);
-        return true;
+    for (project_instruction_filenames) |filename| {
+        const source = try std.Io.Dir.path.join(arena, &.{ scope, filename });
+        if (containsString(prior_delivered, source)) {
+            if (class == .target and containsString(scratch.remind_sources, source)) try scratch.addReminded(source);
+            continue;
+        }
+        if (containsString(scratch.delivered_sources.items, source)) continue;
+        var seen = false;
+        for (scratch.candidates.items) |candidate| {
+            // A previous walk already covered these ancestors.
+            if (std.mem.eql(u8, candidate.source, source)) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;
+        try scratch.candidates.append(arena, .{
+            .source = source,
+            .scope = scope,
+            .class = class,
+        });
     }
-    if (containsString(scratch.delivered_sources.items, source)) return true;
-    for (scratch.candidates.items) |candidate| {
-        // A previous walk already covered these ancestors.
-        if (std.mem.eql(u8, candidate.source, source)) return true;
-    }
-    try scratch.candidates.append(arena, .{
-        .source = source,
-        .scope = scope,
-        .class = class,
-    });
     return true;
 }
 
@@ -4868,4 +4909,36 @@ test "indexEntryMatchesWorktree returns unknown when parent or ancestor is a reg
     try std.testing.expectEqual(IndexEntryMatch.dirty, try indexEntryMatchesWorktree(arena, root, &entry, "missing/plain.txt"));
     try std.testing.expectEqual(IndexEntryMatch.unknown, try indexEntryMatchesWorktree(arena, root, &entry, "blocker/plain.txt"));
     try std.testing.expectEqual(IndexEntryMatch.unknown, try indexEntryMatchesWorktree(arena, root, &entry, "blocker/sub/plain.txt"));
+}
+
+test "VOUY.md project and scoped rules are discovered alongside AGENTS.md without duplication" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTestFile(tmp.dir, "home/work/AGENTS.md", "AGENT_ROOT_RULE");
+    try writeTestFile(tmp.dir, "home/work/VOUY.md", "VOUY_ROOT_RULE");
+    try writeTestFile(tmp.dir, "home/work/sub/VOUY.md", "VOUY_SUB_RULE");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/work");
+    defer alloc.free(workspace);
+    const sub_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/work/sub");
+    defer alloc.free(sub_dir);
+
+    var ctx = try selectProjectContext(alloc, .{
+        .workspace_root = workspace,
+        .home_dir = home,
+        .initial = true,
+        .targets = &.{.{ .path = sub_dir, .kind = .directory }},
+    });
+    defer ctx.deinit(alloc);
+
+    const visible = ctx.modelVisibleBytes();
+    try std.testing.expect(std.mem.find(u8, visible, "<project-rules from=\"AGENTS.md\">\nAGENT_ROOT_RULE\n</project-rules>") != null);
+    try std.testing.expect(std.mem.find(u8, visible, "<project-rules from=\"VOUY.md\">\nVOUY_ROOT_RULE\n</project-rules>") != null);
+    try std.testing.expect(std.mem.find(u8, visible, "<scoped-rules from=\"sub/VOUY.md\" scope=\"sub\">\nVOUY_SUB_RULE\n</scoped-rules>") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, visible, "VOUY_ROOT_RULE"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, visible, "VOUY_SUB_RULE"));
 }

@@ -79,6 +79,26 @@ jobs:
         env:
           VOUY_TEST_RUNNER: ${{ runner.environment }}
         run: python scripts/check_desktop_session.py app/target/release/vouy-app.exe
+      - name: Sign binaries
+        if: ${{ secrets.WINDOWS_CERT_PFX != '' }}
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (!$signtool) { throw "signtool.exe not found" }
+          $certPath = Join-Path $env:RUNNER_TEMP "vouy-cert.pfx"
+          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
+          try {
+            $signArgs = @("sign", "/f", $certPath)
+            if ($env:WINDOWS_CERT_PASSWORD) { $signArgs += @("/p", $env:WINDOWS_CERT_PASSWORD) }
+            $signArgs += @("/tr", "http://timestamp.digicert.com", "/td", "sha256", "/fd", "sha256", "app/target/release/vouy-app.exe")
+            & $signtool @signArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $certPath
+          }
       - name: Installer
         shell: pwsh
         run: |
@@ -86,6 +106,26 @@ jobs:
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" app\installer\vouy.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path "app/dist/VouySetup.exe")) { throw "Missing installer" }
+      - name: Sign installer
+        if: ${{ secrets.WINDOWS_CERT_PFX != '' }}
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (!$signtool) { throw "signtool.exe not found" }
+          $certPath = Join-Path $env:RUNNER_TEMP "vouy-cert.pfx"
+          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
+          try {
+            $signArgs = @("sign", "/f", $certPath)
+            if ($env:WINDOWS_CERT_PASSWORD) { $signArgs += @("/p", $env:WINDOWS_CERT_PASSWORD) }
+            $signArgs += @("/tr", "http://timestamp.digicert.com", "/td", "sha256", "/fd", "sha256", "app/dist/VouySetup.exe")
+            & $signtool @signArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $certPath
+          }
       - uses: actions/upload-artifact@v4
         with:
           if-no-files-found: error

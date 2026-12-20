@@ -4,6 +4,20 @@ All notable changes to Vouy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.35] - 2026-12-20
+
+### Added
+- **First-Class `VOUY.md` Project Rules** (`src/builtins/context.zig`, `src/core/workspace/file_index.zig`): Discovers `VOUY.md` / `vouy.md` alongside `AGENTS.md` across global, workspace, and scoped rules with case-insensitive deduplication.
+- **Compact `vouy.toon` Project Config** (`app/src/toon_config.rs`, `app/src/main.rs`, `app/src/app.rs`): Zero-dependency TOON config parser/serializer (`effort`, `model`, `branch`, `title`, `rules`) that automatically applies project effort defaults when opening or switching workspaces.
+- **Persistent Thread Pinning** (`app/src/app.rs`, `app/src/view_sidebar.rs`): Pin/unpin threads from the right-click menu with SQLite persistence, top-of-project sorting, and a subtle borderless pin indicator.
+- **Windows Authenticode Code-Signing CI Hook** (`.github/workflows/build.yml`): Optional `signtool.exe` signing for `vouy-app.exe` and `VouySetup.exe` when `WINDOWS_CERT_PFX` is configured in repository secrets.
+
+### Fixed
+- **Cursor-Anchored Right-Click Menus** (`app/src/app.rs`, `app/src/view_sidebar.rs`): Sidebar folder and thread context menus now open directly at the mouse cursor position, clamped safely inside the window viewport.
+- **Delete Archived Threads** (`app/src/view_sidebar.rs`, `app/src/app.rs`): Added hover delete and right-click `"Unarchive"` / `"Delete"` actions for archived threads, cleaning up SQLite cache, pin/archive state, and session files.
+- **Cross-Platform CLI Connection on Windows & Linux** (`app/src/integrations.rs`, `app/src/view_settings.rs`): Resolved `.exe`/`.cmd`/`.bat` and npm/bun/local paths on Windows/Linux and launched native Windows `cmd.exe` and Linux terminal emulators (`x-terminal-emulator`, `gnome-terminal`, `konsole`, `xfce4-terminal`, `kitty`, `alacritty`, `wezterm`, `xterm`) instead of macOS-only `osascript`.
+- **Windows File Lock & Private ACL Hardening** (`app/src/config.rs`, `app/windows_acl.c`): Added best-effort Windows DACL tightening (`vouy_set_private_acl`) and retry/fallback handling for transient file-locking sharing violations during config saves.
+
 ## [0.1.34] - 2026-12-20
 
 ### Added

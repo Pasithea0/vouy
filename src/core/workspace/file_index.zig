@@ -1264,7 +1264,7 @@ pub const max_recent_paths: usize = 8;
 pub const max_recent_candidates: usize = 2 * max_recent_paths;
 /// Files at the workspace root that tell an agent how to work there. An empty
 /// query lists them right after the recent paths.
-const agent_file_paths = [_][]const u8{ "AGENTS.md", "CLAUDE.md" };
+const agent_file_paths = [_][]const u8{ "AGENTS.md", "VOUY.md", "vouy.md", "CLAUDE.md" };
 
 fn asciiToLower(b: u8) u8 {
     return if (b >= 'A' and b <= 'Z') b + 32 else b;

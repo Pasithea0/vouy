@@ -53,6 +53,7 @@ mod session;
 mod syntax;
 mod theme;
 mod threads;
+mod toon_config;
 mod route;
 mod tray;
 mod tides;
