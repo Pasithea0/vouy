@@ -1252,8 +1252,8 @@ impl VouyApp {
                 let key = eff.id.clone();
                 let entity = cx.entity().clone();
                 div()
-                    .px(px(12.))
-                    .pt(px(8.))
+                    .px(px(10.))
+                    .pt(px(4.))
                     .pb(px(8.))
                     .child(
                         crate::ui::effort_slider::EffortSlider::new(
@@ -1263,7 +1263,7 @@ impl VouyApp {
                             t,
                         )
                         .recommended("medium")
-                        .width(268.)
+                        .width(236.)
                         .on_select(move |val, _, cx| {
                             let k = key.clone();
                             entity.update(cx, |app, cx| app.set_config(k, val, cx));
@@ -1272,7 +1272,7 @@ impl VouyApp {
             });
             let below = self.is_empty_thread() && !self.crew.open && !self.glide.open && !self.settings_open && !crate::theme::show_task_title();
             let panel = div()
-                .w(px(292.))
+                .w(px(256.))
                 .flex()
                 .flex_col()
                 .rounded(px(16.))

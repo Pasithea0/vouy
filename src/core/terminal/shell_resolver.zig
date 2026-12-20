@@ -18,12 +18,21 @@ pub const ResolveError = error{
 pub const Profile = command_environment.Profile;
 pub const Environment = command_environment.Environment;
 
-pub const ShellKind = enum { bash, zsh };
+pub const ShellKind = enum { bash, zsh, powershell };
 
 pub fn shellKind(path: []const u8) ?ShellKind {
-    const basename = std.Io.Dir.path.basename(path);
+    const trimmed = std.mem.trimEnd(u8, path, "/\\");
+    const sep = std.mem.lastIndexOfAny(u8, trimmed, "/\\");
+    const basename = if (sep) |idx| trimmed[idx + 1 ..] else trimmed;
     if (std.mem.eql(u8, basename, "bash")) return .bash;
     if (std.mem.eql(u8, basename, "zsh")) return .zsh;
+    if (std.ascii.eqlIgnoreCase(basename, "powershell.exe") or
+        std.ascii.eqlIgnoreCase(basename, "pwsh.exe") or
+        std.ascii.eqlIgnoreCase(basename, "powershell") or
+        std.ascii.eqlIgnoreCase(basename, "pwsh"))
+    {
+        return .powershell;
+    }
     return null;
 }
 
@@ -93,6 +102,7 @@ fn supportedLoginShellWithProbe(
 
 pub const Invocation = struct {
     path: []const u8,
+    kind: ShellKind = .bash,
     values: [8][]const u8 = @splat(""),
     len: usize = 0,
 
@@ -106,8 +116,13 @@ pub const Invocation = struct {
     }
 
     pub fn setCommand(self: *Invocation, command: []const u8) void {
-        self.append("-c");
-        self.append(command);
+        if (self.kind == .powershell) {
+            self.append("-Command");
+            self.append(command);
+        } else {
+            self.append("-c");
+            self.append(command);
+        }
     }
 };
 
@@ -135,7 +150,7 @@ pub fn resolve(
 
     const kind = shellKind(selection.path) orelse return error.UnsupportedShell;
 
-    var result = Invocation{ .path = selection.path };
+    var result = Invocation{ .path = selection.path, .kind = kind };
     result.append(selection.path);
     switch (kind) {
         .bash => {
@@ -155,12 +170,23 @@ pub fn resolve(
             }
             result.append("-i");
         },
+        .powershell => {
+            result.append("-NoLogo");
+            result.append("-NoProfile");
+            result.append("-NonInteractive");
+        },
     }
     return result;
 }
 
 pub fn configuredLoginShellInto(buffer: []u8) ?[]const u8 {
-    if (comptime !builtin.link_libc or builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+    if (comptime builtin.target.os.tag == .windows) {
+        const ps = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+        if (ps.len > buffer.len) return null;
+        @memcpy(buffer[0..ps.len], ps);
+        return buffer[0..ps.len];
+    }
+    if (comptime !builtin.link_libc or builtin.target.os.tag == .wasi) {
         return null;
     }
     var entry: std.c.passwd = undefined;
@@ -282,7 +308,9 @@ pub fn capturedInvocation(
                 .path = path,
                 .clean_start = true,
             } });
-            removeInteractiveFlag(&invocation);
+            if (invocation.kind != .powershell) {
+                removeInteractiveFlag(&invocation);
+            }
             invocation.setCommand(if (shellKind(path) == .zsh)
                 try std.mem.concat(alloc, u8, &.{ zsh_command_prelude, command })
             else
@@ -292,7 +320,9 @@ pub fn capturedInvocation(
         .user => |path| {
             var invocation = try resolve(path, .user_login);
             if (std.mem.eql(u8, std.Io.Dir.path.basename(path), "bash")) {
+                if (invocation.kind != .powershell) {
                 removeInteractiveFlag(&invocation);
+            }
                 invocation.append("-O");
                 invocation.append("expand_aliases");
             }
@@ -325,7 +355,8 @@ pub fn snapshotInvocation(
     failure_marker: []const u8,
 ) (ResolveError || Allocator.Error)!Invocation {
     const kind = shellKind(shell_path) orelse return error.UnsupportedShell;
-    var invocation = Invocation{ .path = shell_path };
+    if (kind == .powershell) return error.UnsupportedShell;
+    var invocation = Invocation{ .path = shell_path, .kind = kind };
     invocation.append(shell_path);
     switch (kind) {
         .zsh => invocation.append("-f"),
@@ -335,6 +366,7 @@ pub fn snapshotInvocation(
             invocation.append("-O");
             invocation.append("expand_aliases");
         },
+        .powershell => unreachable,
     }
     // bash's `builtin exec` drops its redirections when it returns, and bash
     // 3.2 hangs on a `command exec`, so bash uses plain `exec`. Nothing is
@@ -343,6 +375,7 @@ pub fn snapshotInvocation(
     const park_stderr: []const u8, const restore_stderr: []const u8 = switch (kind) {
         .zsh => .{ "\\builtin exec 9>&2 2>/dev/null; ", "\\builtin exec 2>&9 9>&-; " },
         .bash => .{ "exec 9>&2 2>/dev/null; ", "\\builtin unset -f exec; exec 2>&9 9>&-; " },
+        .powershell => unreachable,
     };
     // bash 3.2, macOS's /bin/bash, sources a pipe only as far as the bytes it
     // holds at that moment, about 64 KB, so a larger replay would lose its
@@ -352,6 +385,7 @@ pub fn snapshotInvocation(
         .zsh => "\\builtin source /dev/fd/0; ",
         .bash => "if (( BASH_VERSINFO[0] < 4 )); then \\builtin eval -- \"$(< /dev/fd/0)\"; " ++
             "else \\builtin source /dev/fd/0; fi; ",
+        .powershell => unreachable,
     };
     var bootstrap: std.ArrayList(u8) = .empty;
     errdefer bootstrap.deinit(alloc);
@@ -434,6 +468,7 @@ pub fn snapshotCaptureScript(
     const template = cold_blob.shell_capture.slice(switch (kind) {
         .zsh => 0,
         .bash => 1,
+        .powershell => return alloc.dupe(u8, ""),
     });
     return std.mem.replaceOwned(u8, alloc, template, "@NONCE@", nonce);
 }
@@ -510,6 +545,7 @@ pub fn buildBootstrap(
         try output.appendSlice(alloc, switch (kind) {
             .zsh => zsh_command_prelude,
             .bash => bash_unshadow_builtin,
+            .powershell => "",
         });
         try output.appendSlice(
             alloc,
@@ -1164,4 +1200,40 @@ test "the runner launch is /bin/sh -c with the exec text unchanged, without a lo
 test "shell_resolver capture scripts inflate byte for byte" {
     try std.testing.expectEqualStrings(@embedFile("capture_zsh_script.txt"), cold_blob.shell_capture.slice(0));
     try std.testing.expectEqualStrings(@embedFile("capture_bash_script.txt"), cold_blob.shell_capture.slice(1));
+}
+
+test "shell_resolver recognizes powershell and builds -Command argv" {
+    try std.testing.expectEqual(@as(?ShellKind, .powershell), shellKind("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"));
+    try std.testing.expectEqual(@as(?ShellKind, .powershell), shellKind("C:\\Program Files\\PowerShell\\7\\PWSH.EXE"));
+    try std.testing.expectEqual(@as(?ShellKind, .powershell), shellKind("/usr/local/bin/pwsh"));
+    try std.testing.expectEqual(@as(?ShellKind, .powershell), shellKind("/usr/bin/PowerShell"));
+
+    var ps = try resolve("/usr/local/bin/pwsh", .user_login);
+    try std.testing.expectEqualSlices(
+        []const u8,
+        &.{ "/usr/local/bin/pwsh", "-NoLogo", "-NoProfile", "-NonInteractive" },
+        ps.argv(),
+    );
+    ps.setCommand("Write-Output ok");
+    try std.testing.expectEqualSlices(
+        []const u8,
+        &.{ "/usr/local/bin/pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Write-Output ok" },
+        ps.argv(),
+    );
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const clean = try capturedInvocation(arena, .{ .clean = "/usr/local/bin/pwsh" }, "Write-Output clean");
+    try std.testing.expectEqualSlices(
+        []const u8,
+        &.{ "/usr/local/bin/pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Write-Output clean" },
+        clean.argv(),
+    );
+    const user = try capturedInvocation(arena, .{ .user = "/usr/local/bin/pwsh" }, "Write-Output user");
+    try std.testing.expectEqualSlices(
+        []const u8,
+        &.{ "/usr/local/bin/pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Write-Output user" },
+        user.argv(),
+    );
 }

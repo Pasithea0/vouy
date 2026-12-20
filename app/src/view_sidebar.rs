@@ -116,7 +116,8 @@ impl VouyApp {
             if !query.is_empty() && matches.is_empty() {
                 continue;
             }
-            let open = !query.is_empty() || !self.collapsed.contains(&p.path);
+            let norm = threads::norm_path(&p.path);
+            let open = !query.is_empty() || !self.collapsed.contains(&norm);
             let group = SharedString::from(format!("proj-{}", p.path));
             let context_path = p.path.clone();
             let (path, path2) = (p.path.clone(), p.path.clone());
@@ -174,9 +175,11 @@ impl VouyApp {
                         cx.notify();
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.collapsed.remove(&path) {
-                            this.collapsed.insert(path.clone());
+                        let key = threads::norm_path(&path);
+                        if !this.collapsed.remove(&key) {
+                            this.collapsed.insert(key);
                         }
+                        this.persist_collapsed_projects();
                         cx.notify();
                     })),
             ));
@@ -193,6 +196,9 @@ impl VouyApp {
                 let context_id = th.id.clone();
                 let confirm = self.menu.as_deref() == Some(format!("del:{}", th.id).as_str());
                 let show_actions = confirm || self.hover_thread.as_deref() == Some(th.id.as_str());
+                let has_children = !th.children.is_empty();
+                let subthreads_open = !query.is_empty() || !self.collapsed_subthreads.contains(&th.id);
+                let child_count = th.children.len();
                 list = list.child(FadingRow(
                     div()
                         .id(SharedString::from(format!("t-{}", th.id)))
@@ -222,6 +228,33 @@ impl VouyApp {
                         }))
                         .tooltip(move |_, cx| cx.new(|_| ThreadTitleTooltip(title.clone())).into())
                         .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(if sel { t.text } else { t.muted }).child(th.title.clone()))
+                        .when(has_children, |d| {
+                            let toggle_id = th.id.clone();
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!("ts-{}", th.id)))
+                                    .h(px(20.))
+                                    .px(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .font_family("Geist")
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(t.faint)
+                                    .hover(|s| s.bg(t.hover).text_color(t.text))
+                                    .child(if subthreads_open { format!("⌄ {child_count}") } else { format!("› {child_count}") })
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if !this.collapsed_subthreads.remove(&toggle_id) {
+                                            this.collapsed_subthreads.insert(toggle_id.clone());
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                         .when(show_actions, |d| d
                             .child({
                                 let id = th.id.clone();
@@ -295,7 +328,7 @@ impl VouyApp {
                         })
                         .on_click(cx.listener(move |this, _, _, cx| this.open(&thread, cx))),
                 ));
-                if !th.children.is_empty() {
+                if has_children && subthreads_open {
                     for ch in &th.children {
                         let child_sel = !self.settings_open
                             && !self.attention_open

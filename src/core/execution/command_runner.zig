@@ -1036,8 +1036,9 @@ pub fn snapshotEligible(shell_path: []const u8, command: []const u8) bool {
     if (comptime !runs_from_snapshot) return false;
     // A NUL cannot travel through the stdin script; keep today's argv path,
     // which rejects it at spawn.
-    return shell_resolver.shellKind(shell_path) != null and
-        std.mem.findScalar(u8, command, 0) == null;
+    const kind = shell_resolver.shellKind(shell_path) orelse return false;
+    if (kind == .powershell) return false;
+    return std.mem.findScalar(u8, command, 0) == null;
 }
 
 /// What a command whose approval predates a shell refresh prints instead of

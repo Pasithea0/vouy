@@ -89,6 +89,7 @@ pub struct VouyApp {
     pub backdrop_idx: usize,
     pub idea_offset: usize,
     pub collapsed: HashSet<String>,
+    pub(crate) collapsed_subthreads: HashSet<String>,
     pub expanded: HashSet<String>,
     pub sessions: HashMap<String, Session>,
     pub active: Option<String>,
@@ -106,6 +107,8 @@ pub struct VouyApp {
     pub(crate) git_branch: Option<String>,
     pub(crate) git_branches: Vec<String>,
     pub(crate) branch_input: Entity<TextInput>,
+    pub(crate) commit_input: Entity<TextInput>,
+    pub(crate) commit_status: Option<String>,
     pub(crate) git_status_msg: Option<String>,
     pub(crate) project_hints: Vec<(String, String)>,
     pub(crate) pending_composer_focus: bool,
@@ -335,6 +338,16 @@ impl VouyApp {
             InputEvent::Submit(text) if !text.trim().is_empty() => this.create_vouy_branch(text.clone(), cx),
             _ => cx.notify(),
         });
+        let commit_input = cx.new(|cx| TextInput::new("Commit message...", cx).translated());
+        let commit_input_sub = cx.subscribe(&commit_input, |this, _, ev: &InputEvent, cx| match ev {
+            InputEvent::Submit(_) => this.commit_workspace_changes(cx),
+            _ => {
+                if this.commit_status.is_some() {
+                    this.commit_status = None;
+                }
+                cx.notify();
+            }
+        });
         let (prefs, mut prefs_subs) = Prefs::new(cx);
         let (ext, ext_subs) = crate::view_extensions::Ext::new(cx);
         prefs_subs.extend(ext_subs);
@@ -376,6 +389,15 @@ impl VouyApp {
         })
         .detach();
         let projects = threads::load();
+        let collapsed: HashSet<String> = crate::db::pref("collapsed_projects")
+            .and_then(|v| v.as_array().cloned())
+            .map(|arr| {
+                arr.into_iter()
+                    .filter_map(|v| v.as_str().map(threads::norm_path))
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         let saved_cwd = crate::db::pref("last_cwd")
             .and_then(|v| v.as_str().map(str::to_string))
             .filter(|p| std::path::Path::new(p).is_dir() && !threads::is_hidden(p));
@@ -399,7 +421,8 @@ impl VouyApp {
             glyph_cache: Default::default(),
             pixel_active: false,
             backdrop_idx: (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as usize).unwrap_or(0)) % 10,
-            collapsed: HashSet::new(),
+            collapsed,
+            collapsed_subthreads: HashSet::new(),
             expanded: HashSet::new(),
             sessions: HashMap::new(),
             active: None,
@@ -417,6 +440,8 @@ impl VouyApp {
             git_branch: None,
             git_branches: vec![],
             branch_input,
+            commit_input,
+            commit_status: None,
             git_status_msg: None,
             project_hints: vec![],
             pending_composer_focus: false,
@@ -520,9 +545,17 @@ impl VouyApp {
                 prefs_subs.push(rename_sub);
                 prefs_subs.push(folio_edit_sub);
                 prefs_subs.push(branch_input_sub);
+                prefs_subs.push(commit_input_sub);
                 prefs_subs
             },
         };
+        if let Some(saved) = crate::db::draft(&app.cwd).filter(|s| !s.is_empty()) {
+            app.drafts.insert(app.cwd.clone(), saved.clone());
+            app.composer_chrome = composer_chrome(&saved);
+            app.restoring = true;
+            app.input.update(cx, |i, cx| i.set_text(saved, cx));
+            app.restoring = false;
+        }
         app.start_draft(cx);
         app.refresh_git(cx);
         std::thread::spawn(crate::tides::ensure_runner);
@@ -1907,6 +1940,7 @@ impl VouyApp {
             self.git_branch = None;
             self.git_branches.clear();
             self.git_status_msg = None;
+            self.commit_status = None;
             self.project_hints.clear();
             self.idea_offset = 0;
         }
@@ -2064,6 +2098,96 @@ impl VouyApp {
         .detach();
     }
 
+    pub(crate) fn persist_collapsed_projects(&self) {
+        let mut list: Vec<String> = self
+            .collapsed
+            .iter()
+            .map(|p| threads::norm_path(p))
+            .filter(|p| !p.is_empty())
+            .collect();
+        list.sort();
+        list.dedup();
+        let _ = crate::db::set_pref("collapsed_projects", json!(list));
+    }
+
+    pub fn commit_workspace_changes(&mut self, cx: &mut Context<Self>) {
+        let cwd = self.active_cwd();
+        let msg = self.commit_input.read(cx).text().trim().to_string();
+        if cwd.is_empty() {
+            return;
+        }
+        if msg.is_empty() {
+            self.commit_status = Some(crate::i18n::tr("Enter a commit message."));
+            cx.notify();
+            return;
+        }
+        self.commit_status = Some(crate::i18n::tr("Committing…"));
+        cx.notify();
+        let target_cwd = cwd.clone();
+        let full_msg = format!("{msg}\n\nCo-authored-by: Vouy <hello@vo.uy>");
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let add = crate::engine::silent_cmd("git")
+                        .args(["-C", &target_cwd, "add", "-A"])
+                        .output()
+                        .map_err(|e| format!("Git error: {e}"))?;
+                    if !add.status.success() {
+                        let err = String::from_utf8_lossy(&add.stderr);
+                        let line = err
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .unwrap_or("Could not stage changes.");
+                        return Err(line.to_string());
+                    }
+                    let commit = crate::engine::silent_cmd("git")
+                        .args(["-C", &target_cwd, "commit", "-m", &full_msg])
+                        .output()
+                        .map_err(|e| format!("Git error: {e}"))?;
+                    if !commit.status.success() {
+                        let stderr = String::from_utf8_lossy(&commit.stderr);
+                        let stdout = String::from_utf8_lossy(&commit.stdout);
+                        let line = stderr
+                            .lines()
+                            .chain(stdout.lines())
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .unwrap_or("Could not commit changes.");
+                        return Err(line.to_string());
+                    }
+                    let stdout = String::from_utf8_lossy(&commit.stdout);
+                    let summary = stdout
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("Committed.")
+                        .to_string();
+                    Ok::<String, String>(summary)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.active_cwd() != cwd {
+                    return;
+                }
+                match res {
+                    Ok(summary) => {
+                        app.commit_input.update(cx, |i, cx| i.clear(cx));
+                        app.commit_status = Some(summary);
+                        app.refresh_git(cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        app.commit_status = Some(err);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn sidebar_width(&mut self) -> Option<f32> {
         let full = 260.;
         match self.sidebar_anim {
@@ -2210,6 +2334,7 @@ impl VouyApp {
             .collect();
         self.projects.retain(|p| crate::threads::norm_path(&p.path) != key);
         self.collapsed.retain(|p| crate::threads::norm_path(p) != key);
+        self.persist_collapsed_projects();
         self.expanded.retain(|p| crate::threads::norm_path(p) != key);
         if !removed_ids.is_empty() {
             if self.hover_thread.as_ref().is_some_and(|id| removed_ids.contains(id)) {

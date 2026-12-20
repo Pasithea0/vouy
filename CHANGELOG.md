@@ -4,6 +4,18 @@ All notable changes to Vouy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.34] - 2026-12-20
+
+### Added
+- **Right-Panel Git Commit UI** (`app/src/app.rs`, `app/src/view_right.rs`): Added a borderless pill commit message input + `Commit` button at the top of the Review tab that stages and commits changes with `Co-authored-by: Vouy <hello@vo.uy>` and displays live status feedback.
+- **Collapsible Sub-Thread Dropdown Toggle** (`app/src/app.rs`, `app/src/view_sidebar.rs`): Added a compact chevron/count toggle (`⌄ N` / `› N`) on parent threads with child sub-threads so sub-tasks expand and collapse cleanly without stealing click navigation.
+- **Persistent Drafts & Folder Collapse State** (`app/src/app.rs`, `app/src/view_sidebar.rs`): Restored unfinished composer drafts from SQLite on app startup and persisted open/closed project folder state (`collapsed_projects`) across restarts.
+
+### Fixed
+- **Windows `MissingLoginShell` Shell Execution Failure (P0)** (`src/core/terminal/shell_resolver.zig`, `src/core/terminal/shell_snapshot.zig`, `src/core/execution/command_runner.zig`): Added native `.powershell` (`powershell.exe -NoLogo -NoProfile -NonInteractive -Command`) support so Windows shell commands no longer fail with `MissingLoginShell`.
+- **Oversized Effort/Reasoning Dropdown** (`app/src/ui/effort_slider.rs`, `app/src/view_chat.rs`): Tightened the model popover width, slider dimensions, and header row into a sleek, compact layout.
+- **Telegram "Set up" Label When Running** (`app/src/view_extensions.rs`): Displayed a green `"Running"` status + `"Manage"` button when the Telegram bot is already active instead of `"Set up"`.
+
 ## [0.1.33] - 2026-12-20
 
 ### Added

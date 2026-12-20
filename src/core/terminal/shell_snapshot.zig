@@ -128,10 +128,12 @@ fn fingerprintFor(kind: shell_resolver.ShellKind, user_dirs: []const ?[]const u8
     const system_files: []const u8 = switch (kind) {
         .zsh => &zsh_system_files,
         .bash => &bash_system_files,
+        .powershell => return result,
     };
     const user_files: []const u8 = switch (kind) {
         .zsh => &zsh_user_files,
         .bash => &bash_user_files,
+        .powershell => return result,
     };
     var sys_iter: packed_words.Iter = .{ .bytes = system_files };
     while (sys_iter.next()) |path| result.add(path);
@@ -925,6 +927,7 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
     if (comptime !command_runner.supports_foreground_session) return .{ .failed = .spawn_failed };
     const kind = shell_resolver.shellKind(request.shell_path) orelse
         return .{ .failed = .unsupported_shell };
+    if (kind == .powershell) return .{ .failed = .unsupported_shell };
     var scratch_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();

@@ -721,11 +721,73 @@ impl VouyApp {
                 )
             });
 
+        let has_commit_msg = !self.commit_input.read(cx).text().trim().is_empty();
+        let commit_bar = (!self.git_changes.is_empty()).then(|| {
+            div()
+                .px(px(12.))
+                .pb(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(32.))
+                        .px(px(12.))
+                        .rounded_full()
+                        .bg(t.field)
+                        .flex()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().child(self.commit_input.clone())),
+                )
+                .child(
+                    div()
+                        .id("rv-commit")
+                        .h(px(32.))
+                        .px(px(14.))
+                        .rounded_full()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_family("Geist")
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .when(has_commit_msg, |d| {
+                            d.bg(t.text)
+                                .text_color(t.canvas)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.88))
+                        })
+                        .when(!has_commit_msg, |d| {
+                            d.bg(t.field)
+                                .text_color(t.faint)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.hover).text_color(t.muted))
+                        })
+                        .child(tr("Commit"))
+                        .on_click(cx.listener(|this, _, _, cx| this.commit_workspace_changes(cx))),
+                )
+        });
+        let commit_status_row = self.commit_status.as_ref().map(|status| {
+            div()
+                .px(px(16.))
+                .pb(px(8.))
+                .font_family("Geist")
+                .text_size(px(11.5))
+                .text_color(t.muted)
+                .truncate()
+                .child(status.clone())
+        });
+
         if files.is_empty() {
             return div()
                 .flex_1()
                 .flex()
                 .flex_col()
+                .children(commit_bar)
+                .children(commit_status_row)
                 .child(progress_row)
                 .child(div().flex_1().flex().items_center().justify_center().px(px(24.)).child(appear("rv-empty", div().text_size(px(12.5)).text_color(t.muted).child(tr("No files edited yet")), 4.)))
                 .into_any_element();
@@ -813,7 +875,16 @@ impl VouyApp {
             );
         }
 
-        div().flex_1().min_h_0().flex().flex_col().child(progress_row).child(div().id("right-files").flex_1().overflow_y_scroll().child(list)).into_any_element()
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .children(commit_bar)
+            .children(commit_status_row)
+            .child(progress_row)
+            .child(div().id("right-files").flex_1().overflow_y_scroll().child(list))
+            .into_any_element()
     }
 
     fn render_files_tab(&self, cwd: &str, cx: &mut Context<Self>) -> AnyElement {

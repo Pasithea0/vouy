@@ -105,7 +105,7 @@ impl EffortSlider {
             choices,
             current: current.into(),
             recommended: None,
-            width: 248.,
+            width: 212.,
             theme,
             on_select: None,
         }
@@ -118,7 +118,7 @@ impl EffortSlider {
     }
 
     pub fn width(mut self, width_px: f32) -> Self {
-        self.width = width_px.max(160.);
+        self.width = width_px.max(140.);
         self
     }
 
@@ -128,8 +128,8 @@ impl EffortSlider {
     }
 }
 
-const THUMB_W: f32 = 16.0;
-const TRACK_H: f32 = 22.0;
+const THUMB_W: f32 = 12.0;
+const TRACK_H: f32 = 16.0;
 const TRACK_PAD: f32 = THUMB_W * 0.5;
 const GLIDE_SECS: f32 = 0.28;
 const BURST_SECS: f32 = 0.72;
@@ -322,7 +322,7 @@ impl RenderOnce for EffortSlider {
             .map(|i| {
                 let x = stop_x(i as f32, count, track_w, TRACK_PAD);
                 let is_rec = rec_idx == Some(i);
-                let h = if is_rec { 10.0 } else { 6.0 };
+                let h = if is_rec { 7.5 } else { 4.5 };
                 let top = (TRACK_H - h) * 0.5;
                 let color = if is_rec { tick_rec } else { tick_normal };
                 div()
@@ -405,9 +405,9 @@ impl RenderOnce for EffortSlider {
                     }
                 }
 
-                // Reference 1.5px square pixel lattice with travelling light pulses
-                let pitch = 3.5_f32;
-                let dot_sz = 1.5_f32;
+                // Reference square pixel lattice with travelling light pulses
+                let pitch = 3.0_f32;
+                let dot_sz = 1.4_f32;
                 let cols = ((w - 4.0) / pitch).floor() as i32;
                 let rows = ((h - 4.0) / pitch).floor() as i32;
                 let left0 = (w - (cols - 1) as f32 * pitch) * 0.5;
@@ -513,13 +513,13 @@ impl RenderOnce for EffortSlider {
             .relative()
             .w(px(track_w))
             .h(px(TRACK_H))
-            .rounded(px(8.))
+            .rounded(px(6.))
             .bg(track_bg)
             .overflow_hidden()
             .cursor_pointer()
             .child(div().absolute().inset_0().child(fx_canvas))
             .children(ticks)
-            // White rounded-rect slider handle (16x22, rounded-md)
+            // Compact white rounded-rect slider handle
             .child(
                 div()
                     .absolute()
@@ -527,7 +527,7 @@ impl RenderOnce for EffortSlider {
                     .top(px(knob_top))
                     .w(px(knob_w))
                     .h(px(knob_h))
-                    .rounded(px(6.))
+                    .rounded(px(4.5))
                     .bg(knob_bg)
                     .when(ultra, |d| {
                         d.border_1().border_color(violet.opacity(0.6))
@@ -636,7 +636,7 @@ impl RenderOnce for EffortSlider {
 
         // Rolling level label (slides up when Smarter, down when Faster)
         let label_el = div()
-            .text_size(px(12.))
+            .text_size(px(11.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if ultra { violet } else { theme.text })
             .child(active_label)
@@ -644,7 +644,7 @@ impl RenderOnce for EffortSlider {
                 SharedString::from(format!("effort-roll-{id}-{roll_gen}")),
                 Animation::new(Duration::from_millis(165)).with_easing(ease_out_quint()),
                 move |el, d| {
-                    let y = (1.0 - d) * 7.0 * roll_dir;
+                    let y = (1.0 - d) * 6.0 * roll_dir;
                     el.mt(px(y)).opacity(0.25 + d * 0.75)
                 },
             );
@@ -653,31 +653,27 @@ impl RenderOnce for EffortSlider {
             .w(px(width))
             .flex()
             .flex_col()
-            .gap(px(5.))
+            .gap(px(4.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .justify_between()
                     .overflow_hidden()
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(theme.muted)
-                            .child("Effort"),
-                    )
-                    .child(label_el),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(11.))
-                    .text_color(theme.muted)
-                    .child("Faster")
-                    .child("Smarter"),
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.muted)
+                                    .child("Effort"),
+                            )
+                            .child(label_el),
+                    ),
             )
             .child(track)
     }

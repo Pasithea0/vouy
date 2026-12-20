@@ -1640,7 +1640,7 @@ impl VouyApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(14.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text).child(tr("Telegram Bot Setup")))
+                    .child(div().text_size(px(14.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text).child(tr(if running { "Telegram Bot" } else { "Telegram Bot Setup" })))
                     .child(div().text_size(px(12.5)).text_color(if running { t.good } else { t.muted }).child(tr(if running { "Running" } else { "Stopped" }))),
             )
             .child(div().text_size(px(12.5)).text_color(t.muted).child(tr("Create a bot with @BotFather, then enter your token and numeric Telegram user ID (from @userinfobot).")))
@@ -1697,17 +1697,34 @@ impl VouyApp {
         let mut out = vec![self.ext_search_bar(cx)];
         if q.is_empty() || "telegram".contains(&q) {
             let tg_running = self.ext.tg_proc.is_some();
+            let tg_action: AnyElement = if tg_running {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().text_size(px(12.5)).text_color(t.good).child(tr("Running")))
+                    .child(
+                        self.ext_text_button("telegram-setup", tr(if self.ext.tg_open { "Hide" } else { "Manage" }), false, cx)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.ext.tg_open = !this.ext.tg_open;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                self.ext_text_button("telegram-setup", tr(if self.ext.tg_open { "Hide" } else { "Set up" }), true, cx)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ext.tg_open = !this.ext.tg_open;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            };
             out.push(
                 self.ext_row(
                     icon("brands/telegram", 18., t.soft).into_any_element(),
                     "Telegram".into(),
                     Some(if tg_running { tr("Bot running in background") } else { tr("Private bot · set up right here") }),
-                    self.ext_text_button("telegram-setup", tr(if self.ext.tg_open { "Hide" } else { "Set up" }), true, cx)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.ext.tg_open = !this.ext.tg_open;
-                            cx.notify();
-                        }))
-                        .into_any_element(),
+                    tg_action,
                     true,
                     cx,
                 )
