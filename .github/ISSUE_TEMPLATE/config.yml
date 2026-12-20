@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability
+    url: https://github.com/mohameodo/vouy/security/advisories/new
+    about: Report security issues privately instead of opening a public issue.
+  - name: Documentation
+    url: https://vo.uy/docs
+    about: Read setup guides, provider docs, and architecture references.
+  - name: Releases
+    url: https://github.com/mohameodo/vouy/releases
+    about: Check the latest Vouy builds for macOS, Windows, and Linux.
