@@ -4,6 +4,19 @@ All notable changes to Vouy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.33] - 2026-12-20
+
+### Added
+- **Nested Sub-Agent Sub-Threads in Sidebar** (`app/src/threads.rs`, `app/src/view_sidebar.rs`): Captured child sub-agent sessions (`parent_id` / `parent`) and rendered clickable indented sub-thread rows under their parent thread with search support and live status indicators.
+- **Multi-Model Sub-Agent Delegation Guidance** (`app/src/engine.rs`): Enabled parent agents to pass per-subagent `model` and `effort` overrides in `subagent` calls (fast/cheap models for research/linting, frontier models for architecture/review).
+
+### Fixed
+- **Global MCP Servers Not Loading in Desktop Chats & Tides (P0)** (`app/src/app.rs`, `app/src/tides.rs`): Sent `"_meta": {"vouy": {"profileMcpServers": true}}` on `session/new` and `session/load` so every MCP installed in `~/.vouy/mcp.json` is actually available to chats and Tides.
+- **MCP OAuth Sign-In & Auth Status UI** (`app/src/view_extensions.rs`): Automatically chained OAuth login after adding HTTP/Connector MCP servers and distinguished `"Connected"` vs `"Sign in required"` states clearly.
+- **Git Worktree Branch Checkout Error** (`app/src/app.rs`): Automatically retried `git checkout` with `--ignore-other-worktrees` when a branch like `main` is already checked out in another worktree.
+- **Task Title Clobbering & Missing Threads** (`app/src/greet.rs`, `app/src/session.rs`, `app/src/app.rs`, `app/src/threads.rs`): Sanitized `session_info_update` titles via `greet::short_title`, prevented overwriting strong titles with weak ones, used `greet::is_weak_title` consistently for post-reply refinement, normalized paths in `insert_thread`, and narrowed internal-prompt filtering so valid `"You are ..."` user threads never disappear.
+- **Windows MCP `npx`/`.cmd` Spawning, Console Flash & Installer Metadata** (`src/mcp/io/process.zig`, `app/src/view_extensions.rs`, `app/src/engine.rs`, `app/installer/vouy.iss`): Wrapped `.cmd`/`.bat`/`npx`/`npm`/`pnpm`/`yarn`/`bunx` via `cmd.exe /d /s /c` with `create_no_window = true` on Windows, replaced raw `Command::new` in `spawn_telegram_process` with `engine::silent_cmd`, preserved user `HOME` and appended `%APPDATA%\npm` to `PATH`, and added `VersionInfo` metadata to `vouy.iss`.
+
 ## [0.1.32] - 2026-12-20
 
 ### Added

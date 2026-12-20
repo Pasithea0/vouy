@@ -407,7 +407,7 @@ pub fn short_title(prompt: &str) -> String {
     }
 }
 
-fn is_weak_title(title: &str) -> bool {
+pub fn is_weak_title(title: &str) -> bool {
     let t = title.trim();
     if t.is_empty()
         || crate::threads::placeholder(t)

@@ -622,7 +622,7 @@ impl VouyApp {
         cx.spawn(async move |this, cx| {
             let res = async {
                 let engine = startup.await?;
-                let v = engine.request("session/new", json!({"cwd": cwd, "mcpServers": []})).await?;
+                let v = engine.request("session/new", json!({"cwd": cwd, "mcpServers": [], "_meta": {"vouy": {"profileMcpServers": true}}})).await?;
                 let sid = v["sessionId"].as_str().filter(|v| !v.is_empty())
                     .ok_or_else(|| "Could not open a new task".to_string())?;
                 let mut config: Vec<_> = v["configOptions"].as_array().into_iter().flatten().map(ConfigOption::parse).collect();
@@ -948,7 +948,7 @@ impl VouyApp {
                 cx.notify();
                 Some(engine)
             }) else { return };
-            let res = engine.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": []})).await;
+            let res = engine.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": [], "_meta": {"vouy": {"profileMcpServers": true}}})).await;
             let mut recovered = if res.is_err() {
                 let session_id = id.clone();
                 cx.background_executor().spawn(async move { crate::session::recover_text(&session_id) }).await
@@ -1098,7 +1098,7 @@ impl VouyApp {
         s.running = true;
         s.started = Some(Instant::now());
         s.turn_user = s.items.len().saturating_sub(1);
-        let needs_title = s.title.as_deref().is_none_or(|t| threads::placeholder(t) || t == crate::i18n::tr("New task") || t == "Quick chat" || t == crate::i18n::tr("Quick chat"));
+        let needs_title = s.title.as_deref().is_none_or(crate::greet::is_weak_title);
         if needs_title {
             s.title = Some(if crate::memory::contains_secret(&text) {
                 crate::i18n::tr("Private task")
@@ -1158,11 +1158,7 @@ impl VouyApp {
                     }
                     s.close_thoughts();
                     let cur_title = s.title.as_deref().unwrap_or_default();
-                    let title_weak = threads::placeholder(cur_title)
-                        || cur_title == crate::i18n::tr("New task")
-                        || cur_title == "Quick chat"
-                        || cur_title == crate::i18n::tr("Quick chat")
-                        || cur_title.chars().count() < 5;
+                    let title_weak = crate::greet::is_weak_title(cur_title) || cur_title.chars().count() < 5;
                     if title_weak {
                         let first_user = s.items.iter().find_map(|i| match i {
                             Item::User { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
@@ -1222,7 +1218,7 @@ impl VouyApp {
                 if let Some(s) = app.sessions.get_mut(&sid)
                     && let Some((text, prompt)) = s.queue.pop_front()
                 {
-                    if s.title.as_deref().is_none_or(|t| threads::placeholder(t) || t == "Quick chat" || t == crate::i18n::tr("Quick chat"))
+                    if s.title.as_deref().is_none_or(crate::greet::is_weak_title)
                         && !crate::memory::contains_secret(&text)
                     {
                         let next_title = crate::greet::smart_title(&text, None);
@@ -1965,9 +1961,18 @@ impl VouyApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    crate::engine::silent_cmd("git")
+                    let out = crate::engine::silent_cmd("git")
                         .args(["-C", &target_cwd, "checkout", &target_branch])
-                        .output()
+                        .output();
+                    if let Ok(ref o) = out
+                        && !o.status.success()
+                        && String::from_utf8_lossy(&o.stderr).contains("already used by worktree")
+                    {
+                        return crate::engine::silent_cmd("git")
+                            .args(["-C", &target_cwd, "checkout", "--ignore-other-worktrees", &target_branch])
+                            .output();
+                    }
+                    out
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -2078,8 +2083,9 @@ impl VouyApp {
     fn insert_thread(&mut self, id: &str, cwd: &str, title: String) {
         crate::threads::remember(cwd);
         let title = if threads::placeholder(&title) { crate::i18n::tr("New task") } else { title };
-        let t = Thread { id: id.into(), title, workspace: cwd.into(), updated: threads::now_ms() };
-        if let Some(p) = self.projects.iter_mut().find(|p| p.path == cwd) {
+        let t = Thread { id: id.into(), title, workspace: cwd.into(), updated: threads::now_ms(), ..Default::default() };
+        let norm_cwd = crate::threads::norm_path(cwd);
+        if let Some(p) = self.projects.iter_mut().find(|p| crate::threads::norm_path(&p.path) == norm_cwd) {
             p.threads.insert(0, t);
         } else {
             let name = threads::display_name(cwd);

@@ -320,7 +320,7 @@ fn run_turn(t: &Tide, session: &mut String) -> Result<(), String> {
                 "clientInfo": {"name": "vouy-tides", "title": "Vouy Tides", "version": env!("CARGO_PKG_VERSION")}
             }),
         )?;
-        let created = rpc.call("session/new", json!({"cwd": t.workspace, "mcpServers": []}))?;
+        let created = rpc.call("session/new", json!({"cwd": t.workspace, "mcpServers": [], "_meta": {"vouy": {"profileMcpServers": true}}}))?;
         let sid = created["sessionId"].as_str().ok_or("no session")?.to_string();
         *session = sid.clone();
         let model = t.model.as_deref().filter(|m| !m.is_empty());

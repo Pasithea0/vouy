@@ -422,7 +422,15 @@ impl Session {
             }
             "session_info_update" => {
                 if let Some(t) = u["title"].as_str().filter(|t| !t.is_empty()) {
-                    if !crate::threads::visible_prompt(t).is_empty() { self.title = Some(crate::threads::visible_prompt(t).into()); }
+                    let visible = crate::threads::visible_prompt(t);
+                    if !visible.is_empty() {
+                        let clean = crate::greet::short_title(visible);
+                        let incoming_weak = crate::greet::is_weak_title(&clean);
+                        let current_strong = self.title.as_deref().is_some_and(|cur| !crate::greet::is_weak_title(cur));
+                        if !clean.is_empty() && !(current_strong && incoming_weak) {
+                            self.title = Some(clean);
+                        }
+                    }
                 }
                 let rec = &u["_meta"]["vouy"]["modelResponseRecovery"];
                 if rec.is_object() {

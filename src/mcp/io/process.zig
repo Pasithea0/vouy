@@ -65,6 +65,28 @@ pub const Spawned = struct {
     token: Token = .{ 0, 0 },
 };
 
+fn needsWindowsCmdShim(program: []const u8) bool {
+    if (program.len == 0) return false;
+    if (program.len >= 4) {
+        const ext = program[program.len - 4 ..];
+        if (std.ascii.eqlIgnoreCase(ext, ".cmd") or std.ascii.eqlIgnoreCase(ext, ".bat")) {
+            return true;
+        }
+    }
+    const base = blk: {
+        var idx = program.len;
+        while (idx > 0) : (idx -= 1) {
+            const c = program[idx - 1];
+            if (c == '\\' or c == '/') break :blk program[idx..];
+        }
+        break :blk program;
+    };
+    inline for (.{ "npx", "npm", "pnpm", "yarn", "bunx" }) |shim| {
+        if (std.ascii.eqlIgnoreCase(base, shim)) return true;
+    }
+    return false;
+}
+
 fn directSpawn(_: ?*anyopaque, io: std.Io, options: std.process.SpawnOptions) std.process.SpawnError!Spawned {
     var opts = options;
     if (comptime @import("builtin").target.os.tag == .windows) opts.create_no_window = true;
@@ -619,9 +641,25 @@ pub const Process = struct {
         std.debug.assert(p.stdin == null);
         const spawner = p.options.spawner;
         helper.start(p.io, spawner);
+        var wrapped_argv: ?[]const []const u8 = null;
+        defer if (wrapped_argv) |w| p.gpa.free(w);
+        const spawn_argv: []const []const u8 = if (comptime is_windows) blk: {
+            if (p.options.argv.len > 0 and needsWindowsCmdShim(p.options.argv[0])) {
+                const buf = try p.gpa.alloc([]const u8, p.options.argv.len + 4);
+                buf[0] = "cmd.exe";
+                buf[1] = "/d";
+                buf[2] = "/s";
+                buf[3] = "/c";
+                @memcpy(buf[4..], p.options.argv);
+                wrapped_argv = buf;
+                break :blk buf;
+            }
+            break :blk p.options.argv;
+        } else p.options.argv;
+
         const stdin = try p.gpa.create(Stdin);
-        const spawned = spawner.spawn(spawner.context, p.io, .{
-            .argv = p.options.argv,
+        var spawn_opts: std.process.SpawnOptions = .{
+            .argv = spawn_argv,
             .environ_map = p.options.environ_map,
             .cwd = if (p.options.cwd) |dir| .{ .path = dir } else .inherit,
             .stdin = .pipe,
@@ -629,7 +667,9 @@ pub const Process = struct {
             .stderr = .pipe,
             // A new process group, led by the server.
             .pgid = own_group,
-        }) catch |err| {
+        };
+        if (comptime is_windows) spawn_opts.create_no_window = true;
+        const spawned = spawner.spawn(spawner.context, p.io, spawn_opts) catch |err| {
             p.gpa.destroy(stdin);
             return err;
         };

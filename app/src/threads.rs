@@ -3,12 +3,15 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Thread {
     pub id: String,
     pub title: String,
     pub workspace: String,
     pub updated: u64,
+    pub parent_id: Option<String>,
+    pub agent_name: Option<String>,
+    pub children: Vec<Thread>,
 }
 
 pub struct Project {
@@ -154,7 +157,13 @@ pub fn set_display_name(path: &str, name: &str) {
 }
 
 pub fn cached() -> Vec<Project> {
-    build(crate::db::cached_threads().into_iter().map(|r| Thread { id: r.id, title: r.title, workspace: r.cwd, updated: r.updated }).collect())
+    build(crate::db::cached_threads().into_iter().map(|r| Thread {
+        id: r.id,
+        title: r.title,
+        workspace: r.cwd,
+        updated: r.updated,
+        ..Default::default()
+    }).collect())
 }
 
 fn append_v2_index_line(index_path: &Path, formatted_line: &str) -> Result<(), String> {
@@ -231,18 +240,25 @@ pub fn load() -> Vec<Project> {
             continue;
         }
         if v["op"] == "opened" { continue; }
-        if v["role"].as_str().is_some_and(|r| r != "root") {
+        let parent_id = v["parent_id"]
+            .as_str()
+            .or_else(|| v["parent"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if v["role"].as_str().is_some_and(|r| r != "root") && parent_id.is_none() {
             continue;
         }
         let title = v["title"].as_str().unwrap_or_default().to_string();
         let workspace = v["workspace"].as_str().unwrap_or_default().to_string();
-        if workspace.replace('\\', "/").contains("/.vouy/internal")
-            || title.starts_with("INSTANT ")
-            || title.starts_with("You are Glide")
-            || title.starts_with("You are ")
-        {
+        if is_internal_thread(&workspace, &title) {
             continue;
         }
+        let agent_name = v["agent_name"]
+            .as_str()
+            .or_else(|| v["agent"].as_str())
+            .or_else(|| v["role"].as_str().filter(|r| *r != "root" && *r != "subagent"))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         rows.insert(
             id.clone(),
             Thread {
@@ -250,13 +266,29 @@ pub fn load() -> Vec<Project> {
                 title,
                 workspace,
                 updated: v["updated"].as_u64().unwrap_or(0),
+                parent_id,
+                agent_name,
+                children: Vec::new(),
             },
         );
     }
     if rows.is_empty() && !has_deletions { return cached(); }
     let all: Vec<Thread> = rows.into_values().collect();
-    let _ = crate::db::replace_threads(all.iter().map(|t| crate::db::ThreadRow { id: t.id.clone(), cwd: t.workspace.clone(), title: t.title.clone(), updated: t.updated }).collect());
+    let _ = crate::db::replace_threads(
+        all.iter()
+            .filter(|t| t.parent_id.is_none())
+            .map(|t| crate::db::ThreadRow { id: t.id.clone(), cwd: t.workspace.clone(), title: t.title.clone(), updated: t.updated })
+            .collect(),
+    );
     build(all)
+}
+
+fn is_internal_thread(workspace: &str, title: &str) -> bool {
+    workspace.replace('\\', "/").contains("/.vouy/internal")
+        || workspace.contains("\\.vouy\\internal")
+        || title.starts_with("INSTANT ")
+        || title.starts_with("You are Glide")
+        || title.starts_with("You are Vouy")
 }
 
 fn timestamp_ms(raw: u64) -> u64 {
@@ -320,12 +352,25 @@ fn recovered_title(id: &str, updated: u64) -> String {
 }
 
 fn build(threads: Vec<Thread>) -> Vec<Project> {
-    let mut by: HashMap<String, (String, Vec<Thread>)> = HashMap::new();
+    let mut roots: Vec<Thread> = Vec::new();
+    let mut children_by_parent: HashMap<String, Vec<Thread>> = HashMap::new();
     for mut t in threads {
         t.updated = timestamp_ms(t.updated);
         t.title = visible_prompt(&t.title).to_owned();
         if placeholder(&t.title) || t.title == crate::i18n::tr("New task") {
             t.title = recovered_title(&t.id, t.updated);
+        }
+        if let Some(pid) = t.parent_id.clone().filter(|p| !p.is_empty()) {
+            children_by_parent.entry(pid).or_default().push(t);
+        } else {
+            roots.push(t);
+        }
+    }
+    let mut by: HashMap<String, (String, Vec<Thread>)> = HashMap::new();
+    for mut t in roots {
+        if let Some(kids) = children_by_parent.remove(&t.id) {
+            t.children.extend(kids);
+            t.children.sort_by(|a, b| b.updated.cmp(&a.updated));
         }
         let key = norm_path(&t.workspace);
         let entry = by.entry(key).or_insert_with(|| (t.workspace.clone(), Vec::new()));
@@ -505,5 +550,50 @@ mod tests {
         assert_eq!(lines[0], r#"{"op":"put","id":"a"}"#);
         assert_eq!(lines[1], r#"{"op":"del","id":"a"}"#);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn internal_filter_only_drops_known_internal_prompts() {
+        assert!(is_internal_thread("/Users/a/.vouy/internal/tmp", "anything"));
+        assert!(is_internal_thread(r"C:\Users\a\.vouy\internal\tmp", "anything"));
+        assert!(is_internal_thread("/repo", "You are Glide, an assistant"));
+        assert!(is_internal_thread("/repo", "You are Vouy, an assistant"));
+        assert!(is_internal_thread("/repo", "INSTANT summary"));
+        assert!(!is_internal_thread("/repo", "You are helping me refactor auth"));
+    }
+
+    #[test]
+    fn build_nests_subagent_children_under_parent() {
+        let parent = Thread {
+            id: "root-1".into(),
+            title: "Build dashboard".into(),
+            workspace: "/tmp/demo-proj".into(),
+            updated: 2_000_000_000_000,
+            ..Default::default()
+        };
+        let child_a = Thread {
+            id: "sub-1".into(),
+            title: "Audit CSS tokens".into(),
+            workspace: "/tmp/demo-proj".into(),
+            updated: 2_000_000_001_000,
+            parent_id: Some("root-1".into()),
+            agent_name: Some("Explorer".into()),
+            children: vec![],
+        };
+        let child_b = Thread {
+            id: "sub-2".into(),
+            title: "Run unit tests".into(),
+            workspace: "/tmp/demo-proj".into(),
+            updated: 2_000_000_002_000,
+            parent_id: Some("root-1".into()),
+            agent_name: Some("Verifier".into()),
+            children: vec![],
+        };
+        let projects = build(vec![parent, child_a, child_b]);
+        let proj = projects.iter().find(|p| p.path == "/tmp/demo-proj").expect("project");
+        assert_eq!(proj.threads.len(), 1);
+        assert_eq!(proj.threads[0].children.len(), 2);
+        assert_eq!(proj.threads[0].children[0].id, "sub-2");
+        assert_eq!(proj.threads[0].children[1].id, "sub-1");
     }
 }

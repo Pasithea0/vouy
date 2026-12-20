@@ -28,7 +28,13 @@ pub struct Server {
     pub source: String,
     pub transport: String,
     pub status: String,
+    pub login: Option<String>,
     pub tools: Option<usize>,
+}
+
+fn server_is_connected(s: &Server) -> bool {
+    s.status == "ready"
+        || (s.status == "idle" && (s.login.as_deref() == Some("saved") || s.tools.is_some()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -122,7 +128,7 @@ fn save_telegram_config(token: &str, owner: &str, models: &str, allow_all: bool,
 
 fn spawn_telegram_process(token: &str, owner: &str, models: &str, allow_all: bool) -> Result<Child, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = crate::engine::silent_cmd(exe);
     cmd.arg("telegram")
         .env("VOUY_TELEGRAM_TOKEN", token)
         .env("VOUY_TELEGRAM_OWNER", owner)
@@ -333,7 +339,8 @@ fn list_servers() -> Vec<Server> {
                     source: s["source"].as_str().unwrap_or("").to_string(),
                     transport: s["transport"].as_str().unwrap_or("").to_string(),
                     status: s["status"].as_str().unwrap_or("").to_string(),
-                    tools: s["tools"].as_array().map(|t| t.len()),
+                    login: s["login"].as_str().map(str::to_string),
+                    tools: s["tools"].as_u64().map(|n| n as usize).or_else(|| s["tools"].as_array().map(|t| t.len())),
                 })
                 .collect()
         })
@@ -1050,6 +1057,33 @@ impl VouyApp {
         .detach();
     }
 
+    fn ext_add_and_login(&mut self, busy: String, server_name: String, args: Vec<String>, cx: &mut Context<Self>) {
+        if self.ext.busy.is_some() {
+            return;
+        }
+        self.ext.busy = Some(busy);
+        self.ext.status = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_executor().spawn(async move { run_cli(args) }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.ext.busy = None;
+                app.last_config.clear();
+                app.ext_refresh(cx);
+                match res {
+                    Ok(_) => {
+                        app.start_mcp_login(server_name, cx);
+                    }
+                    Err(e) => {
+                        app.ext.status = Some((false, e));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn check_server(&mut self, name: String, cx: &mut Context<Self>) {
         if self.ext.busy.is_some() {
             return;
@@ -1160,14 +1194,21 @@ impl VouyApp {
             let res = task.await;
             let _ = this.update(cx, |app, cx| {
                 app.ext.busy = None;
-                app.ext.status = Some(match res {
-                    Ok((name, true)) => (true, crate::tf!("{name} installed — click Connect if authentication is required", name = name)),
-                    Ok((name, false)) => (true, crate::tf!("{name} installed", name = name)),
-                    Err(e) => (false, e),
-                });
                 app.last_config.clear();
                 app.ext_refresh(cx);
-                cx.notify();
+                match res {
+                    Ok((name, true)) => {
+                        app.start_mcp_login(name, cx);
+                    }
+                    Ok((name, false)) => {
+                        app.ext.status = Some((true, crate::tf!("{name} installed", name = name)));
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        app.ext.status = Some((false, e));
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();
@@ -1236,9 +1277,14 @@ impl VouyApp {
         if name.is_empty() {
             name = "mcpserver".into();
         }
+        let is_http = matches!(spec, McpInstallSpec::Http(_));
         let args = mcp_add_args(&name, spec);
         self.ext.quick_install.update(cx, |i, cx| i.clear(cx));
-        self.ext_run(name, args, "Server added", cx);
+        if is_http {
+            self.ext_add_and_login(name.clone(), name, args, cx);
+        } else {
+            self.ext_run(name, args, "Server added", cx);
+        }
     }
 
     fn load_smithery(&mut self, query: String, cx: &mut Context<Self>) {
@@ -1684,26 +1730,38 @@ impl VouyApp {
                 shown += 1;
                 let lead: AnyElement = if c.icon.is_empty() { div().size(px(20.)).flex_none().into_any_element() } else { icon(&format!("brands/{}", c.icon), 20., t.soft).into_any_element() };
                 let sl = slug(c.name);
-                let connected = self.ext.servers.iter().any(|s| s.name == sl);
-                let busy = self.ext.busy.as_deref() == Some(c.name);
-                let action: AnyElement = if connected {
-                    let s2 = sl.clone();
-                    self.ext_text_button(SharedString::from(format!("conn-login-{sl}")), tr("Connect"), true, cx)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.start_mcp_login(s2.clone(), cx);
-                        }))
-                        .into_any_element()
-                } else if busy {
+                let server = self.ext.servers.iter().find(|s| s.name == sl);
+                let busy = self.ext.busy.as_deref() == Some(c.name) || self.ext.busy.as_deref() == Some(sl.as_str());
+                let mut detail: Option<String> = None;
+                let action: AnyElement = if busy {
                     div().text_size(px(12.5)).text_color(t.muted).child(tr("Connecting")).into_any_element()
+                } else if let Some(srv) = server {
+                    if server_is_connected(srv) {
+                        div().text_size(px(12.5)).text_color(t.good).child(tr("Connected")).into_any_element()
+                    } else {
+                        detail = Some(tr("Sign in required"));
+                        let s2 = sl.clone();
+                        self.ext_text_button(SharedString::from(format!("conn-login-{sl}")), tr("Connect"), true, cx)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_mcp_login(s2.clone(), cx);
+                            }))
+                            .into_any_element()
+                    }
                 } else {
                     let (name, url) = (c.name, c.url);
+                    let sl_btn = sl.clone();
                     self.ext_text_button(SharedString::from(format!("conn-{sl}")), tr("Connect"), true, cx)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ext_run(name.to_string(), vec!["mcp".into(), "add".into(), "--global".into(), "--no-login".into(), slug(name), url.into()], "Server added — click Connect to authenticate", cx);
+                            this.ext_add_and_login(
+                                name.to_string(),
+                                sl_btn.clone(),
+                                vec!["mcp".into(), "add".into(), "--global".into(), "--no-login".into(), sl_btn.clone(), url.into()],
+                                cx,
+                            );
                         }))
                         .into_any_element()
                 };
-                grid = grid.child(self.ext_row(lead, c.name.to_string(), None, action, false, cx));
+                grid = grid.child(self.ext_row(lead, c.name.to_string(), detail, action, false, cx));
             }
             out.push(grid.into_any_element());
         }

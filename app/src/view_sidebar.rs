@@ -101,7 +101,17 @@ impl VouyApp {
             let matches: Vec<&threads::Thread> = p
                 .threads
                 .iter()
-                .filter(|th| if query.is_empty() { self.show_archived == self.archived.contains(&th.id) } else { th.title.to_lowercase().contains(&query) || content.is_some_and(|c| c.contains(&th.id)) })
+                .filter(|th| if query.is_empty() {
+                    self.show_archived == self.archived.contains(&th.id)
+                } else {
+                    th.title.to_lowercase().contains(&query)
+                        || content.is_some_and(|c| c.contains(&th.id))
+                        || th.children.iter().any(|ch| {
+                            ch.title.to_lowercase().contains(&query)
+                                || ch.agent_name.as_deref().is_some_and(|n| n.to_lowercase().contains(&query))
+                                || content.is_some_and(|c| c.contains(&ch.id))
+                        })
+                })
                 .collect();
             if !query.is_empty() && matches.is_empty() {
                 continue;
@@ -285,6 +295,61 @@ impl VouyApp {
                         })
                         .on_click(cx.listener(move |this, _, _, cx| this.open(&thread, cx))),
                 ));
+                if !th.children.is_empty() {
+                    for ch in &th.children {
+                        let child_sel = !self.settings_open
+                            && !self.attention_open
+                            && !self.tides.open
+                            && !self.crew.open
+                            && !self.glide.open
+                            && self.active.as_deref() == Some(ch.id.as_str());
+                        let child_running = self.sessions.get(&ch.id).is_some_and(|s| s.running);
+                        let child_thread = ch.clone();
+                        let child_label = match ch.agent_name.as_deref().filter(|n| !n.is_empty()) {
+                            Some(agent) if !ch.title.is_empty() && !ch.title.eq_ignore_ascii_case(agent) => {
+                                format!("{agent} · {}", ch.title)
+                            }
+                            Some(agent) => agent.to_string(),
+                            None => ch.title.clone(),
+                        };
+                        let child_tip = child_label.clone();
+                        list = list.child(FadingRow(
+                            div()
+                                .id(SharedString::from(format!("st-{}", ch.id)))
+                                .h(px(26.))
+                                .pl(px(36.))
+                                .pr(px(10.))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .when(child_sel, |d| d.bg(t.selected))
+                                .when(!child_sel, |d| d.hover(|s| s.bg(t.hover)))
+                                .tooltip(move |_, cx| cx.new(|_| ThreadTitleTooltip(child_tip.clone())).into())
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(11.5))
+                                        .text_color(if child_sel { t.soft } else { t.faint })
+                                        .child("↳"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(if child_sel { t.text } else { t.muted })
+                                        .child(child_label),
+                                )
+                                .when(child_running, |d| {
+                                    d.child(spinner(SharedString::from(format!("sp-{}", ch.id)), 11.5, t.muted))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| this.open(&child_thread, cx))),
+                        ));
+                    }
+                }
             }
             if matches.len() > limit {
                 let path = p.path.clone();

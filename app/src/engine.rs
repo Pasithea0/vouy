@@ -83,11 +83,19 @@ fn environment() -> Vec<(String, String)> {
     }
     #[cfg(windows)]
     {
-        env.push(("HOME".into(), home.to_string_lossy().into_owned()));
+        if std::env::var_os("HOME").is_none() {
+            env.push(("HOME".into(), home.to_string_lossy().into_owned()));
+        }
         let path = std::env::var("PATH").unwrap_or_default();
         let local_bin = home.join(".local").join("bin");
         let prog_bin = dirs::data_local_dir().unwrap_or_else(|| home.clone()).join("Programs").join("vouy").join("bin");
-        env.push(("PATH".into(), format!("{};{};{path}", prog_bin.display(), local_bin.display())));
+        let mut full_path = format!("{};{};{path}", prog_bin.display(), local_bin.display());
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            let npm_bin = PathBuf::from(appdata).join("npm");
+            full_path.push(';');
+            full_path.push_str(&npm_bin.to_string_lossy());
+        }
+        env.push(("PATH".into(), full_path));
     }
     let settings = read_json(dir.join("settings.json"));
     let keys = read_json(dir.join("keys.json"));
@@ -743,4 +751,4 @@ pub const FOLLOWUP_TAG: &str = "[[followups:";
 
 const PERSISTENT_INSTRUCTIONS: &str = " Persistent mode is ON: work autonomously end-to-end without stopping for routine check-ins, diagnose and fix build or test failures yourself, and only stop when the task is verified complete or truly blocked on user input.";
 
-const HOST_INSTRUCTIONS: &str = "Answer directly. For implementation, inspect only relevant files, batch independent reads and edits, then run one focused check. For a standalone static page use plain HTML and CSS unless asked otherwise. Skip scaffolding, dependency installs and planning for trivial work. If the same failure repeats, change approach or report the blocker. Never poll or wait indefinitely on a hanging command or long build: check status once, diagnose stalls or timeouts, and if a long-running task is still running in the background, leave it running and tell the user clearly what is running and where its logs are so you can finish cleanly. Stop when verified. You can spawn up to 50 parallel subagents with the `subagent` tool (and pass `model` per subagent to pick faster or stronger models), or run a team via `team_ask` / `crew_delegate` when parallel work finishes tasks faster. Use the native `tides` tool to create, list, run, pause, or update recurring Tides automations, and the native `attention` tool to read or update the user's My Attention tasks, Markdown pages, and structured databases. For desktop tasks inspect_state before screenshots and batch safe actions. Ask before sensitive or irreversible actions including purchases, deletion, login and sending messages. When asked to notify, remind, or send a message/image/file to the user on Telegram, run `vouy telegram-send '<message>'` (adding `--file <path>` for images or documents). Use concise Markdown.";
+const HOST_INSTRUCTIONS: &str = "Answer directly. For implementation, inspect only relevant files, batch independent reads and edits, then run one focused check. For a standalone static page use plain HTML and CSS unless asked otherwise. Skip scaffolding, dependency installs and planning for trivial work. If the same failure repeats, change approach or report the blocker. Never poll or wait indefinitely on a hanging command or long build: check status once, diagnose stalls or timeouts, and if a long-running task is still running in the background, leave it running and tell the user clearly what is running and where its logs are so you can finish cleanly. Stop when verified. You can spawn up to 50 parallel subagents with the `subagent` tool, or run a team via `team_ask` / `crew_delegate` when parallel work finishes tasks faster. Pass `model` (and `effort`) in `subagent` `action: \"message\"` calls to delegate research/linting to fast/cheap models and architecture/reviews to frontier models. Use the native `tides` tool to create, list, run, pause, or update recurring Tides automations, and the native `attention` tool to read or update the user's My Attention tasks, Markdown pages, and structured databases. For desktop tasks inspect_state before screenshots and batch safe actions. Ask before sensitive or irreversible actions including purchases, deletion, login and sending messages. When asked to notify, remind, or send a message/image/file to the user on Telegram, run `vouy telegram-send '<message>'` (adding `--file <path>` for images or documents). Use concise Markdown.";

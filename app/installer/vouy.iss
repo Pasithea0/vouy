@@ -1,11 +1,14 @@
 #ifndef VERSION
-  #define VERSION "0.1.32"
+  #define VERSION "0.1.33"
 #endif
 
 [Setup]
 AppName=Vouy
 AppVersion={#VERSION}
 AppPublisher=Woozlit
+VersionInfoVersion={#VERSION}
+VersionInfoCompany=Woozlit
+VersionInfoDescription=Vouy Installer
 DefaultDirName={autopf}\Vouy
 DefaultGroupName=Vouy
 DisableProgramGroupPage=yes
