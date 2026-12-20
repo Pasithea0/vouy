@@ -40,6 +40,7 @@ enum ComposerChrome {
     Text,
     Slash(String),
     Mention(String),
+    Dollar(String),
 }
 
 fn composer_chrome(text: &str) -> ComposerChrome {
@@ -48,9 +49,13 @@ fn composer_chrome(text: &str) -> ComposerChrome {
     } else if let Some(query) = text.strip_prefix('/').filter(|q| !q.contains(' ')) {
         ComposerChrome::Slash(query.to_lowercase())
     } else if let Some((before, query)) = text.rsplit_once('@')
-        && (before.is_empty() || before.ends_with(' ')) && !query.contains(' ')
+        && (before.is_empty() || before.ends_with(' ') || before.ends_with('\n')) && !query.contains(' ')
     {
         ComposerChrome::Mention(query.to_lowercase())
+    } else if let Some((before, query)) = text.rsplit_once('$')
+        && (before.is_empty() || before.ends_with(' ') || before.ends_with('\n')) && !query.contains(' ')
+    {
+        ComposerChrome::Dollar(query.to_lowercase())
     } else {
         ComposerChrome::Text
     }
@@ -102,11 +107,13 @@ pub struct VouyApp {
     pub expanded_dirs: HashSet<String>,
     pub dir_cache: HashMap<String, Vec<(String, bool)>>,
     pub viewing_file: Option<(String, String)>,
+    pub(crate) viewing_office: Option<crate::office_preview::OfficeDoc>,
     pub preview_id: Option<i64>,
     pub preview_url: Entity<TextInput>,
     pub answer_input: Entity<TextInput>,
     pub preview_loaded: String,
     pub preview_bounds: Option<gpui::Bounds<gpui::Pixels>>,
+    pub(crate) last_preview_sync: Option<(gpui::Bounds<gpui::Pixels>, std::time::Instant)>,
     pub preview_state: crate::preview::PreviewState,
     pub preview_inspect: bool,
     pub preview_console_open: bool,
@@ -137,6 +144,8 @@ pub struct VouyApp {
     pub err_timer: Option<String>,
     pub awake: Option<std::process::Child>,
     pub scroll: ScrollHandle,
+    pub(crate) smooth_scroll: crate::ui::smooth_scroll::SmoothScroll,
+    pub(crate) sidebar_scroll: crate::ui::smooth_scroll::SmoothScroll,
     pub last_config: Vec<ConfigOption>,
     pub search: Entity<TextInput>,
     pub rename_input: Entity<TextInput>,
@@ -144,12 +153,17 @@ pub struct VouyApp {
     pub shown_turns: std::collections::HashMap<String, usize>,
     pub searching: bool,
     pub settings_open: bool,
+    pub(crate) attention_open: bool,
+    pub(crate) attention: gpui::Entity<crate::view_attention::AttentionState>,
     pub prefs: Prefs,
     pub ext: crate::view_extensions::Ext,
     pub tides: crate::view_tides::Tides,
     pub crew: crate::view_crew::CrewState,
     pub glide: crate::view_glide::GlideState,
     pub dictation: crate::dictation::Dictation,
+    pub composer_tags: Vec<String>,
+    pub popup_index: usize,
+    pub popup_category: usize,
     pub attachments: Vec<String>,
     recent: Vec<String>,
     pub sidebar_anim: Option<(Instant, bool)>,
@@ -258,6 +272,7 @@ impl VouyApp {
                 }
                 if this.composer_chrome != chrome || cfg!(debug_assertions) && std::env::var_os("VOUY_COMPACT_COMPOSER").is_some() {
                     this.composer_chrome = chrome;
+                    this.popup_index = 0;
                     cx.notify();
                 }
             }
@@ -323,9 +338,9 @@ impl VouyApp {
             while let Some((key, msg)) = rx.next().await {
                 let mut batch = vec![(key, msg)];
                 while batch.len() < 64 {
-                    match rx.try_next() {
-                        Ok(Some(next)) => batch.push(next),
-                        _ => break,
+                    match rx.try_recv() {
+                        Ok(next) => batch.push(next),
+                        Err(_) => break,
                     }
                 }
                 if this.update(cx, |app, cx| {
@@ -350,11 +365,17 @@ impl VouyApp {
         })
         .detach();
         let projects = threads::load();
-        let saved_cwd = crate::db::pref("last_cwd").and_then(|v| v.as_str().map(str::to_string)).filter(|p| std::path::Path::new(p).is_dir());
+        let saved_cwd = crate::db::pref("last_cwd")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .filter(|p| std::path::Path::new(p).is_dir() && !threads::is_hidden(p));
         let cwd = saved_cwd
             .or_else(|| threads::last_cwd().filter(|c| projects.iter().any(|p| &p.path == c)))
             .or_else(|| projects.first().map(|p| p.path.clone()))
             .unwrap_or_else(|| dirs::home_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default());
+        let scroll = ScrollHandle::new();
+        let smooth_scroll = crate::ui::smooth_scroll::SmoothScroll::new(scroll.clone());
+        let sidebar_scroll = crate::ui::smooth_scroll::SmoothScroll::new(ScrollHandle::new());
+        let attention = cx.new(|cx| crate::view_attention::AttentionState::new(cx));
         let mut app = Self {
             input,
             projects,
@@ -386,6 +407,7 @@ impl VouyApp {
             expanded_dirs: HashSet::new(),
             dir_cache: HashMap::new(),
             viewing_file: None,
+            viewing_office: None,
             preview_id: None,
             preview_url,
             rename_input,
@@ -394,6 +416,7 @@ impl VouyApp {
             answer_input,
             preview_loaded: String::new(),
             preview_bounds: None,
+            last_preview_sync: None,
             preview_state: Default::default(),
             preview_inspect: false,
             preview_console_open: false,
@@ -423,17 +446,24 @@ impl VouyApp {
             engine_error: crate::crash::unseen().map(|_| crate::i18n::tr("Vouy quit unexpectedly last time. The report is in Settings, About.")),
             err_timer: None,
             awake: None,
-            scroll: ScrollHandle::new(),
+            scroll,
+            smooth_scroll,
+            sidebar_scroll,
             last_config: vec![],
             search,
             searching: false,
             settings_open: false,
+            attention_open: false,
+            attention,
             prefs,
             ext,
             tides,
             crew,
             glide,
             dictation: Default::default(),
+            composer_tags: vec![],
+            popup_index: 0,
+            popup_category: 0,
             attachments: vec![],
             recent: vec![],
             sidebar_anim: None,
@@ -704,11 +734,27 @@ impl VouyApp {
     pub fn place(&self) -> Place {
         if self.settings_open {
             Place::Settings(self.prefs.section)
+        } else if self.attention_open {
+            Place::Attention
         } else if let Some(id) = self.active.clone().filter(|_| !self.is_empty_thread()) {
             Place::Thread(id)
         } else {
             Place::Home
         }
+    }
+
+    pub fn show_attention(&mut self, cx: &mut Context<Self>) {
+        self.remember_place();
+        self.finish_dictation(false, cx);
+        self.menu = None;
+        self.settings_open = false;
+        self.ext.open = false;
+        self.tides.open = false;
+        self.crew.open = false;
+        self.glide.open = false;
+        self.attention_open = true;
+        self.attention.update(cx, |a, cx| a.refresh(cx));
+        cx.notify();
     }
 
     pub fn remember_place(&mut self) {
@@ -730,12 +776,14 @@ impl VouyApp {
         self.nav_lock = true;
         match p {
             Place::Settings(s) => self.show_settings(s, cx),
+            Place::Attention => self.show_attention(cx),
             Place::Home => self.new_thread(cx),
             Place::Thread(id) => {
                 let t = self.projects.iter().flat_map(|p| p.threads.iter()).find(|t| t.id == id).cloned();
                 match t {
                     Some(t) => {
                         self.settings_open = false;
+                        self.attention_open = false;
                         self.open(&t, cx);
                     }
                     None => self.new_thread(cx),
@@ -755,10 +803,11 @@ impl VouyApp {
                 return;
             }
         }
-        if self.settings_open || self.ext.open {
+        if self.settings_open || self.ext.open || self.attention_open {
             self.nav_fwd.push(cur);
             self.settings_open = false;
             self.ext.open = false;
+            self.attention_open = false;
             cx.notify();
         }
     }
@@ -780,6 +829,7 @@ impl VouyApp {
         self.stash_input(cx);
         self.menu = None;
         self.settings_open = false;
+        self.attention_open = false;
         self.tides.open = false;
         self.crew.open = false;
         self.glide.open = false;
@@ -836,12 +886,14 @@ impl VouyApp {
         self.restoring = false;
         self.menu = None;
         self.settings_open = false;
+        self.attention_open = false;
         self.tides.open = false;
         self.crew.open = false;
         self.glide.open = false;
         self.cwd = t.workspace.clone();
         self.active = Some(t.id.clone());
         self.scroll = ScrollHandle::new();
+        self.smooth_scroll = crate::ui::smooth_scroll::SmoothScroll::new(self.scroll.clone());
         self.scroll.scroll_to_bottom();
         if self.sessions.get(&t.id).is_some_and(|s| !s.loaded && !s.running && matches!(s.items.last(), Some(Item::Error(_)))) {
             if let Some(old) = self.sessions.remove(&t.id) { self.owners.remove(&old.engine.key); }
@@ -938,10 +990,27 @@ impl VouyApp {
             return;
         }
         let mut prompt = Vec::new();
+        let active_tags = std::mem::take(&mut self.composer_tags);
+        for tag in &active_tags {
+            let directive = match tag.as_str() {
+                "/sites" => "Mode: /sites — Design, build, live-preview in the built-in Browser Preview, verify visually with zero console errors, and prepare the site for publishing.",
+                "/plan" => "Mode: /plan — First create a clear, concise step-by-step plan (and track it with todo/attention if helpful), then execute each step cleanly and verify.",
+                "/goal" => "Mode: /goal — Work autonomously until the stated goal is completely achieved and verified. Diagnose and fix failures directly without unnecessary stops.",
+                "/forge" => "Mode: /forge — Full SDLC execution: architecture, implementation, tests, edge cases, and verified results.",
+                "/tide" => "Mode: /tide — Use the native `tides` tool to create, inspect, schedule, or run the requested recurring Tide automation.",
+                "/attention" => "Mode: /attention — Use the native `attention` tool to organize tasks, Markdown pages, or structured databases in My Attention.",
+                other if other.starts_with('$') => "",
+                _ => "",
+            };
+            if !directive.is_empty() {
+                prompt.push(json!({"type": "text", "text": directive}));
+            } else if let Some(skill_name) = tag.strip_prefix('$') {
+                prompt.push(json!({"type": "text", "text": format!("Apply skill `{skill_name}` (from ~/.vouy/skills/{skill_name}/SKILL.md if present) to this request.")}));
+            }
+        }
         let lower_text = text.to_lowercase();
         if lower_text.contains("tide") && ["schedule", "create", "set up", "every"].iter().any(|w| lower_text.contains(w)) {
-            let exe = std::env::current_exe().unwrap_or_default();
-            prompt.push(json!({"type":"text","text":format!("For an explicitly requested recurring Vouy Tide use the installed executable {:?} with arguments tides add <prompt> --name <name> --folder <absolute project> --access read --every <interval>. Check tides --help for valid values first. Confirm unclear schedules or permissions. Verify with tides list.",exe)}));
+            prompt.push(json!({"type":"text","text":"Use the native `tides` tool (actions: list, create, run, pause, resume, delete, set_access) to manage recurring Vouy Tides."}));
         }
         if let Some(composio_hint) = composio_chat_hint(&lower_text) {
             prompt.push(json!({"type":"text","text":composio_hint}));
@@ -949,7 +1018,13 @@ impl VouyApp {
         if !text.is_empty() {
             prompt.push(json!({"type": "text", "text": text}));
         }
-        let mut shown = text.clone();
+        let mut shown = if active_tags.is_empty() {
+            text.clone()
+        } else if text.is_empty() {
+            active_tags.join(" ")
+        } else {
+            format!("{} {}", active_tags.join(" "), text)
+        };
         for path in &self.attachments {
             let file = std::path::Path::new(path);
             let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
@@ -1007,15 +1082,19 @@ impl VouyApp {
         s.turn_user = s.items.len().saturating_sub(1);
         let needs_title = s.title.as_deref().is_none_or(|t| threads::placeholder(t) || t == crate::i18n::tr("New task") || t == "Quick chat" || t == crate::i18n::tr("Quick chat"));
         if needs_title {
-            s.title = if crate::memory::contains_secret(&text) {
-                Some(crate::i18n::tr("Private task"))
+            s.title = Some(if crate::memory::contains_secret(&text) {
+                crate::i18n::tr("Private task")
             } else {
-                crate::team::quick_title(&text)
-            };
+                crate::greet::smart_title(&text, None)
+            });
         }
         let engine = s.engine.clone();
         let cwd = s.cwd.clone();
         let title = s.title.clone().unwrap_or_default();
+        let turns = s.items.iter().filter(|i| matches!(i, Item::User { .. })).count().max(1);
+        if needs_title && !title.is_empty() && !threads::placeholder(&title) {
+            let _ = crate::threads::persist_title(&id, &cwd, &title, crate::threads::now_ms(), turns);
+        }
         if was_draft {
             self.insert_thread(&id, &cwd, title.clone());
         } else if needs_title {
@@ -1059,6 +1138,32 @@ impl VouyApp {
                         crate::session::save_turn_secs(&s.id, ord, st.elapsed().as_secs().max(1));
                     }
                     s.close_thoughts();
+                    let cur_title = s.title.as_deref().unwrap_or_default();
+                    let title_weak = threads::placeholder(cur_title)
+                        || cur_title == crate::i18n::tr("New task")
+                        || cur_title == "Quick chat"
+                        || cur_title == crate::i18n::tr("Quick chat")
+                        || cur_title.chars().count() < 5;
+                    if title_weak {
+                        let first_user = s.items.iter().find_map(|i| match i {
+                            Item::User { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
+                            _ => None,
+                        });
+                        let first_reply = s.items.iter().find_map(|i| match i {
+                            Item::Agent { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
+                            _ => None,
+                        });
+                        if let Some(u_text) = first_user
+                            && !crate::memory::contains_secret(u_text)
+                        {
+                            let refined = crate::greet::smart_title(u_text, first_reply);
+                            if !refined.is_empty() && !threads::placeholder(&refined) {
+                                s.title = Some(refined.clone());
+                                let turns = s.items.iter().filter(|i| matches!(i, Item::User { .. })).count().max(1);
+                                let _ = crate::threads::persist_title(&s.id, &s.cwd, &refined, crate::threads::now_ms(), turns);
+                            }
+                        }
+                    }
                     let title = s.title.clone().unwrap_or_else(|| crate::i18n::tr("Task"));
                     if app.active.as_deref() != Some(sid.as_str()) || cx.active_window().is_none() {
                         app.unseen.insert(sid.clone());
@@ -1098,7 +1203,10 @@ impl VouyApp {
                     if s.title.as_deref().is_none_or(|t| threads::placeholder(t) || t == "Quick chat" || t == crate::i18n::tr("Quick chat"))
                         && !crate::memory::contains_secret(&text)
                     {
-                        s.title = crate::team::quick_title(&text);
+                        let next_title = crate::greet::smart_title(&text, None);
+                        s.title = Some(next_title.clone());
+                        let turns = s.items.iter().filter(|i| matches!(i, Item::User { .. })).count().max(1);
+                        let _ = crate::threads::persist_title(&s.id, &s.cwd, &next_title, crate::threads::now_ms(), turns);
                     }
                     s.add_user(text);
                     s.running = true;
@@ -1551,11 +1659,21 @@ impl VouyApp {
         if let Some(id) = self.preview_id {
             crate::preview::sync_frame(id, Some(window), self.preview_bounds, visible);
             if visible {
-                let st = crate::preview::state(id);
-                self.preview_state = st;
-                self.preview_errors = crate::preview::error_count(id);
-                if self.preview_console_open {
-                    self.preview_console = crate::preview::console_logs(id);
+                let now = Instant::now();
+                let same_bounds = self
+                    .last_preview_sync
+                    .as_ref()
+                    .is_some_and(|(prev_b, prev_t)| Some(*prev_b) == self.preview_bounds && now.duration_since(*prev_t) < Duration::from_millis(150));
+                if !same_bounds {
+                    if let Some(b) = self.preview_bounds {
+                        self.last_preview_sync = Some((b, now));
+                    }
+                    let st = crate::preview::state(id);
+                    self.preview_state = st;
+                    self.preview_errors = crate::preview::error_count(id);
+                    if self.preview_console_open {
+                        self.preview_console = crate::preview::console_logs(id);
+                    }
                 }
             }
         }
@@ -1897,12 +2015,24 @@ impl VouyApp {
 
     pub fn delete_thread(&mut self, id: String, cx: &mut Context<Self>) {
         self.menu = None;
+        if self.hover_thread.as_deref() == Some(id.as_str()) {
+            self.hover_thread = None;
+        }
+        crate::threads::delete_thread_row(&id);
+        crate::db::delete_thread(&id);
         if let Err(e) = crate::threads::delete(&id) {
             self.engine_error = Some(e);
         }
         if let Some(s) = self.sessions.remove(&id) {
+            self.owners.remove(&s.engine.key);
             s.engine.notify("session/cancel", json!({"sessionId": s.id}));
         }
+        self.archived.remove(&id);
+        self.unseen.remove(&id);
+        self.inputs.remove(&id);
+        self.shown_turns.remove(&id);
+        self.nav_back.retain(|p| *p != Place::Thread(id.clone()));
+        self.nav_fwd.retain(|p| *p != Place::Thread(id.clone()));
         for p in &mut self.projects {
             p.threads.retain(|t| t.id != id);
         }
@@ -1915,8 +2045,44 @@ impl VouyApp {
 
     pub fn hide_project(&mut self, path: String, cx: &mut Context<Self>) {
         self.menu = None;
+        let key = crate::threads::norm_path(&path);
+        if self.renaming.as_deref().is_some_and(|p| crate::threads::norm_path(p) == key) {
+            self.renaming = None;
+        }
         crate::threads::set_hidden(&path, true);
-        self.projects.retain(|p| p.path != path);
+        crate::threads::forget(&path);
+        let removed_ids: HashSet<String> = self
+            .projects
+            .iter()
+            .filter(|p| crate::threads::norm_path(&p.path) == key)
+            .flat_map(|p| p.threads.iter().map(|t| t.id.clone()))
+            .collect();
+        self.projects.retain(|p| crate::threads::norm_path(&p.path) != key);
+        self.collapsed.retain(|p| crate::threads::norm_path(p) != key);
+        self.expanded.retain(|p| crate::threads::norm_path(p) != key);
+        if !removed_ids.is_empty() {
+            if self.hover_thread.as_ref().is_some_and(|id| removed_ids.contains(id)) {
+                self.hover_thread = None;
+            }
+            for id in &removed_ids {
+                self.unseen.remove(id);
+            }
+        }
+        let active_removed = self.active.as_ref().is_some_and(|id| removed_ids.contains(id));
+        if active_removed || crate::threads::norm_path(&self.cwd) == key {
+            let next_cwd = self
+                .projects
+                .first()
+                .map(|p| p.path.clone())
+                .unwrap_or_else(|| {
+                    dirs::home_dir()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                });
+            self.cwd = next_cwd;
+            self.active = None;
+            self.new_thread(cx);
+        }
         cx.notify();
     }
 
@@ -1976,7 +2142,15 @@ impl VouyApp {
     }
 
     pub fn set_config(&mut self, config_id: String, value: String, cx: &mut Context<Self>) {
-        self.menu = None;
+        let keep_open = self
+            .active
+            .as_ref()
+            .and_then(|id| self.sessions.get(id))
+            .and_then(|s| s.config.iter().find(|c| c.id == config_id))
+            .is_some_and(|c| c.category == "thought_level");
+        if !keep_open {
+            self.menu = None;
+        }
         let Some(s) = self.active.as_ref().and_then(|id| self.sessions.get_mut(id)) else { return };
         let Some(c) = s.config.iter().find(|c| c.id == config_id) else { return };
         if c.category == "model" {
@@ -1984,6 +2158,12 @@ impl VouyApp {
             return;
         }
         let remember = c.category != "thought_level";
+        if c.category == "thought_level" {
+            if let Some(opt) = s.config.iter_mut().find(|c| c.id == config_id) {
+                opt.current = value.clone();
+            }
+            cx.notify();
+        }
         let engine = s.engine.clone();
         let sid = s.id.clone();
         let reply = engine.call("session/set_config_option", json!({"sessionId": sid, "configId": config_id, "value": value}));
@@ -2127,7 +2307,11 @@ impl VouyApp {
                         s.apply(&params["update"]);
                         if s.title.as_deref().is_some_and(threads::placeholder) { s.title = before.clone(); }
                         if s.title != before {
-                            let (id, title) = (s.id.clone(), s.title.clone().unwrap_or_default());
+                            let (id, title, cwd) = (s.id.clone(), s.title.clone().unwrap_or_default(), s.cwd.clone());
+                            let turns = s.items.iter().filter(|i| matches!(i, Item::User { .. })).count().max(1);
+                            if !title.is_empty() && !threads::placeholder(&title) {
+                                let _ = crate::threads::persist_title(&id, &cwd, &title, crate::threads::now_ms(), turns);
+                            }
                             for p in &mut self.projects {
                                 if let Some(t) = p.threads.iter_mut().find(|t| t.id == id) {
                                     t.title = title.clone();
@@ -2418,6 +2602,38 @@ impl VouyApp {
                         engine.respond(id, json!({"content": reply}));
                     })
                     .detach();
+                } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("tides") {
+                    let engine = s.engine.clone();
+                    let input = params["input"].clone();
+                    cx.spawn(async move |this, cx| {
+                        let result = cx.background_executor().spawn(async move {
+                            crate::tides::handle_agent_tool(&input)
+                        }).await;
+                        let _ = this.update(cx, |app, cx| {
+                            if app.tides.open {
+                                app.tides.list = crate::tides::list();
+                                cx.notify();
+                            }
+                        });
+                        let reply = serde_json::to_string(&result).unwrap_or_else(|_| "{}".into());
+                        engine.respond(id, json!({"content": reply}));
+                    })
+                    .detach();
+                } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("attention") {
+                    let engine = s.engine.clone();
+                    let input = params["input"].clone();
+                    cx.spawn(async move |this, cx| {
+                        let result = cx.background_executor().spawn(async move {
+                            crate::attention::handle_agent_tool(&input)
+                        }).await;
+                        let _ = this.update(cx, |app, cx| {
+                            app.attention.update(cx, |a, cx| a.refresh(cx));
+                            cx.notify();
+                        });
+                        let reply = serde_json::to_string(&result).unwrap_or_else(|_| "{}".into());
+                        engine.respond(id, json!({"content": reply}));
+                    })
+                    .detach();
                 } else {
                     s.engine.respond_error(id);
                 }
@@ -2572,6 +2788,7 @@ fn collect_git_changes(cwd: &str) -> Vec<GitChange> {
 pub enum Place {
     Thread(String),
     Home,
+    Attention,
     Settings(crate::view_settings::Section),
 }
 

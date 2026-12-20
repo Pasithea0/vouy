@@ -103,15 +103,44 @@ private final class PreviewHost: NSObject, WKNavigationDelegate, WKScriptMessage
         """
         config.userContentController.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         let wv = WKWebView(frame: .zero, configuration: config)
-        wv.setValue(false, forKey: "drawsBackground")
+        wv.setValue(true, forKey: "drawsBackground")
         wv.wantsLayer = true
-        wv.layer?.cornerRadius = 16
-        wv.layer?.masksToBounds = true
         self.webView = wv
         super.init()
+        applySurfaceStyle(relativeTo: nil)
         config.userContentController.add(self, name: "vouyConsole")
         config.userContentController.add(self, name: "vouyInspect")
         wv.navigationDelegate = self
+    }
+
+    private var lastDarkMode: Bool? = nil
+
+    func applySurfaceStyle(relativeTo parent: NSView?) {
+        let appearance = parent?.effectiveAppearance ?? webView.effectiveAppearance
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        if let layer = webView.layer {
+            if layer.cornerRadius != 12 {
+                layer.cornerRadius = 12
+            }
+            if !layer.masksToBounds {
+                layer.masksToBounds = true
+            }
+            if #available(macOS 10.15, *) {
+                if layer.cornerCurve != .continuous {
+                    layer.cornerCurve = .continuous
+                }
+            }
+        }
+        if lastDarkMode != isDark {
+            lastDarkMode = isDark
+            let bg = isDark
+                ? NSColor(srgbRed: 0.08, green: 0.08, blue: 0.09, alpha: 1.0)
+                : NSColor.white
+            webView.layer?.backgroundColor = bg.cgColor
+            if #available(macOS 12.0, *) {
+                webView.underPageBackgroundColor = bg
+            }
+        }
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -167,6 +196,7 @@ public func vouyPreviewCreate(_ nsViewPtr: UnsafeMutableRawPointer?) -> Int64 {
     let host = PreviewHost()
     host.webView.isHidden = true
     parent.addSubview(host.webView)
+    host.applySurfaceStyle(relativeTo: parent)
     let id = nextID
     nextID += 1
     hosts[id] = host
@@ -196,6 +226,7 @@ public func vouyPreviewSetFrame(
         if wv.superview !== parent {
             parent.addSubview(wv)
         }
+        host.applySurfaceStyle(relativeTo: parent)
         let fy = parent.isFlipped ? y : (Double(parent.bounds.height) - y - h)
         let rect = NSRect(x: x, y: fy, width: w, height: h)
         if wv.frame != rect {

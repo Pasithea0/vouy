@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
-const LATEST: i64 = 5;
+const LATEST: i64 = 6;
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct MemoryRow {
@@ -101,6 +101,7 @@ fn migrate(conn: &Connection, legacy: Option<&Path>) -> rusqlite::Result<()> {
             5 => tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS spaces(id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, config_json TEXT NOT NULL, last_used_ms INTEGER NOT NULL DEFAULT 0);",
             )?,
+            6 => tx.execute_batch(crate::attention::SCHEMA_SQL)?,
             _ => {}
         }
         tx.execute("DELETE FROM schema_version", [])?;
@@ -258,6 +259,14 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_thread(&self, id: &str) -> Result<(), String> {
+        lock(&self.conn)
+            .execute("DELETE FROM threads WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        self.write().threads.retain(|r| r.id != id);
+        Ok(())
+    }
+
     pub fn draft(&self, cwd: &str) -> Option<String> {
         self.read().drafts.get(cwd).cloned()
     }
@@ -410,6 +419,10 @@ pub fn cached_threads() -> Vec<ThreadRow> {
 
 pub fn replace_threads(rows: Vec<ThreadRow>) -> Result<(), String> {
     store().replace_threads(rows)
+}
+
+pub fn delete_thread(id: &str) {
+    let _ = store().delete_thread(id);
 }
 
 pub fn draft(cwd: &str) -> Option<String> {

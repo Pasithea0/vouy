@@ -1463,10 +1463,10 @@ const Waiter = struct {
 };
 
 /// Whether vouy can open a browser here: not over SSH or with
-/// VOUY_NO_OPEN_BROWSER set, and off macOS only with a display.
+/// VOUY_NO_OPEN_BROWSER set, and off macOS/Windows only with a display.
 pub fn canOpenBrowser() bool {
     if (io_mod.getenv("VOUY_NO_OPEN_BROWSER") != null or io_mod.getenv("SSH_CONNECTION") != null) return false;
-    return @import("builtin").target.os.tag == .macos or io_mod.getenv("DISPLAY") != null or io_mod.getenv("WAYLAND_DISPLAY") != null;
+    return @import("builtin").target.os.tag == .macos or @import("builtin").target.os.tag == .windows or io_mod.getenv("DISPLAY") != null or io_mod.getenv("WAYLAND_DISPLAY") != null;
 }
 
 fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {

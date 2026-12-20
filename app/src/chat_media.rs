@@ -1,8 +1,27 @@
-use std::{path::{Path, PathBuf}, sync::Arc};
+use std::{collections::HashSet, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}};
 
 use gpui::{AnyElement, App, IntoElement, RenderImage, RenderOnce, SharedString, Styled, Task, Window, div, prelude::*, px};
 
 use crate::{markdown, theme::Theme};
+
+static FAILED_URLS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn is_failed_url(url: &str) -> bool {
+    FAILED_URLS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .map(|s| s.contains(url))
+        .unwrap_or(false)
+}
+
+fn mark_failed_url(url: String) {
+    if let Ok(mut set) = FAILED_URLS.get_or_init(|| Mutex::new(HashSet::new())).lock() {
+        if set.len() >= 256 {
+            set.clear();
+        }
+        set.insert(url);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind { Image, Video }
@@ -46,25 +65,17 @@ fn classify(url: &str, explicit_image: bool, cwd: &Path) -> Option<(Kind, Source
     Some((kind, source))
 }
 
-pub fn preview(url: &str, label: &str, explicitly_image: bool, cwd: &Path, index: usize, theme: Theme) -> Option<AnyElement> {
+pub fn preview(url: &str, _label: &str, explicitly_image: bool, cwd: &Path, index: usize, theme: Theme) -> Option<AnyElement> {
     use std::hash::{Hash, Hasher};
     let (kind, source) = classify(url, explicitly_image, cwd)?;
-    let label = if !label.is_empty() && label != url && label != "Image" && label != "Video" {
-        label.to_string()
-    } else {
-        match &source {
-            Source::Local(path) => path.file_name()?.to_string_lossy().into_owned(),
-            Source::Remote(_) => if kind == Kind::Image { "Image" } else { "Video" }.into(),
-        }
-    };
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     source.hash(&mut hash);
     let key = SharedString::from(format!("reply-media-{index}-{:x}", hash.finish()));
-    Some(MediaCard { kind, source, label, key, theme }.into_any_element())
+    Some(MediaCard { kind, source, key, theme }.into_any_element())
 }
 
 #[derive(IntoElement)]
-struct MediaCard { kind: Kind, source: Source, label: String, key: SharedString, theme: Theme }
+struct MediaCard { kind: Kind, source: Source, key: SharedString, theme: Theme }
 
 #[derive(Default)]
 struct MediaState {
@@ -75,74 +86,84 @@ struct MediaState {
     video_id: Option<i64>,
 }
 
-fn action(id: &'static str, text: &'static str, theme: Theme) -> gpui::Stateful<gpui::Div> {
-    let blue = markdown::link_color(&theme);
-    div().id(id).px(px(9.)).py(px(4.)).rounded(px(7.)).text_size(px(12.)).text_color(blue)
-        .cursor_pointer().hover(move |s| s.bg(blue.opacity(0.12))).child(text)
-}
-
 impl RenderOnce for MediaCard {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self { kind, source, label, key, theme } = self;
+        let Self { kind, source, key, theme } = self;
+        let auto_source = source.clone();
         let state = window.use_keyed_state(key.clone(), cx, |_, cx| {
             cx.on_release(|state: &mut MediaState, cx| {
                 if let Some(frame) = state.frame.take() { cx.drop_image(frame, None); }
             }).detach();
-            MediaState::default()
+            let mut st = MediaState::default();
+            if kind == Kind::Image
+                && let Source::Remote(ref url) = auto_source
+            {
+                if is_failed_url(url) {
+                    st.error = Some("Image unavailable");
+                } else {
+                    let src = auto_source.clone();
+                    let failed_key = url.clone();
+                    st.task = Some(cx.spawn(async move |weak, cx| {
+                        let frame = cx.background_executor().spawn(async move { fetch_image(src) }).await;
+                        if frame.is_err() {
+                            mark_failed_url(failed_key);
+                        }
+                        let _ = weak.update(cx, |s, cx| {
+                            match frame {
+                                Ok(frame) => s.frame = Some(frame),
+                                Err(error) => s.error = Some(error),
+                            }
+                            s.task = None;
+                            cx.notify();
+                        });
+                    }));
+                }
+            }
+            st
         });
+
         let current = state.read(cx);
         let running = current.task.is_some();
         let frame = current.frame.clone();
         let error = current.error;
         let local_image = match &source { Source::Local(p) if kind == Kind::Image => Some(p.clone()), _ => None };
         let inline_video = cfg!(all(target_os = "linux", not(vouy_preview)));
-        let loader = state.clone();
-        let load_source = source.clone();
-        let stop = state.clone();
-        let mut card = div().id(key).w_full().max_w(px(560.)).rounded(px(12.)).overflow_hidden().bg(theme.code_bg)
-            .child(div().flex().items_center().gap(px(5.)).px(px(9.)).py(px(5.))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(theme.soft).child(label))
-                .when(local_image.is_none() && !running && frame.is_none() && (kind == Kind::Image || inline_video), |row| {
-                    row.child(action("load", if kind == Kind::Video { "Play video" } else { "Load image" }, theme)
-                        .on_click(move |_, win, cx| loader.update(cx, |s, cx| {
-                            if s.task.is_some() { return; }
-                            s.error = None;
-                            match kind {
-                                Kind::Image => {
-                                    let source = load_source.clone();
-                                    s.task = Some(cx.spawn(async move |weak, cx| {
-                                    let frame = cx.background_executor().spawn(async move { fetch_image(source) }).await;
-                                    let _ = weak.update(cx, |s, cx| {
-                                        match frame { Ok(frame) => s.frame = Some(frame), Err(error) => s.error = Some(error) }
-                                        s.task = None;
-                                        cx.notify();
-                                    });
-                                    }));
-                                }
-                                Kind::Video => start_video(s, &load_source, win, cx),
-                            }
-                            cx.notify();
-                        })))
-                })
-                .when(running && kind == Kind::Video, |row| row.child(action("close", "Close player", theme)
-                    .on_click(move |_, window, cx| stop.update(cx, |s, cx| {
-                        s.task = None;
-                        if let Some(frame) = s.frame.take() { cx.drop_image(frame, Some(window)); }
-                        #[cfg(all(target_os = "linux", not(vouy_preview)))]
-                        { s.video_id = None; }
-                        cx.notify();
-                    }))))
-                .child(action("open", "Open externally", theme).on_click(move |_, _, cx| match &source {
-                    Source::Local(path) => crate::config::reveal(path),
-                    Source::Remote(url) => cx.open_url(url),
-                })));
+        let border = theme.line_strong.opacity(0.45);
+        let current_key = key.clone();
+
+        let container = div()
+            .id(key)
+            .w_full()
+            .max_w(px(520.))
+            .rounded(px(12.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(border)
+            .bg(theme.code_bg);
+
         if let Some(path) = local_image {
-            card = card.child(div().w_full().h(px(260.)).child(gpui::img(path).size_full().object_fit(gpui::ObjectFit::Contain)));
-        } else if let Some(frame) = frame {
-            let viewport = div().id("media-viewport").w_full()
+            return container.child(
+                div()
+                    .w_full()
+                    .max_h(px(360.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(gpui::img(path).max_w(px(520.)).max_h(px(360.)).object_fit(gpui::ObjectFit::Contain)),
+            );
+        }
+
+        if let Some(frame) = frame {
+            let viewport = div()
+                .id("media-viewport")
+                .w_full()
                 .when(kind == Kind::Video, |d| d.aspect_ratio(640. / 360.))
-                .when(kind == Kind::Image, |d| d.h(px(260.)))
-                .child(gpui::img(frame).size_full().object_fit(if kind == Kind::Video { gpui::ObjectFit::Fill } else { gpui::ObjectFit::Contain }));
+                .when(kind == Kind::Image, |d| d.max_h(px(360.)).flex().items_center().justify_center())
+                .child(
+                    gpui::img(frame)
+                        .when(kind == Kind::Video, |i| i.size_full().object_fit(gpui::ObjectFit::Fill))
+                        .when(kind == Kind::Image, |i| i.max_w(px(520.)).max_h(px(360.)).object_fit(gpui::ObjectFit::Contain)),
+                );
             #[cfg(all(target_os = "linux", not(vouy_preview)))]
             let viewport = if let Some(id) = current.video_id {
                 let bounds = std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::<gpui::Pixels>::default()));
@@ -156,11 +177,66 @@ impl RenderOnce for MediaCard {
                         if x.is_finite() && y.is_finite() { crate::preview::send_click(id, x * 640., y * 360.); }
                     })
             } else { viewport };
-            card = card.child(viewport);
-        } else if let Some(status) = error.or(running.then_some("Loading preview…")) {
-            card = card.child(div().px(px(12.)).pb(px(9.)).text_size(px(12.)).text_color(theme.muted).child(status));
+            return container.child(viewport);
         }
-        card
+
+        if kind == Kind::Video {
+            let loader = state.clone();
+            let play_source = source.clone();
+            return container.child(
+                div()
+                    .id("video-play-overlay")
+                    .w_full()
+                    .h(px(210.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .on_click(move |_, win, cx| {
+                        if inline_video {
+                            loader.update(cx, |s, cx| {
+                                if s.task.is_some() { return; }
+                                s.error = None;
+                                start_video(s, &play_source, win, cx);
+                                cx.notify();
+                            });
+                        } else {
+                            match &play_source {
+                                Source::Local(path) => crate::config::reveal(path),
+                                Source::Remote(url) => cx.open_url(url),
+                            }
+                        }
+                    })
+                    .child(
+                        div()
+                            .size(px(44.))
+                            .rounded_full()
+                            .bg(theme.canvas.opacity(0.85))
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(16.))
+                            .text_color(theme.text)
+                            .child("▶"),
+                    )
+                    .when_some(error, |d, err| {
+                        d.child(div().text_size(px(11.5)).text_color(theme.muted).child(err))
+                    }),
+            );
+        }
+
+        let status = error.or(running.then_some("Loading image…")).unwrap_or("Image unavailable");
+        div()
+            .id(SharedString::from(format!("{}-status", current_key)))
+            .py(px(4.))
+            .text_size(px(12.))
+            .text_color(theme.muted)
+            .child(status)
     }
 }
 
@@ -176,7 +252,8 @@ fn fetch_image(source: Source) -> Result<Arc<RenderImage>, &'static str> {
         .args(["-q", "--globoff", "-fsSL", "--max-redirs", "4", "--max-time", "20", "--max-filesize", "12582912",
             "--proto", "=http,https", "--proto-redir", "=http,https", "--", &url])
         .output().map_err(|_| "Could not load image")?;
-    if !download.status.success() || download.stdout.len() > MAX_BYTES { return Err("Could not load image (12 MB limit)"); }
+    if !download.status.success() || download.stdout.is_empty() { return Err("Image unavailable"); }
+    if download.stdout.len() > MAX_BYTES { return Err("Image too large (12 MB limit)"); }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(download.stdout)).with_guessed_format().map_err(|_| "Invalid image")?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(4096);

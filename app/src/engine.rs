@@ -260,6 +260,8 @@ impl Engine {
             memory_manage_tool(),
             media_generate_tool(),
             document_create_tool(),
+            tides_tool(),
+            attention_tool(),
         ];
         if crate::config::agent_team_enabled() { tools.push(team_ask_tool()); }
         if crate::config::crew_beta_enabled() { tools.push(crew_delegate_tool()); }
@@ -602,8 +604,68 @@ fn ios_simulator_tool() -> Value {
     })
 }
 
+fn tides_tool() -> Value {
+    json!({
+        "name": "tides",
+        "description": "Manage Vouy's native scheduled Tides automations. Actions: list, create (name, prompt, optional schedule/cwd/access/model), run (id or name), pause (id or name), resume (id or name), delete (id or name), set_access (id or name, access: 'workspace' | 'full' | 'readonly').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "create", "run", "pause", "resume", "delete", "set_access"]},
+                "id": {"type": "string"},
+                "name": {"type": "string"},
+                "prompt": {"type": "string"},
+                "schedule": {"type": "string", "description": "Schedule expression (e.g. 'daily 09:00', 'every 2h', 'weekdays 08:30', or cron)."},
+                "cwd": {"type": "string"},
+                "access": {"type": "string", "enum": ["workspace", "full", "readonly"]},
+                "model": {"type": "string"}
+            },
+            "required": ["action"]
+        }
+    })
+}
+
+fn attention_tool() -> Value {
+    json!({
+        "name": "attention",
+        "description": "Read and update Vouy's native My Attention workspace (tasks, Markdown pages, and structured table/kanban databases). Actions: summary, list_tasks, add_task, update_task, toggle_task, delete_task, list_pages, create_page, update_page, delete_page, list_dbs, create_db, add_row, update_row, delete_row.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "summary",
+                        "list_tasks", "add_task", "update_task", "toggle_task", "delete_task",
+                        "list_pages", "create_page", "update_page", "delete_page",
+                        "list_dbs", "create_db", "add_row", "update_row", "delete_row"
+                    ]
+                },
+                "id": {"type": "integer"},
+                "db_id": {"type": "integer"},
+                "page_id": {"type": "integer"},
+                "parent_id": {"type": "integer"},
+                "title": {"type": "string"},
+                "name": {"type": "string"},
+                "status": {"type": "string"},
+                "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]},
+                "due_date": {"type": "string"},
+                "tags": {"type": "string"},
+                "notes": {"type": "string"},
+                "icon": {"type": "string"},
+                "content_md": {"type": "string"},
+                "pinned": {"type": "boolean"},
+                "view_mode": {"type": "string", "enum": ["table", "board"]},
+                "columns": {"type": "array", "items": {"type": "string"}},
+                "cells": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["action"]
+        }
+    })
+}
+
 pub const FOLLOWUP_TAG: &str = "[[followups:";
 
 const PERSISTENT_INSTRUCTIONS: &str = " Persistent mode is ON: work autonomously end-to-end without stopping for routine check-ins, diagnose and fix build or test failures yourself, and only stop when the task is verified complete or truly blocked on user input.";
 
-const HOST_INSTRUCTIONS: &str = "Answer directly. For implementation, inspect only relevant files, batch independent reads and edits, then run one focused check. For a standalone static page use plain HTML and CSS unless asked otherwise. Skip scaffolding, dependency installs and planning for trivial work. If the same failure repeats, change approach or report the blocker. Never poll or wait indefinitely on a hanging command or long build: check status once, diagnose stalls or timeouts, and if a long-running task is still running in the background, leave it running and tell the user clearly what is running and where its logs are so you can finish cleanly. Stop when verified. You can spawn up to 50 parallel subagents with the `subagent` tool (and pass `model` per subagent to pick faster or stronger models), or run a team via `team_ask` / `crew_delegate` when parallel work finishes tasks faster. For desktop tasks inspect_state before screenshots and batch safe actions. Ask before sensitive or irreversible actions including purchases, deletion, login and sending messages. When asked to notify, remind, or send a message/image/file to the user on Telegram, run `vouy telegram-send '<message>'` (adding `--file <path>` for images or documents). Use concise Markdown.";
+const HOST_INSTRUCTIONS: &str = "Answer directly. For implementation, inspect only relevant files, batch independent reads and edits, then run one focused check. For a standalone static page use plain HTML and CSS unless asked otherwise. Skip scaffolding, dependency installs and planning for trivial work. If the same failure repeats, change approach or report the blocker. Never poll or wait indefinitely on a hanging command or long build: check status once, diagnose stalls or timeouts, and if a long-running task is still running in the background, leave it running and tell the user clearly what is running and where its logs are so you can finish cleanly. Stop when verified. You can spawn up to 50 parallel subagents with the `subagent` tool (and pass `model` per subagent to pick faster or stronger models), or run a team via `team_ask` / `crew_delegate` when parallel work finishes tasks faster. Use the native `tides` tool to create, list, run, pause, or update recurring Tides automations, and the native `attention` tool to read or update the user's My Attention tasks, Markdown pages, and structured databases. For desktop tasks inspect_state before screenshots and batch safe actions. Ask before sensitive or irreversible actions including purchases, deletion, login and sending messages. When asked to notify, remind, or send a message/image/file to the user on Telegram, run `vouy telegram-send '<message>'` (adding `--file <path>` for images or documents). Use concise Markdown.";

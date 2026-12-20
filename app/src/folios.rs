@@ -50,6 +50,11 @@ pub fn ext_for_kind(kind: &str) -> &'static str {
         "html" | "presentation" => "html",
         "mdx" => "mdx",
         "table" | "spreadsheet" => "csv",
+        "xlsx" => "xlsx",
+        "docx" => "docx",
+        "pptx" => "pptx",
+        "pdf" => "pdf",
+        "document" => "md",
         "chart" => "json",
         "diagram" => "mmd",
         "diff" => "diff",
@@ -66,8 +71,10 @@ pub fn kind_badge(kind: &str) -> &'static str {
         "html" => "HTML",
         "chart" => "Chart",
         "table" => "Table",
-        "spreadsheet" => "Sheet",
-        "presentation" => "Slides",
+        "spreadsheet" | "xlsx" => "Sheet",
+        "docx" | "document" => "Word",
+        "pptx" | "presentation" => "Slides",
+        "pdf" => "PDF",
         "diagram" => "Diagram",
         "diff" => "Diff",
         "3d" => "3D",
@@ -76,6 +83,14 @@ pub fn kind_badge(kind: &str) -> &'static str {
         "code" => "Code",
         _ => "Doc",
     }
+}
+
+#[allow(dead_code)]
+pub fn is_office_kind(kind: &str) -> bool {
+    matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "document" | "docx" | "xlsx" | "pptx" | "pdf" | "spreadsheet" | "table"
+    )
 }
 
 pub fn load_all(scope: &str) -> Vec<Folio> {
@@ -156,11 +171,12 @@ pub fn write_sandbox_html(folio: &Folio) -> Result<PathBuf, String> {
             format!("{csp}\n{}", folio.content)
         }
     } else {
+        let safe_title = folio.title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         format!(
             "<!doctype html><html><head><meta charset=\"utf-8\">{csp}<title>{}</title>\
              <style>body{{margin:24px;font-family:system-ui,-apple-system,sans-serif;background:#111216;color:#f4f4f5}}</style>\
              </head><body>{}</body></html>",
-            folio.title, folio.content
+            safe_title, folio.content
         )
     };
     std::fs::write(&path, html).map_err(|e| e.to_string())?;
@@ -200,16 +216,67 @@ pub fn parse_table(content: &str) -> (Vec<String>, Vec<Vec<String>>) {
     }
 
     let delim = if trimmed.lines().next().is_some_and(|l| l.contains('\t')) { '\t' } else { ',' };
-    let mut lines = trimmed.lines().filter(|l| !l.trim().is_empty());
-    let Some(head_line) = lines.next() else { return (vec![], vec![]) };
-    let split = |line: &str| -> Vec<String> {
-        line.split(delim)
-            .map(|cell| cell.trim().trim_matches('"').to_string())
-            .collect()
-    };
-    let headers = split(head_line);
-    let rows = lines.map(split).collect();
+    let parsed = parse_rfc4180_rows(trimmed, delim);
+    let mut iter = parsed.into_iter();
+    let Some(headers) = iter.next() else { return (vec![], vec![]) };
+    let rows = iter.collect();
     (headers, rows)
+}
+
+fn parse_rfc4180_rows(input: &str, delim: char) -> Vec<Vec<String>> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(c);
+            }
+        } else if c == '"' && field.is_empty() {
+            in_quotes = true;
+        } else if c == delim {
+            row.push(field.trim().to_string());
+            field.clear();
+        } else if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            row.push(field.trim().to_string());
+            field.clear();
+            if row.iter().any(|s| !s.is_empty()) {
+                rows.push(std::mem::take(&mut row));
+            } else {
+                row.clear();
+            }
+        } else if c == '\n' {
+            row.push(field.trim().to_string());
+            field.clear();
+            if row.iter().any(|s| !s.is_empty()) {
+                rows.push(std::mem::take(&mut row));
+            } else {
+                row.clear();
+            }
+        } else {
+            field.push(c);
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field.trim().to_string());
+        if row.iter().any(|s| !s.is_empty()) {
+            rows.push(row);
+        }
+    }
+    rows
 }
 
 pub fn parse_chart_series(content: &str) -> Vec<(String, f64)> {
@@ -274,9 +341,10 @@ mod tests {
 
     #[test]
     fn parses_tables_charts_and_slides() {
-        let (h, r) = parse_table("Model,Tokens\nBefore,6500\nAfter,120");
-        assert_eq!(h, vec!["Model", "Tokens"]);
+        let (h, r) = parse_table("Model,Tokens,Note\nBefore,6500,\"High, \"\"raw\"\"\"\nAfter,120,Clean");
+        assert_eq!(h, vec!["Model", "Tokens", "Note"]);
         assert_eq!(r.len(), 2);
+        assert_eq!(r[0], vec!["Before", "6500", "High, \"raw\""]);
 
         let series = parse_chart_series(r#"[{"label":"Before","value":6500},{"label":"After","value":120}]"#);
         assert_eq!(series.len(), 2);

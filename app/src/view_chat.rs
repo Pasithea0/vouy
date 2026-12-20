@@ -320,27 +320,24 @@ fn is_groupable_run(c: &ToolCall) -> bool {
 }
 
 const ARG_COMMANDS: [&str; 1] = ["rename"];
-const APP_COMMANDS: [(&str, &str); 5] = [("new", "Start a new task"), ("settings", "Open settings"), ("skills", "Manage skills"), ("providers", "Connect a provider"), ("shortcuts", "Keyboard shortcuts")];
+const APP_COMMANDS: [(&str, &str, bool); 11] = [
+    ("sites", "Describe the site; Vouy builds, previews, and publishes it", false),
+    ("plan", "Plan the work, then work the plan", false),
+    ("goal", "Keep working until the goal is met", false),
+    ("forge", "Full SDLC, delivered on verified results", true),
+    ("tide", "Create or run a scheduled Tide automation", false),
+    ("attention", "Plan tasks or notes in My Attention", false),
+    ("new", "Start a new task", false),
+    ("settings", "Open settings", false),
+    ("skills", "Manage skills", false),
+    ("providers", "Connect a provider", false),
+    ("shortcuts", "Keyboard shortcuts", false),
+];
 
 const SHOWN_TURNS: usize = 12;
 
 pub(crate) fn above_latest(max: gpui::Pixels, offset: gpui::Pixels) -> bool {
     max > px(0.) && max + offset.min(px(0.)) > px(4.)
-}
-
-fn thought_preview(text: &str) -> Option<String> {
-    text.lines().rev().find_map(|line| {
-        let line = line.trim().trim_matches(['#', '*', '_', '`', '>', ' ']);
-        if line.is_empty() {
-            return None;
-        }
-        let mut chars = line.chars();
-        let mut preview: String = chars.by_ref().take(96).collect();
-        if chars.next().is_some() {
-            preview.push('…');
-        }
-        Some(preview)
-    })
 }
 
 fn transcript_window(items: &[Item], keep: usize) -> (usize, usize) {
@@ -1062,8 +1059,6 @@ impl VouyApp {
             prev_kind = kind;
             bi += 1;
         }
-        let thinking = s.items.iter().any(|i| matches!(i, Item::Thought { done: false, .. }));
-        let last_live = thinking || matches!(s.items.last(), Some(Item::Agent { .. }) | Some(Item::Thought { done: false, .. })) || s.items.last().is_some_and(|i| matches!(i, Item::Tool(c) if c.running()));
         let perm = self.render_permission(cx);
         let active_tool_hint: Option<(String, String)> = s.items.iter().rev().find_map(|it| {
             if let Item::Tool(c) = it && c.running() && c.status != "failed" {
@@ -1072,35 +1067,36 @@ impl VouyApp {
                 None
             }
         });
-        div()
-            .id("transcript")
-            .flex_1()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(WIDTH))
-                    .mx_auto()
-                    .px(px(28.))
-                    .pt(px(24.))
-                    .pb(px(36.))
-                    .flex()
-                    .flex_col()
-                    .children(out)
-                    .when(!s.loaded, |d| d.child(crate::ui::working_indicator("load-task", tr("Opening task"), cx)))
-                    .when(running && perm.is_none(), |d| {
-                        let status = if let Some((k, subj)) = active_tool_hint.as_ref() {
-                            crate::ui::creative_status("Vouy", Some((k.as_str(), subj.as_str())), None, s.items.len())
-                        } else {
-                            tr("Vouy is cooking...")
-                        };
-                        d.child(div().pt(px(12.)).child(crate::ui::working_indicator("work-live", status, cx)))
-                    })
-                    .when_some(s.recovery.clone().filter(|_| running), |d, msg| d.child(crate::ui::appear("recovery", div().pt(px(8.)).flex().items_center().gap(px(8.)).child(icon("alert", 13., t.danger)).child(div().text_size(px(12.5)).text_color(t.danger).child(msg)).child(div().text_size(px(12.5)).text_color(t.faint).child(tr("Press stop to cancel"))), 4.)))
-                    .children(perm.map(|p| div().pt(px(16.)).child(p))),
-            )
-            .into_any_element()
+        self.smooth_scroll.attach(
+            div()
+                .id("transcript")
+                .flex_1()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(WIDTH))
+                        .mx_auto()
+                        .px(px(28.))
+                        .pt(px(24.))
+                        .pb(px(36.))
+                        .flex()
+                        .flex_col()
+                        .children(out)
+                        .when(!s.loaded, |d| d.child(crate::ui::working_indicator("load-task", tr("Opening task"), cx)))
+                        .when(running && perm.is_none(), |d| {
+                            let status = if let Some((k, subj)) = active_tool_hint.as_ref() {
+                                crate::ui::creative_status("Vouy", Some((k.as_str(), subj.as_str())), None, s.items.len())
+                            } else {
+                                tr("Vouy is cooking...")
+                            };
+                            d.child(div().pt(px(12.)).child(crate::ui::working_indicator("work-live", status, cx)))
+                        })
+                        .when_some(s.recovery.clone().filter(|_| running), |d, msg| d.child(crate::ui::appear("recovery", div().pt(px(8.)).flex().items_center().gap(px(8.)).child(icon("alert", 13., t.danger)).child(div().text_size(px(12.5)).text_color(t.danger).child(msg)).child(div().text_size(px(12.5)).text_color(t.faint).child(tr("Press stop to cancel"))), 4.)))
+                        .children(perm.map(|p| div().pt(px(16.)).child(p))),
+                ),
+        )
+        .into_any_element()
     }
 
     pub fn popover(&self, id: &str, items: Vec<AnyElement>, cx: &mut Context<Self>) -> AnyElement {
@@ -1167,7 +1163,6 @@ impl VouyApp {
                         .py(px(6.))
                         .rounded(px(9.))
                         .bg(t.menu)
-                        .shadow_sm()
                         .text_size(px(11.5))
                         .text_color(t.soft)
                         .when(!self.context_pinned, |d| d.invisible())
@@ -1246,91 +1241,31 @@ impl VouyApp {
             left.push(menu_item("mi-providers", tr("Connect more providers…"), false, cx).on_click(cx.listener(|this, _, _, cx| this.show_settings(Section::Providers, cx))).into_any_element());
 
             let slider = effort.map(|eff| {
-                let count = eff.options.len();
-                let current = eff.options.iter().position(|o| o.value == eff.current).unwrap_or(0);
-                let index = self.hover_model.as_ref().and_then(|value| eff.options.iter().position(|o| &o.value == value)).unwrap_or(current);
-                let last = index + 1 == count;
-                let active = &eff.options[index];
-                let nickname = match active.value.as_str() {
-                    "auto" | "default" => "Auto",
-                    "none" | "minimal" | "instant" => "Instant",
-                    "low" => "Spark",
-                    "medium" => "Focus",
-                    "high" => "Deep",
-                    "xhigh" | "extra_high" | "max" => "Galaxy",
-                    "ultra" | "ultracode" => "Ultra",
-                    _ => "Effort",
-                };
-                let width = 264. / count as f32;
-                let offset = width / 2.;
-                let end = width * index as f32;
-                let accent = if last { gpui::hsla(0.716,0.81,if t.is_dark(){0.73}else{0.58},1.) } else {t.text};
-                let still = cx.reduce_motion() || crate::config::reduced_motion_enabled();
-                let rail = div().absolute().left(px(offset)).top(px(12.)).h(px(6.)).rounded_full().bg(accent)
-                    .child(div().absolute().right(px(-8.)).top(px(-5.)).size(px(16.)).rounded_full().bg(accent));
-                let moving: AnyElement = if still {
-                    rail.w(px(end)).into_any_element()
-                } else {
-                    let start = width * current as f32;
-                    rail.with_animation(("effort-slide",index),gpui::Animation::new(std::time::Duration::from_millis(210))
-                        .with_easing(gpui::ease_out_quint()),move |rail,p| rail.w(px(start+(end-start)*p))).into_any_element()
-                };
-                let track = div().relative().flex_none().w(px(264.)).h(px(30.)).flex().items_center()
-                    .child(div().absolute().left(px(offset)).right(px(offset)).top(px(12.)).h(px(6.)).rounded_full().bg(t.selected))
-                    .child(moving)
-                    .when(last && !still, |d| {
-                        let tip=offset+end;
-                        let span=width.min(55.);
-                        let trail=div().absolute().left(px(tip)).top(px(15.))
-                            .with_animation("effort-trail",gpui::Animation::new(std::time::Duration::from_millis(1500)).repeat(),move |d,p|{
-                                d.children((0..22).map(move |i|{
-                                    let x=(i/2) as f32/11.;
-                                    let y=if i%2==0 {1.} else {-1.};
-                                    let pulse=(p*std::f32::consts::TAU-x*5.).cos()*0.5+0.5;
-                                    div().absolute().size(px(2.6)).left(px(-8.-(span-9.)*x)).top(px(y*(5.+pulse*3.)-1.3)).bg(accent.opacity((1.-x)*(0.35+pulse*0.6)))
-                                }))
-                            });
-                        let burst=div().absolute().left(px(tip)).top(px(15.))
-                            .with_animation("effort-burst",gpui::Animation::new(std::time::Duration::from_millis(650)),move|d,p|{
-                                let q=((p-0.2)/0.8).clamp(0.,1.);
-                                d.children((0..14).map(move |i|{
-                                    let a=i as f32*2.39996;
-                                    let radius=7.+(1.-(1.-q).powi(3))*(7.+(i%3) as f32*2.);
-                                    div().absolute().size(px(2.5)).left(px(a.cos()*radius)).top(px(a.sin()*radius)).bg(accent.opacity(1.-q))
-                                }))
-                            });
-                        d.child(trail).when(current!=index, |d| d.child(burst))
-                    })
-                    .children(eff.options.iter().enumerate().map(|(i,o)| {
-                        let value=o.value.clone();
-                        let key=eff.id.clone();
-                        let preview=value.clone();
-                        div().id(("effort-step",i)).w(px(width)).h_full().flex().items_center().justify_center()
-                            .cursor_pointer()
-                            .child(div().size(px(if i==index {4.}else{3.})).rounded_full()
-                                .bg(if i==index{accent}else if i<index{t.menu}else{t.faint}))
-                            .on_hover(cx.listener(move|app,on:&bool,_,cx|{
-                                if *on {app.hover_model=Some(preview.clone());}
-                                else if app.hover_model.as_ref()==Some(&preview){app.hover_model=None;}
-                                cx.notify();
-                            }))
-                            .on_mouse_down(gpui::MouseButton::Left,cx.listener(|app,_,_,cx|{
-                                app.effort_dragging=true;
-                                cx.stop_propagation();
-                            }))
-                            .on_mouse_up(gpui::MouseButton::Left,cx.listener(move |app,_,_,cx|{
-                                if !app.effort_dragging{return;}
-                                app.effort_dragging=false;
-                                app.hover_model=None;
-                                app.set_config(key.clone(),value.clone(),cx);
-                            }))
-                    }));
-                div().px(px(14.)).pt(px(4.)).pb(px(9.)).flex().flex_col().gap(px(1.))
-                    .on_mouse_up_out(gpui::MouseButton::Left,cx.listener(|app,_,_,_|app.effort_dragging=false))
-                    .child(div().flex().items_center().justify_between().text_size(px(12.)).text_color(t.muted)
-                        .child(tr("Reasoning effort"))
-                        .child(div().text_color(t.text).child(if nickname=="Auto" || nickname=="Effort" || nickname.eq_ignore_ascii_case(&active.name) {active.name.clone()} else {format!("{} · {}",nickname,active.name)})))
-                    .child(track)
+                let choices: Vec<(String, String)> = eff
+                    .options
+                    .iter()
+                    .map(|o| (o.value.clone(), o.name.clone()))
+                    .collect();
+                let key = eff.id.clone();
+                let entity = cx.entity().clone();
+                div()
+                    .px(px(12.))
+                    .pt(px(8.))
+                    .pb(px(8.))
+                    .child(
+                        crate::ui::effort_slider::EffortSlider::new(
+                            "model-effort-slider",
+                            choices,
+                            eff.current.clone(),
+                            t,
+                        )
+                        .recommended("medium")
+                        .width(268.)
+                        .on_select(move |val, _, cx| {
+                            let k = key.clone();
+                            entity.update(cx, |app, cx| app.set_config(k, val, cx));
+                        }),
+                    )
             });
             let below = self.is_empty_thread() && !self.crew.open && !self.glide.open && !self.settings_open && !crate::theme::show_task_title();
             let panel = div()
@@ -1479,7 +1414,16 @@ impl VouyApp {
             return;
         }
         self.input.update(cx, |i, cx| i.clear(cx));
+        self.popup_index = 0;
         match name {
+            "sites" | "plan" | "goal" | "forge" | "tide" | "attention" => {
+                let tag = format!("/{name}");
+                if !self.composer_tags.contains(&tag) {
+                    self.composer_tags.push(tag);
+                }
+                window.focus(&gpui::Focusable::focus_handle(self.input.read(cx), cx), cx);
+                cx.notify();
+            }
             "new" => self.new_thread(cx),
             "settings" => self.show_settings(Section::General, cx),
             "skills" => self.show_settings(Section::Skills, cx),
@@ -1489,18 +1433,48 @@ impl VouyApp {
         }
     }
 
-    fn mention_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let t = *Theme::get(cx);
+    fn pick_dollar(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).text().to_string();
-        let at = text.rfind('@')?;
-        if at > 0 && !text[..at].ends_with(' ') {
-            return None;
+        if let Some(idx) = text.rfind('$') {
+            let trimmed = text[..idx].trim_end().to_string();
+            let next = if trimmed.is_empty() { String::new() } else { format!("{trimmed} ") };
+            self.input.update(cx, |i, cx| i.set_text(next, cx));
         }
-        let q = text[at + 1..].to_lowercase();
-        if q.contains(' ') {
-            return None;
+        let tag = format!("${name}");
+        if !self.composer_tags.contains(&tag) {
+            self.composer_tags.push(tag);
         }
-        let mut picks: Vec<(String, bool)> = crate::view_extensions::configured_server_names(self).into_iter().filter(|n| n.to_lowercase().contains(&q)).map(|n| (n, true)).take(4).collect();
+        self.popup_index = 0;
+        window.focus(&gpui::Focusable::focus_handle(self.input.read(cx), cx), cx);
+        cx.notify();
+    }
+
+    fn slash_entries(&self, q: &str) -> Vec<(String, String, bool, bool)> {
+        let engine: Vec<(String, String)> = self.session().map(|s| s.commands.clone()).unwrap_or_default();
+        let mut out: Vec<(String, String, bool, bool)> = vec![];
+        for (n, d, beta) in APP_COMMANDS {
+            if n.to_lowercase().contains(q) || d.to_lowercase().contains(q) {
+                out.push((n.to_string(), tr(d), false, beta));
+            }
+        }
+        for (n, d) in engine {
+            if APP_COMMANDS.iter().any(|(a, _, _)| *a == n) {
+                continue;
+            }
+            if n.to_lowercase().contains(q) || d.to_lowercase().contains(q) {
+                out.push((n, d, true, false));
+            }
+        }
+        out
+    }
+
+    fn mention_entries(&mut self, q: &str) -> Vec<(String, bool)> {
+        let mut picks: Vec<(String, bool)> = crate::view_extensions::configured_server_names(self)
+            .into_iter()
+            .filter(|n| n.to_lowercase().contains(q))
+            .map(|n| (n, true))
+            .take(4)
+            .collect();
         let list = self.mention_list();
         let mut scored: Vec<(usize, &String)> = list
             .iter()
@@ -1509,9 +1483,9 @@ impl VouyApp {
                 let name = lf.trim_end_matches('/').rsplit('/').next().unwrap_or(&lf).to_string();
                 if q.is_empty() {
                     Some((f.matches('/').count() * 10 + f.len(), f))
-                } else if name.starts_with(&q) {
+                } else if name.starts_with(q) {
                     Some((f.len(), f))
-                } else if lf.contains(&q) {
+                } else if lf.contains(q) {
                     Some((1000 + f.len(), f))
                 } else {
                     None
@@ -1520,11 +1494,183 @@ impl VouyApp {
             .collect();
         scored.sort();
         picks.extend(scored.into_iter().take(10).map(|(_, f)| (f.clone(), false)));
+        picks
+    }
+
+    fn dollar_entries(&self, q: &str) -> Vec<(String, String, &'static str)> {
+        let mut out: Vec<(String, String, &'static str)> = vec![];
+        let mut seen = std::collections::HashSet::new();
+        let show_skills = self.popup_category == 0 || self.popup_category == 1;
+        let show_mcp = self.popup_category == 0 || self.popup_category == 2;
+        if show_skills {
+            for s in crate::bundled_skills::catalog() {
+                if seen.insert(s.slug.to_string())
+                    && (q.is_empty()
+                        || s.slug.to_lowercase().contains(q)
+                        || s.description.to_lowercase().contains(q)
+                        || s.category.to_lowercase().contains(q))
+                {
+                    out.push((s.slug.to_string(), s.description.to_string(), "Skill"));
+                }
+            }
+            for s in crate::config::skills() {
+                if seen.insert(s.name.clone())
+                    && (q.is_empty()
+                        || s.name.to_lowercase().contains(q)
+                        || s.description.to_lowercase().contains(q))
+                {
+                    out.push((s.name, s.description, "Skill"));
+                }
+            }
+        }
+        if show_mcp {
+            for m in crate::view_extensions::configured_server_names(self) {
+                if seen.insert(m.clone()) && (q.is_empty() || m.to_lowercase().contains(q)) {
+                    out.push((m, tr("Connected MCP server"), "MCP"));
+                }
+            }
+        }
+        out
+    }
+
+    fn popup_footer(&self, with_categories: bool, t: Theme) -> gpui::Div {
+        let hint = if with_categories {
+            "↑↓ Select   ←→ Categories   Enter / Tab Add   Esc Close"
+        } else {
+            "↑↓ Select   Enter / Tab Add   Esc Close"
+        };
+        div()
+            .mt(px(4.))
+            .pt(px(6.))
+            .pb(px(2.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .text_size(px(11.))
+            .text_color(t.faint)
+            .child(hint)
+    }
+
+    fn handle_composer_popup_key(&mut self, ev: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let key = ev.keystroke.key.as_str();
+        if !matches!(key, "up" | "down" | "left" | "right" | "enter" | "tab" | "escape") {
+            return false;
+        }
+        let text = self.input.read(cx).text().to_string();
+        let mode = if let Some(q) = text.strip_prefix('/').filter(|q| !q.contains(' ')) {
+            Some(('s', q.to_lowercase()))
+        } else if let Some((before, q)) = text.rsplit_once('@')
+            && (before.is_empty() || before.ends_with(' ') || before.ends_with('\n'))
+            && !q.contains(' ')
+        {
+            Some(('m', q.to_lowercase()))
+        } else if let Some((before, q)) = text.rsplit_once('$')
+            && (before.is_empty() || before.ends_with(' ') || before.ends_with('\n'))
+            && !q.contains(' ')
+        {
+            Some(('d', q.to_lowercase()))
+        } else {
+            None
+        };
+        let Some((kind, q)) = mode else {
+            return false;
+        };
+
+        let count = match kind {
+            's' => self.slash_entries(&q).len(),
+            'm' => self.mention_entries(&q).len(),
+            'd' => self.dollar_entries(&q).len(),
+            _ => 0,
+        };
+        if count == 0 && !(kind == 'd' && matches!(key, "left" | "right" | "escape")) {
+            return false;
+        }
+
+        match key {
+            "escape" => {
+                let trigger = match kind {
+                    's' => '/',
+                    'm' => '@',
+                    _ => '$',
+                };
+                if let Some(idx) = text.rfind(trigger) {
+                    let next = text[..idx].to_string();
+                    self.input.update(cx, |i, cx| i.set_text(next, cx));
+                }
+                self.popup_index = 0;
+                cx.notify();
+                true
+            }
+            "up" if count > 0 => {
+                self.popup_index = if self.popup_index == 0 { count - 1 } else { self.popup_index - 1 };
+                cx.notify();
+                true
+            }
+            "down" if count > 0 => {
+                self.popup_index = (self.popup_index + 1) % count;
+                cx.notify();
+                true
+            }
+            "left" if kind == 'd' => {
+                self.popup_category = if self.popup_category == 0 { 2 } else { self.popup_category - 1 };
+                self.popup_index = 0;
+                cx.notify();
+                true
+            }
+            "right" if kind == 'd' => {
+                self.popup_category = (self.popup_category + 1) % 3;
+                self.popup_index = 0;
+                cx.notify();
+                true
+            }
+            "tab" | "enter" if count > 0 => {
+                let idx = self.popup_index.min(count - 1);
+                match kind {
+                    's' => {
+                        let list = self.slash_entries(&q);
+                        if let Some((name, _, is_engine, _)) = list.get(idx) {
+                            self.run_command(name, *is_engine, window, cx);
+                        }
+                    }
+                    'm' => {
+                        let list = self.mention_entries(&q);
+                        if let Some((pick, _)) = list.get(idx) {
+                            self.pick_mention(pick.clone(), window, cx);
+                        }
+                    }
+                    'd' => {
+                        let list = self.dollar_entries(&q);
+                        if let Some((name, _, _)) = list.get(idx) {
+                            self.pick_dollar(name.clone(), window, cx);
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn mention_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = *Theme::get(cx);
+        let text = self.input.read(cx).text().to_string();
+        let at = text.rfind('@')?;
+        if at > 0 && !text[..at].ends_with(' ') && !text[..at].ends_with('\n') {
+            return None;
+        }
+        let q = text[at + 1..].to_lowercase();
+        if q.contains(' ') {
+            return None;
+        }
+        let picks = self.mention_entries(&q);
         if picks.is_empty() {
             return None;
         }
+        let sel_idx = self.popup_index.min(picks.len() - 1);
         let rows = picks.into_iter().enumerate().map(|(i, (name, server))| {
             let pick = name.clone();
+            let active = i == sel_idx;
             let (ic, label, dim) = if server {
                 ("plug", name.clone(), String::new())
             } else {
@@ -1537,15 +1683,16 @@ impl VouyApp {
             };
             div()
                 .id(SharedString::from(format!("mention-{i}")))
-                .h(px(30.))
+                .h(px(32.))
                 .px(px(10.))
                 .flex()
                 .items_center()
                 .gap(px(9.))
                 .rounded(px(8.))
                 .cursor_pointer()
+                .when(active, |d| d.bg(t.selected))
                 .hover(|s| s.bg(t.hover))
-                .child(icon(ic, 13., t.muted))
+                .child(icon(ic, 13., if active { t.text } else { t.muted }))
                 .child(div().flex_none().text_size(px(12.5)).text_color(t.text).child(label))
                 .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.faint).child(dim))
                 .on_click(cx.listener(move |this, _, window, cx| this.pick_mention(pick.clone(), window, cx)))
@@ -1554,7 +1701,124 @@ impl VouyApp {
         Some(
             deferred(anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(crate::ui::appear(
                 "mention-in",
-                div().id("mention").mb(px(8.)).w(px(420.)).max_h(px(340.)).overflow_y_scroll().p(px(5.)).rounded(px(14.)).bg(t.menu).shadow_sm().occlude().children(rows),
+                div()
+                    .id("mention")
+                    .mb(px(8.))
+                    .w(px(440.))
+                    .p(px(5.))
+                    .rounded(px(14.))
+                    .bg(t.menu)
+                    .occlude()
+                    .child(div().id("mention-list").max_h(px(280.)).overflow_y_scroll().children(rows))
+                    .child(self.popup_footer(false, t)),
+                8.,
+            )))
+            .priority(1)
+            .into_any_element(),
+        )
+    }
+
+    fn dollar_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = *Theme::get(cx);
+        let text = self.input.read(cx).text().to_string();
+        let pos = text.rfind('$')?;
+        if pos > 0 && !text[..pos].ends_with(' ') && !text[..pos].ends_with('\n') {
+            return None;
+        }
+        let q = text[pos + 1..].to_lowercase();
+        if q.contains(' ') {
+            return None;
+        }
+        let entries = self.dollar_entries(&q);
+        let sel_idx = self.popup_index.min(entries.len().saturating_sub(1));
+        let tabs = [("All", 0usize), ("Skills", 1), ("MCP", 2)];
+        let header = div()
+            .px(px(6.))
+            .pt(px(2.))
+            .pb(px(6.))
+            .mb(px(2.))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .children(tabs.into_iter().map(|(label, idx)| {
+                let on = self.popup_category == idx;
+                div()
+                    .id(("dollar-cat", idx))
+                    .h(px(24.))
+                    .px(px(9.))
+                    .rounded(px(7.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .when(on, |d| d.bg(t.selected).text_color(t.text).font_weight(gpui::FontWeight::MEDIUM))
+                    .when(!on, |d| d.text_color(t.muted).hover(|s| s.bg(t.hover).text_color(t.text)))
+                    .child(tr(label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.popup_category = idx;
+                        this.popup_index = 0;
+                        cx.notify();
+                    }))
+            }));
+
+        let list_el: AnyElement = if entries.is_empty() {
+            div()
+                .px(px(12.))
+                .py(px(14.))
+                .text_size(px(12.5))
+                .text_color(t.faint)
+                .child(tr("No matching skills or MCP servers"))
+                .into_any_element()
+        } else {
+            let rows = entries.into_iter().enumerate().map(|(i, (name, desc, kind))| {
+                let active = i == sel_idx;
+                let pick = name.clone();
+                let ic = if kind == "MCP" { "plug" } else { "bolt" };
+                div()
+                    .id(SharedString::from(format!("dollar-{i}")))
+                    .h(px(34.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(t.selected))
+                    .hover(|s| s.bg(t.hover))
+                    .child(icon(ic, 13.5, if active { t.accent } else { t.muted }))
+                    .child(div().flex_none().max_w(px(155.)).truncate().font_family("Geist Mono").text_size(px(12.5)).text_color(t.text).child(format!("${name}")))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.muted).child(desc))
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .bg(t.hover)
+                            .text_size(px(10.5))
+                            .text_color(t.faint)
+                            .child(kind),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| this.pick_dollar(pick.clone(), window, cx)))
+                    .into_any_element()
+            });
+            div().id("dollar-list").max_h(px(260.)).overflow_y_scroll().children(rows).into_any_element()
+        };
+
+        Some(
+            deferred(anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(crate::ui::appear(
+                "dollar-in",
+                div()
+                    .id("dollar")
+                    .mb(px(8.))
+                    .w(px(460.))
+                    .p(px(5.))
+                    .rounded(px(14.))
+                    .bg(t.menu)
+                    .occlude()
+                    .child(header)
+                    .child(list_el)
+                    .child(self.popup_footer(true, t)),
                 8.,
             )))
             .priority(1)
@@ -1570,44 +1834,56 @@ impl VouyApp {
             return None;
         }
         let q = q.to_lowercase();
-        let engine: Vec<(String, String)> = self.session().map(|s| s.commands.clone()).unwrap_or_default();
-        let mut rows: Vec<AnyElement> = vec![];
-        let add = |name: String, desc: String, is_engine: bool, rows: &mut Vec<AnyElement>, cx: &mut Context<Self>| {
-            if !name.to_lowercase().contains(&q) {
-                return;
-            }
-            let n = name.clone();
-            rows.push(
+        let entries = self.slash_entries(&q);
+        if entries.is_empty() {
+            return None;
+        }
+        let sel_idx = self.popup_index.min(entries.len() - 1);
+        let rows: Vec<AnyElement> = entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, desc, is_engine, beta))| {
+                let n = name.clone();
+                let active = i == sel_idx;
                 div()
                     .id(SharedString::from(format!("slash-{name}-{is_engine}")))
-                    .h(px(32.))
+                    .h(px(34.))
                     .px(px(10.))
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .rounded(px(8.))
                     .cursor_pointer()
+                    .when(active, |d| d.bg(t.selected))
                     .hover(|s| s.bg(t.hover))
-                    .child(div().w(px(110.)).flex_none().truncate().font_family("Geist Mono").text_size(px(12.5)).text_color(t.text).child(format!("/{name}")))
+                    .child(
+                        div()
+                            .w(px(116.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().truncate().font_family("Geist Mono").text_size(px(12.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(format!("/{name}")))
+                            .when(beta, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(5.))
+                                        .bg(t.accent.opacity(0.14))
+                                        .text_size(px(10.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(t.accent)
+                                        .child("Beta"),
+                                )
+                            }),
+                    )
                     .child(div().flex_1().truncate().text_size(px(12.5)).text_color(t.muted).child(desc))
                     .on_click(cx.listener(move |this, _, window, cx| this.run_command(&n, is_engine, window, cx)))
-                    .into_any_element(),
-            );
-        };
-        for (n, d) in engine {
-            if APP_COMMANDS.iter().any(|(a, _)| *a == n) {
-                continue;
-            }
-            add(n, d, true, &mut rows, cx);
-        }
-        for (n, d) in APP_COMMANDS {
-            add(n.into(), tr(d), false, &mut rows, cx);
-        }
-        if rows.is_empty() {
-            return None;
-        }
-        let mut items: Vec<AnyElement> = vec![];
-        items.extend(rows);
+                    .into_any_element()
+            })
+            .collect();
         Some(
             deferred(
                 anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(crate::ui::appear(
@@ -1615,15 +1891,13 @@ impl VouyApp {
                     div()
                         .id("slash")
                         .mb(px(8.))
-                        .w(px(420.))
-                        .max_h(px(340.))
-                        .overflow_y_scroll()
+                        .w(px(460.))
                         .p(px(5.))
                         .rounded(px(14.))
                         .bg(t.menu)
-                        .shadow_sm()
                         .occlude()
-                        .children(items),
+                        .child(div().id("slash-list").max_h(px(280.)).overflow_y_scroll().children(rows))
+                        .child(self.popup_footer(false, t)),
                     8.,
                 )),
             )
@@ -1780,9 +2054,51 @@ impl VouyApp {
         let has_attachments = !self.attachments.is_empty();
         let running = self.session().is_some_and(|s| s.running);
         let send_on = !empty || has_attachments || running;
+        let has_tags = !self.composer_tags.is_empty();
         let compact = crate::config::compact_composer()
-            && !has_attachments && self.input.read(cx).fits_compact_row();
-        let slash = self.slash_menu(cx).or_else(|| self.mention_menu(cx));
+            && !has_attachments && !has_tags && self.input.read(cx).fits_compact_row();
+        let slash = self.slash_menu(cx).or_else(|| self.mention_menu(cx)).or_else(|| self.dollar_menu(cx));
+        let tag_pills: Vec<AnyElement> = self
+            .composer_tags
+            .iter()
+            .enumerate()
+            .map(|(i, tag)| {
+                let tag_rm = tag.clone();
+                let is_skill = tag.starts_with('$');
+                div()
+                    .id(("ctag", i))
+                    .h(px(24.))
+                    .pl(px(8.))
+                    .pr(px(5.))
+                    .rounded_full()
+                    .bg(if is_skill { t.hover } else { t.accent.opacity(0.13) })
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .font_family("Geist Mono")
+                    .text_size(px(11.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if is_skill { t.text } else { t.accent })
+                    .child(tag.clone())
+                    .child(
+                        div()
+                            .id(("rm-ctag", i))
+                            .size(px(15.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.hover))
+                            .child(icon("close", 9., if is_skill { t.muted } else { t.accent }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.composer_tags.retain(|x| x != &tag_rm);
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect();
         let progress = self.render_progress(cx);
         let is_img = |p: &str| {
             std::path::Path::new(p)
@@ -1928,6 +2244,11 @@ impl VouyApp {
             .when(!self.dictation.active, |d| d.child(
                 div()
                     .id("composer")
+                    .capture_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                        if this.handle_composer_popup_key(ev, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
                     .relative()
                     .w_full()
                     .flex()
@@ -1940,6 +2261,7 @@ impl VouyApp {
                     .rounded(px(24.))
                     .bg(t.composer)
                     .children(slash)
+                    .when(!tag_pills.is_empty(), |d| d.child(div().flex().items_center().flex_wrap().gap(px(6.)).children(tag_pills)))
                     .when(!files.is_empty(), |d| d.child(div().flex().items_center().flex_wrap().gap(px(8.)).children(files)))
                     .when(!compact, |d| d.child(div().w_full().min_w_0().pr(px(6.)).min_h(px(22.)).child(self.input.clone())))
                     .child(
@@ -2282,15 +2604,16 @@ impl VouyApp {
 impl Render for VouyApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *Theme::get(cx);
-        if self.dictation.active && (self.settings_open || self.crew.open || self.tides.open || self.glide.open || self.onboarding.is_some()) {
+        if self.dictation.active && (self.settings_open || self.attention_open || self.crew.open || self.tides.open || self.glide.open || self.onboarding.is_some()) {
             self.finish_dictation(false, cx);
         }
         self.pixel_active = window.is_window_active() && !cx.reduce_motion() && !crate::config::reduced_motion_enabled()
-            && self.onboarding.is_none() && !self.settings_open && !self.tides.open && !self.crew.open && !self.glide.open
+            && self.onboarding.is_none() && !self.settings_open && !self.attention_open && !self.tides.open && !self.crew.open && !self.glide.open
             && self.menu.is_none() && self.is_empty_thread() && crate::theme::dither_backdrop() && crate::theme::idle_pixel();
         if self.pixel_active { window.request_animation_frame(); }
         let preview_visible = self.onboarding.is_none()
             && !self.settings_open
+            && !self.attention_open
             && self.right_panel
             && self.right_tab == crate::app::RightTab::Browser
             && !self.preview_loaded.is_empty()
@@ -2313,6 +2636,8 @@ impl Render for VouyApp {
         let err = self.engine_error.clone();
         let main: AnyElement = if self.settings_open {
             self.render_settings(cx)
+        } else if self.attention_open {
+            self.attention.clone().into_any_element()
         } else if self.tides.open {
             self.render_tides(cx)
         } else if self.crew.open {
@@ -2451,12 +2776,12 @@ impl Render for VouyApp {
                         d.child(gpui::img(path).absolute().top_0().left_0().size_full().object_fit(gpui::ObjectFit::Cover).when(framed, |img| img.rounded_l(left).rounded_r(right)))
                             .child(div().absolute().top_0().left_0().size_full().bg(veil).when(framed, |d| d.rounded_l(left).rounded_r(right)))
                     })
-                    .when(empty && !self.settings_open && !self.tides.open && !self.crew.open && !self.glide.open && crate::theme::dither_backdrop(), |d| {
+                    .when(empty && !self.settings_open && !self.attention_open && !self.tides.open && !self.crew.open && !self.glide.open && crate::theme::dither_backdrop(), |d| {
                         d.child(self.render_dither_backdrop(win_w - width.unwrap_or_default() - right_width.unwrap_or_default(), window.viewport_size().height.into(), (left,right), cx))
                     })
                     .child(self.render_topbar(cx))
                     .child(main)
-                    .when(!empty && !self.settings_open && !self.tides.open && !self.crew.open && !self.glide.open, |d| {
+                    .when(!empty && !self.settings_open && !self.attention_open && !self.tides.open && !self.crew.open && !self.glide.open, |d| {
                         d.child(
                             div()
                                 .w_full()
@@ -2492,7 +2817,6 @@ impl Render for VouyApp {
                                 .gap(px(8.))
                                 .rounded(px(12.))
                                 .bg(t.menu)
-                                .shadow_sm()
                                 .cursor_pointer()
                                 .text_size(px(12.5))
                                 .text_color(t.soft)
@@ -2552,7 +2876,6 @@ impl VouyApp {
                     .p(px(20.))
                     .rounded(px(18.))
                     .bg(t.menu)
-                    .shadow_sm()
                     .occlude()
                     .flex()
                     .flex_col()
@@ -2615,8 +2938,46 @@ mod followup_tests {
     }
 }
 
+fn inferred_efforts_for_model(id: &str) -> Option<Vec<(String, String)>> {
+    let low = id.to_ascii_lowercase();
+    let reasoning = [
+        "deepseek-reasoner",
+        "deepseek-r1",
+        "deepseek-chat",
+        "claude-3-7",
+        "claude-3.7",
+        "claude-sonnet-4",
+        "claude-opus-4",
+        "claude-4",
+        "claude-",
+        "o1",
+        "o3",
+        "o4",
+        "gpt-5",
+        "gemini-2.5",
+        "gemini-3",
+        "grok-3",
+        "qwq",
+        "kimi",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle));
+    if reasoning {
+        Some(crate::ui::effort_slider::standard_choices())
+    } else {
+        None
+    }
+}
+
 fn merged_models(options: &[crate::session::Choice], live: &crate::model_catalog::Live, current: &str) -> Vec<crate::session::Choice> {
     let prov_of = |v: &str| v.split_once('/').map(|x| x.0.to_string()).unwrap_or_default();
+    let effort_lookup = |full_value: &str, id: &str| -> Option<Vec<(String, String)>> {
+        options
+            .iter()
+            .find(|o| o.value == full_value)
+            .and_then(|o| o.efforts.clone())
+            .or_else(|| inferred_efforts_for_model(id))
+    };
     let mut out: Vec<crate::session::Choice> = vec![];
     let mut seen_prov: Vec<String> = vec![];
     for c in options {
@@ -2635,7 +2996,11 @@ fn merged_models(options: &[crate::session::Choice], live: &crate::model_catalog
             if let Some(cur) = cur_id.filter(|c| !ids.contains(c)) {
                 ids.insert(0, cur);
             }
-            out.extend(ids.into_iter().map(|id| crate::session::Choice { value: format!("{prov}/{id}"), name: id, group: group.clone(), efforts: None }));
+            out.extend(ids.into_iter().map(|id| {
+                let value = format!("{prov}/{id}");
+                let efforts = effort_lookup(&value, &id);
+                crate::session::Choice { value, name: id, group: group.clone(), efforts }
+            }));
             continue;
         }
         out.push(c.clone());
@@ -2643,7 +3008,11 @@ fn merged_models(options: &[crate::session::Choice], live: &crate::model_catalog
     let mut extra: Vec<(&String, &Vec<String>)> = live.models.iter().filter(|(p, _)| !seen_prov.contains(p) && !options.iter().any(|c| prov_of(&c.value) == **p)).collect();
     extra.sort_by(|a, b| a.0.cmp(b.0));
     for (prov, ids) in extra {
-        out.extend(ids.iter().map(|id| crate::session::Choice { value: format!("{prov}/{id}"), name: id.clone(), group: Some(prov.clone()), efforts: None }));
+        out.extend(ids.iter().map(|id| {
+            let value = format!("{prov}/{id}");
+            let efforts = effort_lookup(&value, id);
+            crate::session::Choice { value, name: id.clone(), group: Some(prov.clone()), efforts }
+        }));
     }
     out
 }
@@ -2658,15 +3027,6 @@ mod activity_tests {
         assert!(!super::above_latest(px(100.), px(-105.)));
         assert!(super::above_latest(px(100.), px(-65.)));
         assert!(super::above_latest(px(100.), px(0.)));
-    }
-
-    #[test]
-    fn previews_latest_thought_on_one_short_line() {
-        assert_eq!(super::thought_preview("Older thought\n\n**Newest thought**\n"), Some("Newest thought".into()));
-        assert_eq!(super::thought_preview("***\n"), None);
-        let long = super::thought_preview(&"あ".repeat(100)).unwrap();
-        assert_eq!(long.chars().count(), 97);
-        assert!(long.ends_with('…'));
     }
 
     #[test]
