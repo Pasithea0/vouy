@@ -103,6 +103,12 @@ pub struct VouyApp {
     pub git_changes: Vec<GitChange>,
     pub git_cwd: String,
     git_revision: u64,
+    pub(crate) git_branch: Option<String>,
+    pub(crate) git_branches: Vec<String>,
+    pub(crate) branch_input: Entity<TextInput>,
+    pub(crate) git_status_msg: Option<String>,
+    pub(crate) project_hints: Vec<(String, String)>,
+    pub(crate) pending_composer_focus: bool,
     pub file_search: Entity<TextInput>,
     pub expanded_dirs: HashSet<String>,
     pub dir_cache: HashMap<String, Vec<(String, bool)>>,
@@ -324,6 +330,11 @@ impl VouyApp {
         });
         let folio_edit_input = cx.new(|cx| TextInput::new("Edit folio content...", cx).translated());
         let folio_edit_sub = cx.subscribe(&folio_edit_input, |_, _, _: &InputEvent, cx| cx.notify());
+        let branch_input = cx.new(|cx| TextInput::new("New branch name...", cx).translated());
+        let branch_input_sub = cx.subscribe(&branch_input, |this, _, ev: &InputEvent, cx| match ev {
+            InputEvent::Submit(text) if !text.trim().is_empty() => this.create_vouy_branch(text.clone(), cx),
+            _ => cx.notify(),
+        });
         let (prefs, mut prefs_subs) = Prefs::new(cx);
         let (ext, ext_subs) = crate::view_extensions::Ext::new(cx);
         prefs_subs.extend(ext_subs);
@@ -403,6 +414,12 @@ impl VouyApp {
             git_changes: vec![],
             git_cwd: String::new(),
             git_revision: 0,
+            git_branch: None,
+            git_branches: vec![],
+            branch_input,
+            git_status_msg: None,
+            project_hints: vec![],
+            pending_composer_focus: false,
             file_search,
             expanded_dirs: HashSet::new(),
             dir_cache: HashMap::new(),
@@ -502,6 +519,7 @@ impl VouyApp {
                 prefs_subs.push(answer_sub);
                 prefs_subs.push(rename_sub);
                 prefs_subs.push(folio_edit_sub);
+                prefs_subs.push(branch_input_sub);
                 prefs_subs
             },
         };
@@ -841,6 +859,7 @@ impl VouyApp {
         }
         self.restore_draft(cx);
         self.refresh_git(cx);
+        self.pending_composer_focus = true;
         cx.notify();
     }
 
@@ -901,6 +920,7 @@ impl VouyApp {
         if self.sessions.contains_key(&t.id) {
             self.touch(&t.id.clone());
             self.refresh_git(cx);
+            self.pending_composer_focus = true;
             cx.notify();
             return;
         }
@@ -957,6 +977,7 @@ impl VouyApp {
             });
         })
         .detach();
+        self.pending_composer_focus = true;
         cx.notify();
     }
 
@@ -1066,6 +1087,7 @@ impl VouyApp {
         let s = self.sessions.get_mut(&id).unwrap();
         if s.running {
             s.queue.push_back((text, json!(prompt)));
+            self.pending_composer_focus = true;
             cx.notify();
             return;
         }
@@ -1110,6 +1132,7 @@ impl VouyApp {
             s.route_tried.clear();
         }
         self.start_turn(sid, json!(prompt), cx);
+        self.pending_composer_focus = true;
         cx.notify();
     }
 
@@ -1192,6 +1215,9 @@ impl VouyApp {
                             let _ = crate::config::email_all("Vouy", &text);
                         });
                     }
+                }
+                if app.active.as_deref() == Some(sid.as_str()) {
+                    app.pending_composer_focus = true;
                 }
                 if let Some(s) = app.sessions.get_mut(&sid)
                     && let Some((text, prompt)) = s.queue.pop_front()
@@ -1882,13 +1908,17 @@ impl VouyApp {
         }
         if self.git_cwd != cwd {
             self.git_changes.clear();
-            self.idea_offset=0;
+            self.git_branch = None;
+            self.git_branches.clear();
+            self.git_status_msg = None;
+            self.project_hints.clear();
+            self.idea_offset = 0;
         }
         let same_workspace = self.git_cwd == cwd;
         self.git_cwd = cwd.clone();
         self.git_revision = self.git_revision.wrapping_add(1);
         let revision = self.git_revision;
-        let requested=cwd.clone();
+        let requested = cwd.clone();
         cx.spawn(async move |this, cx| {
             if same_workspace {
                 cx.background_executor().timer(Duration::from_millis(160)).await;
@@ -1896,14 +1926,133 @@ impl VouyApp {
                     return;
                 }
             }
-            let list = cx
+            let snap = cx
                 .background_executor()
-                .spawn(async move { collect_git_changes(&cwd) })
+                .spawn(async move { collect_workspace_snapshot(&cwd) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.git_revision == revision && app.active_cwd() == requested && app.git_cwd == requested {
-                    app.git_changes = list;
+                    app.git_changes = snap.changes;
+                    app.git_branch = snap.branch;
+                    app.git_branches = snap.branches;
+                    app.project_hints = snap.hints;
                     cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn checkout_branch(&mut self, branch: String, cx: &mut Context<Self>) {
+        let cwd = self.active_cwd();
+        let branch = branch.trim().to_string();
+        if cwd.is_empty() || branch.is_empty() {
+            return;
+        }
+        if self.git_branch.as_deref() == Some(branch.as_str()) {
+            self.menu = None;
+            self.git_status_msg = None;
+            self.pending_composer_focus = true;
+            cx.notify();
+            return;
+        }
+        self.menu = None;
+        self.git_status_msg = None;
+        cx.notify();
+        let target_cwd = cwd.clone();
+        let target_branch = branch.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::engine::silent_cmd("git")
+                        .args(["-C", &target_cwd, "checkout", &target_branch])
+                        .output()
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.active_cwd() != cwd {
+                    return;
+                }
+                match res {
+                    Ok(out) if out.status.success() => {
+                        app.git_branch = Some(branch);
+                        app.git_status_msg = None;
+                        app.pending_composer_focus = true;
+                        app.refresh_git(cx);
+                    }
+                    Ok(out) => {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        let msg = err
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .unwrap_or("Could not switch branch.")
+                            .to_string();
+                        app.git_status_msg = Some(msg);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        app.git_status_msg = Some(format!("Git error: {e}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn create_vouy_branch(&mut self, raw_name: String, cx: &mut Context<Self>) {
+        let Some(full_branch) = normalize_vouy_branch(&raw_name) else {
+            self.git_status_msg = Some("Enter a valid branch name.".into());
+            cx.notify();
+            return;
+        };
+        let cwd = self.active_cwd();
+        if cwd.is_empty() {
+            return;
+        }
+        self.git_status_msg = None;
+        cx.notify();
+        let target_cwd = cwd.clone();
+        let target_branch = full_branch.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::engine::silent_cmd("git")
+                        .args(["-C", &target_cwd, "checkout", "-b", &target_branch])
+                        .output()
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.active_cwd() != cwd {
+                    return;
+                }
+                match res {
+                    Ok(out) if out.status.success() => {
+                        app.git_branch = Some(full_branch);
+                        app.git_status_msg = None;
+                        app.branch_input.update(cx, |i, cx| i.clear(cx));
+                        app.menu = None;
+                        app.pending_composer_focus = true;
+                        app.refresh_git(cx);
+                    }
+                    Ok(out) => {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        let msg = err
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .unwrap_or("Could not create branch.")
+                            .to_string();
+                        app.git_status_msg = Some(msg);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        app.git_status_msg = Some(format!("Git error: {e}"));
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -2287,6 +2436,7 @@ impl VouyApp {
             };
             p.engine.respond(p.rpc_id, outcome);
         }
+        self.pending_composer_focus = true;
         cx.notify();
     }
 
@@ -2654,6 +2804,7 @@ impl VouyApp {
             }
             Incoming::Exited(tail) => {
                 self.owners.remove(&key);
+                let mut exited_active = false;
                 if let Some(s) = owner.and_then(|id| self.sessions.get_mut(&id)).filter(|s| s.engine.key == key) {
                     s.permission = None;
                     if !s.running {
@@ -2671,6 +2822,10 @@ impl VouyApp {
                     }
                     s.close_thoughts();
                     s.items.push(Item::Error(if tail.is_empty() { "Session disconnected. Send again to reconnect.".into() } else { tail }));
+                    exited_active = self.active.as_deref() == Some(s.id.as_str());
+                }
+                if exited_active {
+                    self.pending_composer_focus = true;
                 }
             }
         }
@@ -2798,6 +2953,292 @@ fn collect_git_changes(cwd: &str) -> Vec<GitChange> {
     out
 }
 
+struct WorkspaceGitSnapshot {
+    changes: Vec<GitChange>,
+    branch: Option<String>,
+    branches: Vec<String>,
+    hints: Vec<(String, String)>,
+}
+
+pub(crate) fn normalize_vouy_branch(raw_name: &str) -> Option<String> {
+    let mut s = raw_name.trim().to_ascii_lowercase();
+    loop {
+        if let Some(rest) = s.strip_prefix("vouy/") {
+            s = rest.to_string();
+        } else if let Some(rest) = s.strip_prefix("voui/") {
+            s = rest.to_string();
+        } else if let Some(rest) = s.strip_prefix('/') {
+            s = rest.to_string();
+        } else {
+            break;
+        }
+    }
+    let mut slug = String::with_capacity(s.len());
+    let mut prev_dash = false;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        None
+    } else {
+        Some(format!("vouy/{slug}"))
+    }
+}
+
+fn collect_git_branches(cwd: &str) -> (Option<String>, Vec<String>) {
+    if cwd.trim().is_empty() || !has_git_dir(cwd) {
+        return (None, vec![]);
+    }
+    let branch = crate::engine::silent_cmd("git")
+        .args(["--no-optional-locks", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut branches: Vec<String> = crate::engine::silent_cmd("git")
+        .args(["--no-optional-locks", "-C", cwd, "branch", "--format=%(refname:short)"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    // Put current branch and main/master near the top for fast switching.
+    let cur = branch.clone();
+    branches.sort_by(|a, b| {
+        let rank = |name: &str| -> u8 {
+            if cur.as_deref() == Some(name) {
+                0
+            } else if name == "main" || name == "master" {
+                1
+            } else if name.starts_with("vouy/") {
+                2
+            } else {
+                3
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+    });
+    (branch, branches)
+}
+
+fn collect_project_hints(cwd: &str) -> Vec<(String, String)> {
+    let root = std::path::Path::new(cwd);
+    if cwd.trim().is_empty() || !root.is_dir() {
+        return vec![];
+    }
+    let mut hints: Vec<(String, String)> = Vec::new();
+    let mut push_hint = |label: String, prompt: String| {
+        if hints.len() < 6 && !hints.iter().any(|(l, _)| l == &label) {
+            hints.push((label, prompt));
+        }
+    };
+
+    // Inspect top-level files and directories once (fast, non-recursive).
+    let mut has_xcodeproj = false;
+    let mut top_dirs: HashSet<String> = HashSet::new();
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".xcodeproj") || name.ends_with(".xcworkspace") {
+                has_xcodeproj = true;
+            }
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                top_dirs.insert(name);
+            }
+        }
+    }
+
+    let has_cargo_root = root.join("Cargo.toml").is_file();
+    let has_cargo_app = root.join("app/Cargo.toml").is_file();
+    let has_zig = root.join("build.zig").is_file();
+    let has_pkg = root.join("package.json").is_file();
+    let has_bun = root.join("bun.lock").is_file() || root.join("bun.lockb").is_file();
+    let has_python = root.join("pyproject.toml").is_file() || root.join("requirements.txt").is_file();
+    let has_go = root.join("go.mod").is_file();
+    let has_swift = root.join("Package.swift").is_file() || has_xcodeproj;
+    let has_wrangler = root.join("wrangler.toml").is_file()
+        || root.join("wrangler.json").is_file()
+        || root.join("wrangler.jsonc").is_file();
+    let has_docker = root.join("Dockerfile").is_file();
+
+    // Recent git commit subjects (if this is a git repo).
+    if has_git_dir(cwd)
+        && let Ok(out) = crate::engine::silent_cmd("git")
+            .args(["--no-optional-locks", "-C", cwd, "log", "-n", "4", "--pretty=format:%s"])
+            .output()
+        && out.status.success()
+    {
+        let subjects: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("Merge ") && !crate::memory::contains_secret(l))
+            .map(str::to_string)
+            .collect();
+        if let Some(latest) = subjects.first() {
+            let short: String = if latest.chars().count() > 42 {
+                format!("{}...", latest.chars().take(39).collect::<String>().trim_end())
+            } else {
+                latest.clone()
+            };
+            push_hint(
+                format!("Review recent commit: {short}"),
+                format!("Inspect the latest commit (`{latest}`) and check for regressions, missing edge cases, or follow-up cleanup."),
+            );
+        }
+    }
+
+    // Stack-specific grounded suggestions.
+    if has_cargo_app && has_zig {
+        push_hint(
+            "Audit failing tests in app/".into(),
+            "Run the test suite in `app/` and diagnose any failing or flaky tests with minimal fixes.".into(),
+        );
+        push_hint(
+            "Check build.zig and build scripts".into(),
+            "Inspect `build.zig` and workspace build scripts for stale flags, unused steps, or cross-platform build issues.".into(),
+        );
+    } else if has_cargo_root || has_cargo_app {
+        let target = if has_cargo_app && !has_cargo_root { "app/" } else { "the Rust workspace" };
+        push_hint(
+            format!("Run cargo test in {target}"),
+            format!("Run `cargo test` in {target}, list compiler warnings, and fix the highest-impact issues."),
+        );
+        push_hint(
+            "Audit Cargo.toml dependencies".into(),
+            "Inspect `Cargo.toml` dependencies and module boundaries for unused crates, feature bloat, or compile bottlenecks.".into(),
+        );
+    } else if has_zig {
+        push_hint(
+            "Run zig build test".into(),
+            "Run `zig build test` and inspect `build.zig` for failing assertions or platform target issues.".into(),
+        );
+    }
+
+    if has_pkg {
+        let pkg_text = std::fs::read_to_string(root.join("package.json")).unwrap_or_default();
+        let pkg_low = pkg_text.to_ascii_lowercase();
+        let is_next = pkg_low.contains("\"next\"");
+        let is_vite = pkg_low.contains("\"vite\"");
+        let is_astro = pkg_low.contains("\"astro\"");
+        let is_react = pkg_low.contains("\"react\"");
+        let runner = if has_bun { "bun" } else { "the configured package runner" };
+        let framework = if is_next {
+            "Next.js"
+        } else if is_astro {
+            "Astro"
+        } else if is_vite {
+            "Vite"
+        } else if is_react {
+            "React"
+        } else {
+            "Node/JS"
+        };
+        if is_next || is_vite || is_astro || is_react {
+            push_hint(
+                format!("Inspect {framework} mobile layout & performance"),
+                format!("Audit the {framework} views for mobile overflow, layout shifts, and heavy client bundles."),
+            );
+            push_hint(
+                format!("Audit {framework} routes and handlers"),
+                format!("Trace the main {framework} routes and API handlers for error handling, loading states, and edge cases."),
+            );
+        }
+        if pkg_low.contains("\"test\"") || pkg_low.contains("\"lint\"") {
+            push_hint(
+                "Run project test and lint scripts".into(),
+                format!("Run the test and lint scripts from `package.json` using {runner} and fix any failing checks."),
+            );
+        }
+    }
+
+    if has_python {
+        push_hint(
+            "Run Python tests and check types".into(),
+            "Run the Python test suite and audit key modules for unhandled exceptions or missing type annotations.".into(),
+        );
+    }
+
+    if has_go {
+        push_hint(
+            "Run go test with race detector".into(),
+            "Run `go test -race ./...` and investigate any failing tests or concurrency hazards.".into(),
+        );
+    }
+
+    if has_swift {
+        push_hint(
+            "Check Swift build and UI states".into(),
+            "Verify the Swift target builds cleanly and audit main views for layout clipping or state bugs.".into(),
+        );
+    }
+
+    if has_wrangler {
+        push_hint(
+            "Audit Cloudflare Worker config".into(),
+            "Inspect the Wrangler configuration, bindings, and request handlers for misconfigurations or cold-start overhead.".into(),
+        );
+    } else if has_docker {
+        push_hint(
+            "Review Dockerfile layers and size".into(),
+            "Inspect the `Dockerfile` for layer caching efficiency, security best practices, and image size reductions.".into(),
+        );
+    }
+
+    // Directory-grounded ideas to round out 4-6 hints.
+    if top_dirs.contains("tests") {
+        push_hint(
+            "Check test coverage in tests/".into(),
+            "Review `tests/` against recent source changes and add a focused regression test for an uncovered edge case.".into(),
+        );
+    }
+    if top_dirs.contains("scripts") {
+        push_hint(
+            "Audit automation in scripts/".into(),
+            "Inspect `scripts/` for brittle paths, missing error handling, or outdated commands.".into(),
+        );
+    }
+    if top_dirs.contains("docs") {
+        push_hint(
+            "Verify docs/ against current code".into(),
+            "Compare key guides in `docs/` against the current implementation and flag outdated instructions.".into(),
+        );
+    }
+    drop(push_hint);
+    if top_dirs.contains("src") && hints.len() < 4 {
+        let label = "Audit error handling in src/".to_string();
+        if !hints.iter().any(|(l, _)| l == &label) {
+            hints.push((
+                label,
+                "Scan `src/` for silent error swallowing, panics, or missing user-facing recovery messages.".into(),
+            ));
+        }
+    }
+
+    hints
+}
+
+fn collect_workspace_snapshot(cwd: &str) -> WorkspaceGitSnapshot {
+    let changes = collect_git_changes(cwd);
+    let (branch, branches) = collect_git_branches(cwd);
+    let hints = collect_project_hints(cwd);
+    WorkspaceGitSnapshot { changes, branch, branches, hints }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Place {
     Thread(String),
@@ -2892,5 +3333,15 @@ mod composer_tests {
         assert_eq!(composer_chrome("read @SRC"), ComposerChrome::Mention("src".into()));
         assert_eq!(composer_chrome("/open file"), ComposerChrome::Text);
         assert_eq!(composer_chrome("email@example.com"), ComposerChrome::Text);
+    }
+
+    #[test]
+    fn normalizes_vouy_branch_names() {
+        assert_eq!(super::normalize_vouy_branch("Fix Login Bug!").as_deref(), Some("vouy/fix-login-bug"));
+        assert_eq!(super::normalize_vouy_branch("vouy/my-feature").as_deref(), Some("vouy/my-feature"));
+        assert_eq!(super::normalize_vouy_branch("vouy/vouy/double").as_deref(), Some("vouy/double"));
+        assert_eq!(super::normalize_vouy_branch("voui/typo-prefix").as_deref(), Some("vouy/typo-prefix"));
+        assert_eq!(super::normalize_vouy_branch("  ---  "), None);
+        assert_eq!(super::normalize_vouy_branch("feat/sub branch").as_deref(), Some("vouy/feat-sub-branch"));
     }
 }

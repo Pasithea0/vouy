@@ -1,10 +1,95 @@
 import AppKit
 import AVFoundation
+import CoreAudio
 import CoreGraphics
 import Foundation
 import Speech
 import WebKit
 import UserNotifications
+
+@_silgen_name("vouy_objc_try")
+private func vouy_objc_try(
+    _ fn: @convention(c) (UnsafeMutableRawPointer?) -> Void,
+    _ ctx: UnsafeMutableRawPointer?,
+    _ errBuf: UnsafeMutablePointer<CChar>?,
+    _ errCap: Int
+) -> Int32
+
+private final class ObjCTryBox {
+    let body: () -> Void
+    init(_ body: @escaping () -> Void) { self.body = body }
+}
+
+private func objcTry(_ body: () -> Void) -> String? {
+    var err: String? = nil
+    withoutActuallyEscaping(body) { escapingBody in
+        let box = ObjCTryBox(escapingBody)
+        withExtendedLifetime(box) {
+            let raw = Unmanaged.passUnretained(box).toOpaque()
+            var buf = [CChar](repeating: 0, count: 256)
+            let ok = vouy_objc_try({ ctx in
+                guard let ctx = ctx else { return }
+                let b = Unmanaged<ObjCTryBox>.fromOpaque(ctx).takeUnretainedValue()
+                b.body()
+            }, raw, &buf, buf.count)
+            if ok == 0 {
+                let msg = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+                err = msg.isEmpty ? "Audio device error." : msg
+            }
+        }
+    }
+    return err
+}
+
+private func hasAudioInputDevice() -> Bool {
+    guard AVCaptureDevice.default(for: .audio) != nil else { return false }
+
+    var deviceId = AudioDeviceID(kAudioObjectUnknown)
+    var propSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+    var defaultAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    let status = AudioObjectGetPropertyData(
+        AudioObjectID(kAudioObjectSystemObject),
+        &defaultAddr,
+        0,
+        nil,
+        &propSize,
+        &deviceId
+    )
+    if status != noErr || deviceId == AudioDeviceID(kAudioObjectUnknown) {
+        return false
+    }
+
+    var streamAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyStreamConfiguration,
+        mScope: kAudioDevicePropertyScopeInput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var dataSize: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(deviceId, &streamAddr, 0, nil, &dataSize) == noErr,
+          dataSize >= UInt32(MemoryLayout<AudioBufferList>.size) else {
+        return false
+    }
+
+    let rawPtr = UnsafeMutableRawPointer.allocate(
+        byteCount: Int(dataSize),
+        alignment: MemoryLayout<AudioBufferList>.alignment
+    )
+    defer { rawPtr.deallocate() }
+    let listPtr = rawPtr.assumingMemoryBound(to: AudioBufferList.self)
+    guard AudioObjectGetPropertyData(deviceId, &streamAddr, 0, nil, &dataSize, listPtr) == noErr else {
+        return false
+    }
+    let buffers = UnsafeMutableAudioBufferListPointer(listPtr)
+    var channels: UInt32 = 0
+    for buf in buffers {
+        channels += buf.mNumberChannels
+    }
+    return channels > 0
+}
 
 private final class PreviewHost: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     let webView: WKWebView
@@ -203,6 +288,13 @@ public func vouyPreviewCreate(_ nsViewPtr: UnsafeMutableRawPointer?) -> Int64 {
     return id
 }
 
+private func restoreParentFirstResponder(_ wv: WKWebView) {
+    guard let win = wv.window, let parent = wv.superview else { return }
+    if let resp = win.firstResponder as? NSView, resp === wv || resp.isDescendant(of: wv) {
+        win.makeFirstResponder(parent)
+    }
+}
+
 @_cdecl("vouy_preview_set_frame")
 public func vouyPreviewSetFrame(
     _ id: Int64,
@@ -216,6 +308,7 @@ public func vouyPreviewSetFrame(
     guard let host = hosts[id] else { return }
     let wv = host.webView
     if !visible || w < 2 || h < 2 {
+        restoreParentFirstResponder(wv)
         if !wv.isHidden {
             wv.isHidden = true
         }
@@ -291,6 +384,7 @@ public func vouyPreviewState(_ id: Int64, _ flagsOut: UnsafeMutablePointer<Int32
 @_cdecl("vouy_preview_destroy")
 public func vouyPreviewDestroy(_ id: Int64) {
     guard let host = hosts.removeValue(forKey: id) else { return }
+    restoreParentFirstResponder(host.webView)
     host.webView.configuration.userContentController.removeScriptMessageHandler(forName: "vouyConsole")
     host.webView.configuration.userContentController.removeScriptMessageHandler(forName: "vouyInspect")
     host.webView.removeFromSuperview()
@@ -541,6 +635,7 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
     private let lock = NSLock()
     private let synth = AVSpeechSynthesizer()
     private var engine: AVAudioEngine?
+    private var configObserver: NSObjectProtocol?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     var language = "en-US"
@@ -615,70 +710,106 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func beginEngine() {
+        if !hasAudioInputDevice() {
+            setError("No microphone connected.")
+            return
+        }
         guard let rec = SFSpeechRecognizer(locale: Locale(identifier: language)),
-              rec.isAvailable, rec.supportsOnDeviceRecognition else {
-            setError("On-device speech recognition unavailable for \(language). Check macOS Dictation languages.")
+              rec.isAvailable else {
+            setError("Speech recognition unavailable for \(language). Check macOS Dictation settings.")
             return
         }
         self.recognizer = rec
         if self.engine == nil {
             let audioEngine = AVAudioEngine()
-            let inputNode = audioEngine.inputNode
-            let fmt = inputNode.outputFormat(forBus: 0)
-            if fmt.sampleRate <= 0 || fmt.channelCount == 0 {
-                setError("No active microphone detected.")
-                return
-            }
-            inputNode.removeTap(onBus: 0)
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buffer, _ in
-                guard let self = self else { return }
-                guard let ch = buffer.floatChannelData?[0] else { return }
-                let frames = Int(buffer.frameLength)
-                if frames <= 0 { return }
-                var sum: Float = 0.0
-                for i in 0..<frames {
-                    let s = ch[i]
-                    sum += s * s
-                }
-                let rms = sqrt(sum / Float(frames))
-                let norm = min(1.0, max(0.0, rms * 11.0))
-
-                self.lock.lock()
-                let isSpeaking = self.speaking
-                let isListening = self.listening
-                let hasTask = self.taskActive
-                let currentReq = self.request
-                self.audioLevel = isSpeaking ? 0.0 : (self.audioLevel * 0.62 + norm * 0.38)
-                self.lock.unlock()
-
-                if !isListening || isSpeaking {
+            var formatInvalid = false
+            if let objcErr = objcTry({
+                let inputNode = audioEngine.inputNode
+                let inFmt = inputNode.inputFormat(forBus: 0)
+                let outFmt = inputNode.outputFormat(forBus: 0)
+                if inFmt.sampleRate <= 0 || inFmt.channelCount == 0 ||
+                   outFmt.sampleRate <= 0 || outFmt.channelCount == 0 {
+                    formatInvalid = true
                     return
                 }
-                if let req = currentReq {
-                    req.append(buffer)
-                } else if rms > 0.014 && !hasTask {
+                inputNode.removeTap(onBus: 0)
+                inputNode.installTap(onBus: 0, bufferSize: 1024, format: outFmt) { [weak self] buffer, _ in
+                    guard let self = self else { return }
+                    guard let ch = buffer.floatChannelData?[0] else { return }
+                    let frames = Int(buffer.frameLength)
+                    if frames <= 0 { return }
+                    var sum: Float = 0.0
+                    for i in 0..<frames {
+                        let s = ch[i]
+                        sum += s * s
+                    }
+                    let rms = sqrt(sum / Float(frames))
+                    let norm = min(1.0, max(0.0, rms * 11.0))
+
                     self.lock.lock()
-                    if !self.taskActive && self.listening && !self.speaking {
-                        self.taskActive = true
-                        self.lock.unlock()
-                        DispatchQueue.main.async {
-                            self.lock.lock()
-                            let ready = self.listening && !self.speaking && self.taskActive
+                    let isSpeaking = self.speaking
+                    let isListening = self.listening
+                    let hasTask = self.taskActive
+                    let currentReq = self.request
+                    self.audioLevel = isSpeaking ? 0.0 : (self.audioLevel * 0.62 + norm * 0.38)
+                    self.lock.unlock()
+
+                    if !isListening || isSpeaking {
+                        return
+                    }
+                    if let req = currentReq {
+                        req.append(buffer)
+                    } else if rms > 0.014 && !hasTask {
+                        self.lock.lock()
+                        if !self.taskActive && self.listening && !self.speaking {
+                            self.taskActive = true
                             self.lock.unlock()
-                            if ready { self.startRecognitionTask() }
+                            DispatchQueue.main.async {
+                                self.lock.lock()
+                                let ready = self.listening && !self.speaking && self.taskActive
+                                self.lock.unlock()
+                                if ready { self.startRecognitionTask() }
+                            }
+                        } else {
+                            self.lock.unlock()
                         }
-                    } else {
-                        self.lock.unlock()
                     }
                 }
+                audioEngine.prepare()
+            }) {
+                setError("Microphone unavailable: \(objcErr)")
+                return
             }
-            audioEngine.prepare()
+            if formatInvalid {
+                setError("No microphone connected.")
+                return
+            }
             do {
                 try audioEngine.start()
             } catch {
-                inputNode.removeTap(onBus: 0)
+                _ = objcTry {
+                    audioEngine.inputNode.removeTap(onBus: 0)
+                }
                 setError("Could not start microphone: \(error.localizedDescription)")
                 return
+            }
+            if let obs = configObserver {
+                NotificationCenter.default.removeObserver(obs)
+                configObserver = nil
+            }
+            configObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: audioEngine,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self = self else { return }
+                self.lock.lock()
+                let active = self.listening
+                self.lock.unlock()
+                if active {
+                    self.stopListeningInternal()
+                    self.setError("Microphone disconnected.")
+                }
             }
             self.engine = audioEngine
         }
@@ -705,7 +836,7 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
         endRecognitionTaskOnly()
         guard let rec = self.recognizer, rec.isAvailable else { return }
         let req = SFSpeechAudioBufferRecognitionRequest()
-        req.requiresOnDeviceRecognition = true
+        req.requiresOnDeviceRecognition = rec.supportsOnDeviceRecognition
         req.shouldReportPartialResults = true
         if #available(macOS 13.0, *) { req.addsPunctuation = true }
         req.taskHint = .dictation
@@ -743,8 +874,14 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
 
     private func stopListeningInternal() {
         endRecognitionTaskOnly()
+        if let obs = configObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configObserver = nil
+        }
         if let eng = engine {
-            eng.inputNode.removeTap(onBus: 0)
+            _ = objcTry {
+                eng.inputNode.removeTap(onBus: 0)
+            }
             eng.stop()
         }
         engine = nil

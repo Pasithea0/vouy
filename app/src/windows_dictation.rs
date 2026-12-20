@@ -25,7 +25,7 @@ public static class VouySpeech {
     using(var engine=new SpeechRecognitionEngine(match))
     using(var done=new ManualResetEvent(false)){
       engine.LoadGrammar(new DictationGrammar());
-      engine.SetInputToDefaultAudioDevice();
+      try { engine.SetInputToDefaultAudioDevice(); } catch { Console.WriteLine("nomic"); return; }
       engine.AudioLevelUpdated+=(s,e)=>Console.WriteLine("level "+e.AudioLevel);
       engine.SpeechRecognized+=(s,e)=>Console.WriteLine("text "+e.Result.Text);
       engine.RecognizeCompleted+=(s,e)=>{if(e.Error!=null)Console.WriteLine("error");done.Set();};
@@ -121,6 +121,8 @@ pub fn voice_start_in(code: &str) -> bool {
                 error = Some(
                     "On-device speech recognition unavailable. Install a Windows speech language pack.",
                 )
+            } else if line == "nomic" {
+                error = Some("No microphone detected.");
             } else if line == "error" {
                 error = Some("Speech recognition stopped unexpectedly.");
             }

@@ -1234,7 +1234,10 @@ impl VouyApp {
                         })
                         .child(div().flex_1().truncate().text_size(px(13.)).text_color(if selected { t.text } else { t.soft }).child(crate::brand::model_name(&c.name)))
                         .when(selected, |d| d.child(icon("check", 12., t.accent)))
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_model_effort(v2.clone(), None, cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pending_composer_focus = true;
+                            this.set_model_effort(v2.clone(), None, cx);
+                        }))
                         .into_any_element(),
                 );
             }
@@ -1279,6 +1282,7 @@ impl VouyApp {
                     this.menu = None;
                     this.effort_dragging = false;
                     this.hover_model = None;
+                    this.pending_composer_focus = true;
                     cx.notify();
                 }))
                 .child(
@@ -1325,6 +1329,8 @@ impl VouyApp {
                                 this.model_search.update(cx, |i, cx| i.clear(cx));
                                 window.focus(&gpui::Focusable::focus_handle(this.model_search.read(cx), cx), cx);
                                 this.refresh_catalog(cx);
+                            } else {
+                                this.pending_composer_focus = true;
                             }
                             cx.notify();
                         })),
@@ -1997,6 +2003,13 @@ impl VouyApp {
                 ideas.push((label,format!("Review the local changes in `{}`. {check}",f.path)));
             }
         }
+        if self.git_cwd == cwd {
+            for (label, prompt) in &self.project_hints {
+                if !ideas.iter().any(|(l, _)| l == label) {
+                    ideas.push((label.clone(), prompt.clone()));
+                }
+            }
+        }
         if let Some(project)=project {
             let recent=project.threads.iter().filter(|th|!self.archived.contains(&th.id))
                 .take(10).map(|th|th.title.to_lowercase()).collect::<Vec<_>>();
@@ -2046,6 +2059,224 @@ impl VouyApp {
         ideas.rotate_left(start);
         ideas.truncate(3);
         ideas
+    }
+
+    fn branch_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let current = self.git_branch.as_ref()?.clone();
+        let t = *Theme::get(cx);
+        let open = self.menu.as_deref() == Some("branch");
+        let draft_name = self.branch_input.read(cx).text().trim().to_string();
+        let can_create = !draft_name.is_empty();
+        let status_msg = self.git_status_msg.clone();
+
+        let menu = if open {
+            let mut rows: Vec<AnyElement> = Vec::new();
+            let mut listed = self.git_branches.clone();
+            if !listed.iter().any(|b| b == &current) {
+                listed.insert(0, current.clone());
+            }
+            for branch in listed {
+                let is_cur = branch == current;
+                let b_click = branch.clone();
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("br-{branch}")))
+                        .h(px(28.))
+                        .px(px(9.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(10.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.hover))
+                        .child(icon("branch", 12., if is_cur { t.accent } else { t.muted }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(if is_cur { t.text } else { t.soft })
+                                .child(branch),
+                        )
+                        .when(is_cur, |d| d.child(icon("check", 12., t.accent)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.checkout_branch(b_click.clone(), cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+            let panel = div()
+                .w(px(276.))
+                .flex()
+                .flex_col()
+                .rounded(px(16.))
+                .bg(t.menu)
+                .occlude()
+                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "escape" {
+                        this.menu = None;
+                        this.pending_composer_focus = true;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.menu = None;
+                    this.pending_composer_focus = true;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("branch-list")
+                        .max_h(px(210.))
+                        .overflow_y_scroll()
+                        .p(px(5.))
+                        .children(rows),
+                )
+                .child(div().h(px(1.)).bg(t.hover).mx(px(8.)))
+                .child(
+                    div()
+                        .p(px(8.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .px(px(4.))
+                                .text_size(px(11.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(t.faint)
+                                .child(tr("New vouy/ branch")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(px(28.))
+                                        .px(px(10.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded_full()
+                                        .bg(t.field)
+                                        .child(self.branch_input.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id("branch-create-btn")
+                                        .h(px(28.))
+                                        .px(px(11.))
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_full()
+                                        .bg(if can_create { t.accent } else { t.selected })
+                                        .text_size(px(12.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if can_create { t.on_accent } else { t.faint })
+                                        .when(can_create, |d| d.cursor_pointer().hover(|s| s.opacity(0.88)))
+                                        .child(tr("Create"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let raw = this.branch_input.read(cx).text().to_string();
+                                            if !raw.trim().is_empty() {
+                                                this.create_vouy_branch(raw, cx);
+                                            }
+                                        })),
+                                ),
+                        )
+                        .when_some(status_msg.clone(), |d, msg| {
+                            d.child(
+                                div()
+                                    .px(px(4.))
+                                    .text_size(px(11.5))
+                                    .text_color(t.danger)
+                                    .child(msg),
+                            )
+                        }),
+                );
+            Some(
+                deferred(
+                    anchored()
+                        .anchor(Anchor::BottomRight)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(
+                            div()
+                                .pb(px(35.))
+                                .child(crate::ui::appear("pop-branch", panel, 4.)),
+                        ),
+                )
+                .priority(1)
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .when(!open, |d| {
+                    d.when_some(status_msg, |d, msg| {
+                        d.child(
+                            div()
+                                .id("branch-status-err")
+                                .max_w(px(220.))
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(t.danger)
+                                .cursor_pointer()
+                                .child(msg)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.git_status_msg = None;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                })
+                .child(
+                    div()
+                        .relative()
+                        .child(
+                            div()
+                                .id("chip-branch")
+                                .h(px(26.))
+                                .px(px(8.))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(5.))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .text_size(px(12.))
+                                .text_color(if open { t.text } else { t.muted })
+                                .when(open, |d| d.bg(t.hover))
+                                .hover(|s| s.bg(t.hover).text_color(t.text))
+                                .child(icon("branch", 12.5, if open { t.text } else { t.muted }))
+                                .child(div().max_w(px(160.)).truncate().child(current))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let opening = this.menu.as_deref() != Some("branch");
+                                    this.menu = opening.then(|| "branch".to_string());
+                                    if opening {
+                                        this.git_status_msg = None;
+                                        this.branch_input.update(cx, |i, cx| i.clear(cx));
+                                        window.focus(&gpui::Focusable::focus_handle(this.branch_input.read(cx), cx), cx);
+                                    } else {
+                                        this.pending_composer_focus = true;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .children(menu),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_composer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2244,6 +2475,9 @@ impl VouyApp {
             .when(!self.dictation.active, |d| d.child(
                 div()
                     .id("composer")
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        window.focus(&this.input.focus_handle(cx), cx);
+                    }))
                     .capture_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                         if this.handle_composer_popup_key(ev, window, cx) {
                             cx.stop_propagation();
@@ -2331,42 +2565,62 @@ impl VouyApp {
                             ),
                     ),
             ))
-            .when(self.is_empty_thread(), |d| {
-                let open_inst = self.menu.as_deref() == Some("instance");
-                let active_inst = crate::remote_server::active_instance();
-                let inst_label = active_inst.as_ref().map(|i| i.name.clone()).unwrap_or_else(|| tr("Local"));
-                let inst_menu = if open_inst {
-                    let mut items: Vec<AnyElement> = vec![
-                        menu_item("inst-local", tr("Local"), active_inst.is_none(), cx)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let _ = crate::remote_server::set_active_instance(None);
-                                this.menu = None;
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                    ];
-                    for inst in crate::remote_server::instances() {
-                        let id = inst.id.clone();
-                        let on = active_inst.as_ref().is_some_and(|a| a.id == inst.id);
-                        items.push(
-                            menu_item(SharedString::from(format!("inst-{}", inst.id)), inst.name.clone(), on, cx)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let _ = crate::remote_server::set_active_instance(Some(&id));
+            .when(self.is_empty_thread() || self.git_branch.is_some(), |d| {
+                let empty_thread = self.is_empty_thread();
+                let left_controls = if empty_thread {
+                    let open_inst = self.menu.as_deref() == Some("instance");
+                    let active_inst = crate::remote_server::active_instance();
+                    let inst_label = active_inst.as_ref().map(|i| i.name.clone()).unwrap_or_else(|| tr("Local"));
+                    let inst_menu = if open_inst {
+                        let mut items: Vec<AnyElement> = vec![
+                            menu_item("inst-local", tr("Local"), active_inst.is_none(), cx)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let _ = crate::remote_server::set_active_instance(None);
                                     this.menu = None;
                                     cx.notify();
                                 }))
                                 .into_any_element(),
+                        ];
+                        for inst in crate::remote_server::instances() {
+                            let id = inst.id.clone();
+                            let on = active_inst.as_ref().is_some_and(|a| a.id == inst.id);
+                            items.push(
+                                menu_item(SharedString::from(format!("inst-{}", inst.id)), inst.name.clone(), on, cx)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = crate::remote_server::set_active_instance(Some(&id));
+                                        this.menu = None;
+                                        cx.notify();
+                                    }))
+                                    .into_any_element(),
+                            );
+                        }
+                        items.push(
+                            menu_item("inst-manage", tr("Remote server & tunnels…"), false, cx)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.menu = None;
+                                    this.show_settings(Section::General, cx);
+                                }))
+                                .into_any_element(),
                         );
-                    }
-                    items.push(
-                        menu_item("inst-manage", tr("Remote server & tunnels…"), false, cx)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.menu = None;
-                                this.show_settings(Section::General, cx);
-                            }))
-                            .into_any_element(),
-                    );
-                    Some(self.popover("instance", items, cx))
+                        Some(self.popover("instance", items, cx))
+                    } else {
+                        None
+                    };
+                    Some(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(self.project_chip(cx))
+                            .child(
+                                div()
+                                    .relative()
+                                    .child(chip("chip-instance", inst_label, open_inst, cx).on_click(cx.listener(|this, _, _, cx| {
+                                        this.menu = if this.menu.as_deref() == Some("instance") { None } else { Some("instance".into()) };
+                                        cx.notify();
+                                    })))
+                                    .children(inst_menu),
+                            ),
+                    )
                 } else {
                     None
                 };
@@ -2375,17 +2629,9 @@ impl VouyApp {
                         .flex()
                         .items_center()
                         .px(px(6.))
-                        .child(self.project_chip(cx))
-                        .child(
-                            div()
-                                .relative()
-                                .child(chip("chip-instance", inst_label, open_inst, cx).on_click(cx.listener(|this, _, _, cx| {
-                                    this.menu = if this.menu.as_deref() == Some("instance") { None } else { Some("instance".into()) };
-                                    cx.notify();
-                                })))
-                                .children(inst_menu),
-                        )
-                        .child(spacer()),
+                        .children(left_controls)
+                        .child(spacer())
+                        .children(self.branch_chip(cx)),
                 )
             })
     }
@@ -2626,6 +2872,26 @@ impl Render for VouyApp {
         }
         if self.onboarding.is_some() {
             return self.render_onboarding(cx).into_any_element();
+        }
+        let secondary_input_active = self.searching
+            || self.renaming.is_some()
+            || (self.session().is_some_and(|s| s.permission.is_some())
+                && self.answer_input.focus_handle(cx).is_focused(window))
+            || (self.right_panel
+                && (self.file_search.focus_handle(cx).is_focused(window)
+                    || self.preview_url.focus_handle(cx).is_focused(window)
+                    || self.folio_edit_input.focus_handle(cx).is_focused(window)));
+        if self.pending_composer_focus
+            && !self.settings_open
+            && !self.attention_open
+            && !self.tides.open
+            && !self.crew.open
+            && !self.glide.open
+            && self.menu.is_none()
+            && !secondary_input_active
+        {
+            self.pending_composer_focus = false;
+            window.focus(&self.input.focus_handle(cx), cx);
         }
         let width = self.sidebar_width();
         let right_width = self.right_panel_width();

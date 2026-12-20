@@ -4,6 +4,18 @@ All notable changes to Vouy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.31] - 2026-12-20
+
+### Added
+- **Bottom-Right Git Branch Selector & `vouy/<branch>` Creation** (`app/src/app.rs`, `app/src/view_chat.rs`): Added a borderless Git branch selector chip on the bottom-right below the composer (`#chip-branch`) to switch local branches (including `main`) or create new `vouy/<slug>` branches locally without auto-pushing, with safe normalization (`vouy/vouy/...` and `voui/...` prevented).
+- **Project-Aware Starter Ideas** (`app/src/app.rs`, `app/src/view_chat.rs`): Cached workspace fingerprinting (`Cargo.toml`, `build.zig`, `package.json`, `pyproject.toml`, `go.mod`, `Package.swift`, `wrangler.*`, `Dockerfile`, top-level directories, and recent `git log`) in background `refresh_git` so welcome ideas match the actual project instead of generic fallbacks.
+- **Co-Author & Low-Token Small-Fix Fast-Path** (`src/builtins/system_prompt.md`): Enforced `Co-authored-by: Vouy <hello@vo.uy>` on agent commits, `vouy/<slug>` branch prefix without auto-push, and a concise small-fix fast-path to cut token waste and turnaround time.
+- **Cross-Platform STT & TTS Fallbacks** (`app/src/linux_voice.rs`, `app/src/windows_dictation.rs`, `app/src/multimodal.rs`, `app/src/view_glide.rs`, `app/src/view_settings.rs`): Added PipeWire `pw-record` and `espeak-ng`/`spd-say` fallbacks on Linux, built-in Windows `System.Speech.Synthesis` TTS fallback + clean `"No microphone detected."` handling, fixed Linux Glide calling macOS HUD stubs, and wired Linux Settings voice installer buttons.
+
+### Fixed
+- **macOS No-Mic `SIGABRT` Crash** (`app/apple/preview.swift`, `app/apple/objc_try.m`, `app/build.rs`): Added CoreAudio default input device & channel checks, validated both `inputFormat(forBus: 0)` and `outputFormat(forBus: 0)`, wrapped `AVAudioEngine`/`installTap`/`removeTap` in an Objective-C `@try/@catch` bridge (`vouy_objc_try`), observed `.AVAudioEngineConfigurationChange` for mid-session disconnects, and removed the hard failure when on-device speech assets aren't installed.
+- **Post-Task Typing Focus Loss / macOS Beep** (`app/src/ui/text_input.rs`, `app/src/app.rs`, `app/src/view_chat.rs`, `app/apple/preview.swift`): Focused `TextInput` explicitly on mouse down, added `#composer` click-to-focus, restored composer focus automatically after turn completion, sending, permission answers, thread switches, and menu closes, and restored `NSWindow.firstResponder` from `WKWebView` when hiding or destroying Browser Preview.
+
 ## [0.1.30] - 2026-12-19
 
 ### Added

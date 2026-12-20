@@ -325,6 +325,7 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        window.focus(&self.focus_handle, cx);
         self.is_selecting = true;
         window.request_virtual_keyboard();
 

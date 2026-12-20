@@ -83,6 +83,7 @@ fn main() {
 fn build_apple_preview(manifest: &PathBuf) {
     println!("cargo:rerun-if-changed=apple/preview.swift");
     println!("cargo:rerun-if-changed=apple/glide_hud.swift");
+    println!("cargo:rerun-if-changed=apple/objc_try.m");
     let query = |program: &str, args: &[&str]| -> Option<String> {
         let out = Command::new(program).args(args).output().ok()?;
         if !out.status.success() {
@@ -118,10 +119,36 @@ fn build_apple_preview(manifest: &PathBuf) {
         println!("cargo:warning=Native browser preview skipped: swiftc failed");
         return;
     }
+    let objc_src = manifest.join("apple/objc_try.m");
+    let objc_obj = out.join("objc_try.o");
+    let objc_lib = out.join("libvouyobjctry.a");
+    let clang_ok = Command::new("xcrun")
+        .args(["clang", "-c", "-O2", "-fobjc-arc", "-fobjc-exceptions"])
+        .arg("-target")
+        .arg(format!("{arch}-apple-macos{deployment}.0"))
+        .arg("-isysroot")
+        .arg(&sdk)
+        .arg(&objc_src)
+        .arg("-o")
+        .arg(&objc_obj)
+        .status()
+        .is_ok_and(|s| s.success());
+    let ar_ok = clang_ok
+        && Command::new("ar")
+            .args(["rcs"])
+            .arg(&objc_lib)
+            .arg(&objc_obj)
+            .status()
+            .is_ok_and(|s| s.success());
+    if !ar_ok {
+        println!("cargo:warning=Native browser preview skipped: objc_try.m compile failed");
+        return;
+    }
     let toolchain_libs = PathBuf::from(&swiftc).parent().and_then(|p| p.parent()).map(|p| p.join("lib/swift/macosx"));
     println!("cargo:rustc-cfg=vouy_preview");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=vouypreview");
+    println!("cargo:rustc-link-lib=static=vouyobjctry");
     println!("cargo:rustc-link-search=native=/usr/lib/swift");
     println!("cargo:rustc-link-search=native={}/usr/lib/swift", sdk);
     if let Some(dir) = toolchain_libs {
@@ -133,6 +160,7 @@ fn build_apple_preview(manifest: &PathBuf) {
     println!("cargo:rustc-link-arg=-Wl,-framework,AppKit");
     println!("cargo:rustc-link-arg=-Wl,-framework,Speech");
     println!("cargo:rustc-link-arg=-Wl,-framework,AVFoundation");
+    println!("cargo:rustc-link-arg=-Wl,-framework,CoreAudio");
     println!("cargo:rustc-link-arg=-Wl,-framework,CoreGraphics");
     println!("cargo:rustc-link-arg=-Wl,-framework,ApplicationServices");
 }

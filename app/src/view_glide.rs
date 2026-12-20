@@ -364,7 +364,7 @@ impl VouyApp {
         self.glide.selected_model = selected.clone();
         self.glide.model_label = format!("Instant · {selected_label}");
 
-        if preview::supported() {
+        if cfg!(vouy_preview) {
             self.glide.open = false;
             if self.glide.hud_open && preview::glide_hud_is_open() {
                 self.close_glide_hud(cx);

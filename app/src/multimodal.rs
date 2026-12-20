@@ -349,6 +349,30 @@ fn generate_audio(prompt: &str, args: &Value, cwd: &str) -> Result<String, Strin
         }
     }
 
+    #[cfg(windows)]
+    {
+        let path = media_out_dir(cwd).join(safe_filename(prompt, "wav"));
+        let script = r#"
+            Add-Type -AssemblyName System.Speech
+            $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+            try {
+                $s.SetOutputToWaveFile($env:VOUY_TTS_OUT)
+                $s.Speak($env:VOUY_TTS_TEXT)
+            } finally {
+                $s.Dispose()
+            }
+        "#;
+        let status = crate::engine::silent_cmd("powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script])
+            .env("VOUY_TTS_OUT", &path)
+            .env("VOUY_TTS_TEXT", prompt)
+            .status()
+            .map_err(|e| format!("Windows speech synthesis failed: {e}"))?;
+        if status.success() && path.is_file() {
+            return Ok(json!({"status": "ok", "provider": "windows-speech", "path": path.display().to_string()}).to_string());
+        }
+    }
+
     Err("No audio/TTS engine configured. Set an OpenAI audio model in Settings -> Models & Media or install local Glide neural voice.".into())
 }
 

@@ -1865,16 +1865,25 @@ impl VouyApp {
                     } else {
                         button("install-kokoro", tr("Install"), true, cx)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let cmd = "python3 -m venv \"$HOME/.vouy/venv\" && \"$HOME/.vouy/venv/bin/pip\" install -U kokoro-onnx soundfile";
                                 #[cfg(target_os = "macos")]
-                                let res = std::process::Command::new("osascript")
-                                    .args(["-e", &format!(r#"tell application "Terminal" to do script "{}""#, cmd.replace('"', r#"\""#)), "-e", r#"tell application "Terminal" to activate"#])
-                                    .spawn()
-                                    .map(|_| ())
-                                    .map_err(|e| e.to_string());
-                                #[cfg(not(target_os = "macos"))]
-                                let res = Ok(());
-                                this.done(res, "Opened Kokoro installer in Terminal", false, cx);
+                                {
+                                    let cmd = "python3 -m venv \"$HOME/.vouy/venv\" && \"$HOME/.vouy/venv/bin/pip\" install -U kokoro-onnx soundfile";
+                                    let res = std::process::Command::new("osascript")
+                                        .args(["-e", &format!(r#"tell application "Terminal" to do script "{}""#, cmd.replace('"', r#"\""#)), "-e", r#"tell application "Terminal" to activate"#])
+                                        .spawn()
+                                        .map(|_| ())
+                                        .map_err(|e| e.to_string());
+                                    this.done(res, "Opened Kokoro installer in Terminal", false, cx);
+                                }
+                                #[cfg(target_os = "linux")]
+                                {
+                                    crate::linux_voice::start_install_models();
+                                    this.done(Ok(()), "Installing local Kokoro & Whisper voice models...", false, cx);
+                                }
+                                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                                {
+                                    this.done(Err("Local Kokoro installer is not available on this platform yet.".into()), "", false, cx);
+                                }
                             }))
                             .into_any_element()
                     },
@@ -1896,16 +1905,25 @@ impl VouyApp {
                     } else {
                         button("install-whisper", tr("Install"), false, cx)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let cmd = "python3 -m venv \"$HOME/.vouy/venv\" && \"$HOME/.vouy/venv/bin/pip\" install -U openai-whisper";
                                 #[cfg(target_os = "macos")]
-                                let res = std::process::Command::new("osascript")
-                                    .args(["-e", &format!(r#"tell application "Terminal" to do script "{}""#, cmd.replace('"', r#"\""#)), "-e", r#"tell application "Terminal" to activate"#])
-                                    .spawn()
-                                    .map(|_| ())
-                                    .map_err(|e| e.to_string());
-                                #[cfg(not(target_os = "macos"))]
-                                let res = Ok(());
-                                this.done(res, "Opened Whisper installer in Terminal", false, cx);
+                                {
+                                    let cmd = "python3 -m venv \"$HOME/.vouy/venv\" && \"$HOME/.vouy/venv/bin/pip\" install -U openai-whisper";
+                                    let res = std::process::Command::new("osascript")
+                                        .args(["-e", &format!(r#"tell application "Terminal" to do script "{}""#, cmd.replace('"', r#"\""#)), "-e", r#"tell application "Terminal" to activate"#])
+                                        .spawn()
+                                        .map(|_| ())
+                                        .map_err(|e| e.to_string());
+                                    this.done(res, "Opened Whisper installer in Terminal", false, cx);
+                                }
+                                #[cfg(target_os = "linux")]
+                                {
+                                    crate::linux_voice::start_install_models();
+                                    this.done(Ok(()), "Installing local Kokoro & Whisper voice models...", false, cx);
+                                }
+                                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                                {
+                                    this.done(Err("Local Whisper installer is not available on this platform yet.".into()), "", false, cx);
+                                }
                             }))
                             .into_any_element()
                     },

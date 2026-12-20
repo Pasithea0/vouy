@@ -370,10 +370,10 @@ pub fn speak(text: &str) {
             "speed": 1.08,
             "out": out_wav.to_string_lossy()
         }));
-        if let Ok(v) = res
+        let child = if let Ok(v) = res
             && let Some(path) = v["path"].as_str()
         {
-            let child = Command::new("pw-play")
+            Command::new("pw-play")
                 .arg(path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -394,23 +394,40 @@ pub fn speak(text: &str) {
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .spawn()
-                });
-            if let Ok(c) = child {
-                *speak_child_lock().lock().unwrap() = Some(c);
-                loop {
-                    let done = {
-                        let mut guard = speak_child_lock().lock().unwrap();
-                        match guard.as_mut() {
-                            Some(ch) => ch.try_wait().ok().flatten().is_some(),
-                            None => true,
-                        }
-                    };
-                    if done {
-                        let _ = speak_child_lock().lock().unwrap().take();
-                        break;
+                })
+                .ok()
+        } else {
+            Command::new("espeak-ng")
+                .args(["--", &text])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .or_else(|_| {
+                    Command::new("spd-say")
+                        .args(["--wait", "--", &text])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                })
+                .ok()
+        };
+        if let Some(c) = child {
+            *speak_child_lock().lock().unwrap() = Some(c);
+            loop {
+                let done = {
+                    let mut guard = speak_child_lock().lock().unwrap();
+                    match guard.as_mut() {
+                        Some(ch) => ch.try_wait().ok().flatten().is_some(),
+                        None => true,
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(30));
+                };
+                if done {
+                    let _ = speak_child_lock().lock().unwrap().take();
+                    break;
                 }
+                std::thread::sleep(std::time::Duration::from_millis(30));
             }
         }
         state_lock().lock().unwrap().speaking = false;
@@ -486,6 +503,14 @@ fn start_capture(code: &str, append: bool) {
             .stderr(Stdio::null())
             .spawn()
             .or_else(|_| {
+                Command::new("pw-record")
+                    .args(["--format=s16", "--rate=16000", "--channels=1", "--raw", "-"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+            })
+            .or_else(|_| {
                 Command::new("arecord")
                     .args(["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw"])
                     .stdin(Stdio::null())
@@ -499,7 +524,7 @@ fn start_capture(code: &str, append: bool) {
             let mut st = state_lock().lock().unwrap();
             st.listening = false;
             st.has_error = true;
-            st.text = "Could not open Linux microphone (parecord/arecord missing).".into();
+            st.text = "Could not open Linux microphone (parecord/pw-record/arecord missing).".into();
             return;
         };
         let Some(mut stdout) = child.stdout.take() else {
