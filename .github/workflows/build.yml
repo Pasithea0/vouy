@@ -80,12 +80,15 @@ jobs:
           VOUY_TEST_RUNNER: ${{ runner.environment }}
         run: python scripts/check_desktop_session.py app/target/release/vouy-app.exe
       - name: Sign binaries
-        if: ${{ secrets.WINDOWS_CERT_PFX != '' }}
         shell: pwsh
         env:
           WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
+          if (-not $env:WINDOWS_CERT_PFX) {
+            Write-Host "Skipping Authenticode signing (WINDOWS_CERT_PFX secret not set)"
+            exit 0
+          }
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
           if (!$signtool) { throw "signtool.exe not found" }
           $certPath = Join-Path $env:RUNNER_TEMP "vouy-cert.pfx"
@@ -107,12 +110,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path "app/dist/VouySetup.exe")) { throw "Missing installer" }
       - name: Sign installer
-        if: ${{ secrets.WINDOWS_CERT_PFX != '' }}
         shell: pwsh
         env:
           WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
+          if (-not $env:WINDOWS_CERT_PFX) {
+            Write-Host "Skipping Authenticode signing (WINDOWS_CERT_PFX secret not set)"
+            exit 0
+          }
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
           if (!$signtool) { throw "signtool.exe not found" }
           $certPath = Join-Path $env:RUNNER_TEMP "vouy-cert.pfx"
