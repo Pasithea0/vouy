@@ -1,4 +1,6 @@
+pub mod effort_slider;
 pub mod ring;
+pub mod smooth_scroll;
 
 pub mod text_input;
 

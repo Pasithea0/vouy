@@ -1,5 +1,7 @@
-use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
 pub struct Thread {
@@ -15,41 +17,138 @@ pub struct Project {
     pub threads: Vec<Thread>,
 }
 
+/// Normalize a filesystem path for consistent cross-platform comparison.
+/// Strips Windows extended-length prefixes (`\\?\`, `\\?\UNC\`), converts `\` to `/`,
+/// collapses redundant slashes, trims trailing slashes (preserving `/` and `c:/`),
+/// and lowercases Windows paths (and drive letters everywhere).
+pub fn norm_path(p: &str) -> String {
+    let raw = p.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let stripped = if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        format!("//{}", &raw[8..])
+    } else if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("//?/UNC/") {
+        format!("//{}", &raw[8..])
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    };
+
+    let replaced = stripped.replace('\\', "/");
+    let mut s = String::with_capacity(replaced.len());
+    let unc = replaced.starts_with("//");
+    let iter_src = if unc {
+        s.push_str("//");
+        &replaced[2..]
+    } else {
+        replaced.as_str()
+    };
+    let mut prev_slash = unc;
+    for ch in iter_src.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                s.push('/');
+            }
+            prev_slash = true;
+        } else {
+            s.push(ch);
+            prev_slash = false;
+        }
+    }
+
+    let is_windows_drive = {
+        let bytes = s.as_bytes();
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    };
+
+    while s.len() > 1 && (s.ends_with('/') || ((cfg!(windows) || is_windows_drive || unc) && s.ends_with(' '))) {
+        let bytes = s.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+            break;
+        }
+        if unc && s == "//" {
+            break;
+        }
+        s.pop();
+    }
+
+    if cfg!(windows) || is_windows_drive || unc {
+        s.to_lowercase()
+    } else {
+        s
+    }
+}
+
 pub fn known() -> Vec<String> {
     crate::db::pref("known_projects").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
 }
 
 pub fn remember(path: &str) {
-    if path.is_empty() || path == "/" {
+    let key = norm_path(path);
+    if key.is_empty() || key == "/" {
         return;
     }
     let mut list = known();
-    if !list.iter().any(|p| p == path) {
+    if !list.iter().any(|p| norm_path(p) == key) {
         list.insert(0, path.to_string());
         let _ = crate::db::set_pref("known_projects", serde_json::json!(list));
     }
     let _ = crate::db::set_pref("last_cwd", serde_json::json!(path));
 }
 
+pub fn forget(path: &str) {
+    let key = norm_path(path);
+    if key.is_empty() {
+        return;
+    }
+    let mut list = known();
+    let before = list.len();
+    list.retain(|p| norm_path(p) != key);
+    if list.len() != before {
+        let _ = crate::db::set_pref("known_projects", serde_json::json!(list));
+    }
+    if let Some(last) = crate::db::pref("last_cwd").and_then(|v| v.as_str().map(str::to_string))
+        && norm_path(&last) == key
+    {
+        let _ = crate::db::set_pref("last_cwd", serde_json::Value::Null);
+    }
+}
+
 pub fn last_cwd() -> Option<String> {
-    crate::db::pref("last_cwd").and_then(|v| v.as_str().map(str::to_string)).filter(|p| std::path::Path::new(p).is_dir() && !hidden().contains(p))
+    crate::db::pref("last_cwd")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .filter(|p| Path::new(p).is_dir() && !is_hidden(p))
 }
 
 pub fn display_name(path: &str) -> String {
+    let key = norm_path(path);
     crate::db::pref("project_names")
-        .and_then(|v| v[path].as_str().map(str::to_string))
+        .and_then(|v| {
+            v.get(path)
+                .and_then(|n| n.as_str())
+                .or_else(|| {
+                    v.as_object().and_then(|o| {
+                        o.iter().find_map(|(k, val)| (norm_path(k) == key).then(|| val.as_str()).flatten())
+                    })
+                })
+                .map(str::to_string)
+        })
         .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string()))
+        .unwrap_or_else(|| Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string()))
 }
 
 pub fn set_display_name(path: &str, name: &str) {
+    let key = norm_path(path);
     let mut all = crate::db::pref("project_names").filter(|v| v.is_object()).unwrap_or_else(|| serde_json::json!({}));
-    if name.trim().is_empty() {
-        if let Some(o) = all.as_object_mut() {
-            o.remove(path);
+    if let Some(o) = all.as_object_mut() {
+        o.retain(|k, _| norm_path(k) != key);
+        if !name.trim().is_empty() {
+            o.insert(path.to_string(), serde_json::json!(name.trim()));
         }
-    } else {
-        all[path] = serde_json::json!(name.trim());
     }
     let _ = crate::db::set_pref("project_names", all);
 }
@@ -58,17 +157,58 @@ pub fn cached() -> Vec<Project> {
     build(crate::db::cached_threads().into_iter().map(|r| Thread { id: r.id, title: r.title, workspace: r.cwd, updated: r.updated }).collect())
 }
 
+fn append_v2_index_line(index_path: &Path, formatted_line: &str) -> Result<(), String> {
+    if let Some(parent) = index_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut last_err = String::new();
+    for attempt in 0..5 {
+        let open_res = std::fs::OpenOptions::new()
+            .read(true)
+            .create(true)
+            .append(true)
+            .open(index_path);
+        match open_res {
+            Ok(mut file) => {
+                let needs_leading_newline = match file.metadata() {
+                    Ok(meta) if meta.len() > 0 => {
+                        let mut last = [0u8; 1];
+                        file.seek(SeekFrom::End(-1)).is_ok()
+                            && file.read_exact(&mut last).is_ok()
+                            && last[0] != b'\n'
+                    }
+                    _ => false,
+                };
+                let write_res = (|| -> std::io::Result<()> {
+                    if needs_leading_newline {
+                        file.write_all(b"\n")?;
+                    }
+                    file.write_all(formatted_line.as_bytes())?;
+                    file.flush()
+                })();
+                match write_res {
+                    Ok(()) => return Ok(()),
+                    Err(e) => last_err = e.to_string(),
+                }
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+        if attempt < 4 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    Err(if last_err.is_empty() { "Failed to write index.jsonl".into() } else { last_err })
+}
+
 pub fn persist_title(id: &str, workspace: &str, title: &str, updated: u64, turns: usize) -> Result<(), String> {
-    use std::io::Write;
     let root = dirs::home_dir().ok_or("Missing home directory")?.join(".vouy/sessions/v2");
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let line = serde_json::json!({
         "op": "put", "id": id, "role": "root", "host": "app", "title": title,
         "workspace": workspace, "origin": workspace, "created": updated,
         "updated": updated, "turns": turns, "opened": [0,0,0,0,0]
     }).to_string();
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(root.join("index.jsonl")).map_err(|e| e.to_string())?;
-    file.write_all(crate::import::format_v2_event(&line[..line.len()-1]).as_bytes()).map_err(|e| e.to_string())
+    let formatted = crate::import::format_v2_event(&line[..line.len() - 1]);
+    append_v2_index_line(&root.join("index.jsonl"), &formatted)
 }
 
 pub fn load() -> Vec<Project> {
@@ -180,27 +320,36 @@ fn recovered_title(id: &str, updated: u64) -> String {
 }
 
 fn build(threads: Vec<Thread>) -> Vec<Project> {
-    let mut by: HashMap<String, Vec<Thread>> = HashMap::new();
+    let mut by: HashMap<String, (String, Vec<Thread>)> = HashMap::new();
     for mut t in threads {
         t.updated = timestamp_ms(t.updated);
         t.title = visible_prompt(&t.title).to_owned();
         if placeholder(&t.title) || t.title == crate::i18n::tr("New task") {
-            t.title = recovered_title(&t.id,t.updated);
+            t.title = recovered_title(&t.id, t.updated);
         }
-        by.entry(t.workspace.clone()).or_default().push(t);
+        let key = norm_path(&t.workspace);
+        let entry = by.entry(key).or_insert_with(|| (t.workspace.clone(), Vec::new()));
+        if entry.1.first().is_none_or(|first| t.updated > first.updated) && !t.workspace.is_empty() {
+            entry.0 = t.workspace.clone();
+        }
+        entry.1.push(t);
     }
+    let hide: HashSet<String> = hidden().into_iter().map(|h| norm_path(&h)).collect();
+    let mut seen_keys: HashSet<String> = HashSet::new();
     let mut projects: Vec<Project> = by
         .into_iter()
-        .map(|(path, mut threads)| {
+        .filter(|(key, _)| !hide.contains(key))
+        .map(|(key, (path, mut threads))| {
+            seen_keys.insert(key);
             threads.sort_by(|a, b| b.updated.cmp(&a.updated));
             let name = display_name(&path);
             Project { path, name, threads }
         })
-        .filter(|p: &Project| !hidden().contains(&p.path))
         .collect();
-    let hide = hidden();
     for path in known() {
-        if !hide.contains(&path) && !projects.iter().any(|p| p.path == path) && std::path::Path::new(&path).is_dir() {
+        let key = norm_path(&path);
+        if !key.is_empty() && !hide.contains(&key) && !seen_keys.contains(&key) && Path::new(&path).is_dir() {
+            seen_keys.insert(key);
             let name = display_name(&path);
             projects.push(Project { path, name, threads: vec![] });
         }
@@ -250,29 +399,61 @@ pub fn search_content(query: &str) -> std::collections::HashSet<String> {
 }
 
 pub fn hidden() -> Vec<String> {
-    crate::db::pref("hidden_projects").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+    let raw: Vec<String> = crate::db::pref("hidden_projects").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for p in raw {
+        let norm = norm_path(&p);
+        if !norm.is_empty() && seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+pub fn is_hidden(path: &str) -> bool {
+    let key = norm_path(path);
+    if key.is_empty() {
+        return false;
+    }
+    hidden().iter().any(|h| h == &key)
 }
 
 pub fn set_hidden(path: &str, hide: bool) {
+    let key = norm_path(path);
+    if key.is_empty() {
+        return;
+    }
     if hide {
-        let mut k = known();
-        k.retain(|p| p != path);
-        let _ = crate::db::set_pref("known_projects", serde_json::json!(k));
+        forget(path);
     }
     let mut list = hidden();
-    list.retain(|p| p != path);
+    list.retain(|p| p != &key);
     if hide {
-        list.push(path.to_string());
+        list.push(key);
     }
     let _ = crate::db::set_pref("hidden_projects", serde_json::json!(list));
 }
 
+pub fn delete_thread_row(id: &str) {
+    let remaining: Vec<crate::db::ThreadRow> = crate::db::cached_threads().into_iter().filter(|r| r.id != id).collect();
+    let _ = crate::db::replace_threads(remaining);
+}
+
 pub fn delete(id: &str) -> Result<(), String> {
-    use std::io::Write;
-    let home = dirs::home_dir().ok_or("no home folder")?;
+    let root = dirs::home_dir().ok_or("no home folder")?.join(".vouy/sessions/v2");
     let line = serde_json::json!({"op": "del", "id": id, "ts": now_ms()}).to_string();
-    let mut f = std::fs::OpenOptions::new().append(true).open(home.join(".vouy/sessions/v2/index.jsonl")).map_err(|e| e.to_string())?;
-    f.write_all(crate::import::format_v2_event(&line[..line.len()-1]).as_bytes()).map_err(|e| e.to_string())
+    let formatted = crate::import::format_v2_event(&line[..line.len() - 1]);
+    append_v2_index_line(&root.join("index.jsonl"), &formatted)?;
+    delete_thread_row(id);
+    set_archived(id, false);
+    if !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
+        let session_dir = root.join(id);
+        if session_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&session_dir);
+        }
+    }
+    Ok(())
 }
 
 pub fn now_ms() -> u64 {
@@ -291,5 +472,38 @@ pub fn ago(ms: u64) -> String {
         86400..2592000 => crate::tf!("{n}d", n = s / 86400),
         2592000..31536000 => format!("{}mo", s / 2592000),
         _ => format!("{}y", s / 31536000),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn norm_path_handles_windows_and_unix() {
+        assert_eq!(norm_path("/Users/alex/repo/"), "/Users/alex/repo");
+        assert_eq!(norm_path("/"), "/");
+        assert_eq!(norm_path(r"\\?\C:\Users\Alex\Repo\"), norm_path("c:/users/alex/repo"));
+        assert_eq!(norm_path(r"  C:\Users\Alex\Repo \  "), "c:/users/alex/repo");
+        assert_eq!(norm_path(r"C:\"), "c:/");
+        assert_eq!(norm_path(r"\\?\UNC\Server\Share\Dir\"), "//server/share/dir");
+        assert_eq!(norm_path(r"\\?\unc\SERVER\share\dir "), "//server/share/dir");
+        assert_eq!(norm_path(""), "");
+    }
+
+    #[test]
+    fn append_v2_index_line_creates_and_guards_newline() {
+        let dir = std::env::temp_dir().join(format!("vouy-threads-test-{}", now_ms()));
+        let idx = dir.join("sessions/v2/index.jsonl");
+        std::fs::create_dir_all(idx.parent().unwrap()).unwrap();
+        // Write a line without trailing newline
+        std::fs::write(&idx, r#"{"op":"put","id":"a"}"#).unwrap();
+        append_v2_index_line(&idx, "{\"op\":\"del\",\"id\":\"a\"}\n").unwrap();
+        let content = std::fs::read_to_string(&idx).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], r#"{"op":"put","id":"a"}"#);
+        assert_eq!(lines[1], r#"{"op":"del","id":"a"}"#);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

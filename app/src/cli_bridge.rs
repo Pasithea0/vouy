@@ -1,17 +1,47 @@
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 const BASE_PORT: u16 = 11437;
 const MAX_BODY: usize = 16 * 1024 * 1024;
+const CACHE_TTL: Duration = Duration::from_secs(60);
 static PORT: AtomicU16 = AtomicU16::new(0);
 
 pub const CLAUDE_PROVIDER: &str = "claude-code";
 pub const AGY_PROVIDER: &str = "antigravity";
+
+static BIN_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<PathBuf>)>>> = OnceLock::new();
+
+#[derive(Default)]
+struct AgyModelsCache {
+    models: Vec<(String, String)>,
+    updated_at: Option<Instant>,
+    refreshing: bool,
+}
+
+static AGY_MODELS_CACHE: OnceLock<Mutex<AgyModelsCache>> = OnceLock::new();
+
+fn cached_binary(binary: &str) -> Option<PathBuf> {
+    let cache = BIN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, path)) = guard.get(binary)
+        && ts.elapsed() < CACHE_TTL
+    {
+        return path.clone();
+    }
+    let resolved = crate::integrations::resolve_binary(binary);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(binary.to_string(), (Instant::now(), resolved.clone()));
+    }
+    resolved
+}
 
 pub fn port() -> u16 {
     PORT.load(Ordering::Relaxed)
@@ -36,6 +66,13 @@ pub fn start() {
         }
     }
     let Some(listener) = listener else { return };
+    // Warm binary & agy model caches in the background so UI/model lookups stay instant.
+    std::thread::spawn(|| {
+        let _ = cached_binary("claude");
+        if cached_binary("agy").is_some() {
+            let _ = agy_models();
+        }
+    });
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             std::thread::spawn(move || handle(stream));
@@ -43,8 +80,8 @@ pub fn start() {
     });
 }
 
-pub fn agy_models() -> Vec<(String, String)> {
-    let Some(bin) = crate::integrations::resolve_binary("agy") else { return vec![] };
+fn fetch_agy_models_uncached() -> Vec<(String, String)> {
+    let Some(bin) = cached_binary("agy") else { return vec![] };
     let Ok(out) = crate::engine::silent_cmd(bin).arg("models").stdin(Stdio::null()).stderr(Stdio::null()).output() else {
         return vec![];
     };
@@ -68,12 +105,90 @@ pub fn agy_models() -> Vec<(String, String)> {
         .collect()
 }
 
+pub fn agy_models() -> Vec<(String, String)> {
+    let cache = AGY_MODELS_CACHE.get_or_init(|| Mutex::new(AgyModelsCache::default()));
+    let (should_sync, should_bg, snapshot) = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.updated_at {
+            Some(ts) if ts.elapsed() < CACHE_TTL => return guard.models.clone(),
+            Some(_) => {
+                let bg = !guard.refreshing;
+                if bg {
+                    guard.refreshing = true;
+                }
+                (false, bg, guard.models.clone())
+            }
+            None => {
+                if guard.refreshing {
+                    return guard.models.clone();
+                }
+                guard.refreshing = true;
+                (true, false, Vec::new())
+            }
+        }
+    };
+    if should_bg {
+        std::thread::spawn(move || {
+            let fresh = fetch_agy_models_uncached();
+            let cache = AGY_MODELS_CACHE.get_or_init(|| Mutex::new(AgyModelsCache::default()));
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !fresh.is_empty() || guard.models.is_empty() {
+                guard.models = fresh;
+            }
+            guard.updated_at = Some(Instant::now());
+            guard.refreshing = false;
+        });
+        return snapshot;
+    }
+    if should_sync {
+        let fresh = fetch_agy_models_uncached();
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.models = fresh.clone();
+        guard.updated_at = Some(Instant::now());
+        guard.refreshing = false;
+        return fresh;
+    }
+    snapshot
+}
+
 pub fn claude_models() -> Vec<(String, String)> {
     vec![
         ("claude-sonnet-4-5".into(), "Claude Sonnet 4.5".into()),
         ("claude-opus-4-5".into(), "Claude Opus 4.5".into()),
         ("claude-haiku-4-5".into(), "Claude Haiku 4.5".into()),
     ]
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        if reader.read_line(&mut size_line).ok()? == 0 {
+            break;
+        }
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(hex, 16).ok()?;
+        if chunk_size == 0 {
+            // Consume trailing headers/CRLF after final 0-size chunk.
+            loop {
+                let mut trailer = String::new();
+                if reader.read_line(&mut trailer).ok()? == 0 || trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
+            break;
+        }
+        if body.len().saturating_add(chunk_size) > MAX_BODY {
+            return None;
+        }
+        let start = body.len();
+        body.resize(start + chunk_size, 0);
+        reader.read_exact(&mut body[start..]).ok()?;
+        // Consume CRLF after chunk payload.
+        let mut crlf = String::new();
+        let _ = reader.read_line(&mut crlf);
+    }
+    Some(body)
 }
 
 fn read_http(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
@@ -84,21 +199,30 @@ fn read_http(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
     let method = parts.next()?.to_string();
     let path = parts.next()?.to_string();
     let mut len = 0usize;
+    let mut chunked = false;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).ok()? == 0 || line == "\r\n" || line == "\n" {
             break;
         }
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            len = v.trim().parse::<usize>().unwrap_or(0).min(MAX_BODY);
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse::<usize>().unwrap_or(0).min(MAX_BODY);
+            } else if key.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
         }
     }
-    let mut body = vec![0u8; len];
-    if len > 0 {
-        reader.read_exact(&mut body).ok()?;
-    }
+    let body = if chunked {
+        read_chunked_body(&mut reader)?
+    } else {
+        let mut body = vec![0u8; len];
+        if len > 0 {
+            reader.read_exact(&mut body).ok()?;
+        }
+        body
+    };
     Some((method, path, body))
 }
 
@@ -139,27 +263,292 @@ fn build_prompt(messages: &[Value]) -> String {
     out.trim().to_string()
 }
 
-fn run_cli_prompt(forced_provider: Option<&str>, model: &str, prompt: &str) -> Result<String, String> {
-    let (binary, model_id) = match forced_provider {
-        Some(AGY_PROVIDER) => ("agy", model.strip_prefix("antigravity/").unwrap_or(model)),
-        Some(CLAUDE_PROVIDER) => ("claude", model.strip_prefix("claude-code/").unwrap_or(model)),
+fn resolve_cli_target<'a>(forced_provider: Option<&str>, model: &'a str) -> Result<(&'static str, &'a str), String> {
+    match forced_provider {
+        Some(AGY_PROVIDER) => Ok(("agy", model.strip_prefix("antigravity/").unwrap_or(model))),
+        Some(CLAUDE_PROVIDER) => Ok(("claude", model.strip_prefix("claude-code/").unwrap_or(model))),
         _ => {
             if let Some(m) = model.strip_prefix("antigravity/") {
-                ("agy", m)
+                Ok(("agy", m))
             } else if let Some(m) = model.strip_prefix("claude-code/") {
-                ("claude", m)
+                Ok(("claude", m))
             } else {
-                return Err(format!("Unknown CLI provider for model: {model}"));
+                Err(format!("Unknown CLI provider for model: {model}"))
             }
         }
+    }
+}
+
+fn extract_claude_stream_text(v: &Value, emitted_delta: &mut bool) -> Option<String> {
+    match v["type"].as_str()? {
+        "stream_event" => {
+            let ev = &v["event"];
+            if ev["type"].as_str() == Some("content_block_delta")
+                && ev["delta"]["type"].as_str() == Some("text_delta")
+                && let Some(text) = ev["delta"]["text"].as_str()
+                && !text.is_empty()
+            {
+                *emitted_delta = true;
+                return Some(text.to_string());
+            }
+            None
+        }
+        "content_block_delta" => {
+            if v["delta"]["type"].as_str() == Some("text_delta")
+                && let Some(text) = v["delta"]["text"].as_str()
+                && !text.is_empty()
+            {
+                *emitted_delta = true;
+                return Some(text.to_string());
+            }
+            None
+        }
+        "assistant" if !*emitted_delta => {
+            let text: String = v["message"]["content"]
+                .as_array()?
+                .iter()
+                .filter(|b| b["type"].as_str() == Some("text"))
+                .filter_map(|b| b["text"].as_str())
+                .collect();
+            if text.is_empty() {
+                None
+            } else {
+                *emitted_delta = true;
+                Some(text)
+            }
+        }
+        "result" if !*emitted_delta => {
+            let text = v["result"].as_str()?.to_string();
+            if text.is_empty() {
+                None
+            } else {
+                *emitted_delta = true;
+                Some(text)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn write_sse_delta(stream: &mut TcpStream, id: &str, now: u64, model: &str, first: bool, text: &str) -> std::io::Result<()> {
+    let delta = if first {
+        json!({"role": "assistant", "content": text})
+    } else {
+        json!({"content": text})
     };
-    let args = ["-p", prompt, "--model", model_id, "--output-format", "text"];
-    let bin = crate::integrations::resolve_binary(binary).ok_or_else(|| format!("{binary} CLI not found"))?;
-    let out = crate::engine::silent_cmd(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
+    let chunk = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": now,
+        "model": model,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+    });
+    stream.write_all(format!("data: {chunk}\n\n").as_bytes())?;
+    stream.flush()
+}
+
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> Option<&mut std::process::Child> {
+        self.0.as_mut()
+    }
+
+    fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
+        if let Some(mut c) = self.0.take() {
+            c.wait()
+        } else {
+            Err(std::io::Error::other("child already waited"))
+        }
+    }
+
+    fn kill_and_wait(mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn spawn_stderr_drain(stderr: Option<std::process::ChildStderr>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let Some(mut err) = stderr else {
+            return String::new();
+        };
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        const MAX_ERR: usize = 64 * 1024;
+        while let Ok(n) = err.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            if buf.len() < MAX_ERR {
+                let take = (MAX_ERR - buf.len()).min(n);
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        String::from_utf8_lossy(&buf).trim().to_string()
+    })
+}
+
+fn stream_cli_prompt(stream: &mut TcpStream, forced_provider: Option<&str>, model: &str, prompt: &str, now: u64) -> Result<(), String> {
+    let (binary, model_id) = resolve_cli_target(forced_provider, model)?;
+    let bin = cached_binary(binary).ok_or_else(|| format!("{binary} CLI not found"))?;
+    let is_claude = binary == "claude";
+
+    let mut cmd = crate::engine::silent_cmd(bin);
+    if is_claude {
+        cmd.args([
+            "-p",
+            "--model",
+            model_id,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+        ])
+        .stdin(Stdio::piped());
+    } else {
+        cmd.args(["-p", prompt, "--model", model_id, "--output-format", "text"])
+            .stdin(Stdio::null());
+    }
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| e.to_string())?;
+    let mut guard = ChildGuard::new(child);
+
+    if is_claude
+        && let Some(mut stdin) = guard.as_mut().and_then(|c| c.stdin.take())
+    {
+        let payload = prompt.to_string();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(payload.as_bytes());
+        });
+    }
+
+    let stderr_handle = spawn_stderr_drain(guard.as_mut().and_then(|c| c.stderr.take()));
+
+    let Some(stdout) = guard.as_mut().and_then(|c| c.stdout.take()) else {
+        guard.kill_and_wait();
+        return Err(format!("{binary} produced no stdout"));
+    };
+
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    if stream.write_all(hdr.as_bytes()).is_err() || stream.flush().is_err() {
+        guard.kill_and_wait();
+        return Ok(());
+    }
+
+    let id = format!("chatcmpl-cli-{now}");
+    let mut reader = BufReader::new(stdout);
+    let mut raw_line = Vec::new();
+    let mut first = true;
+    let mut emitted_delta = false;
+
+    loop {
+        raw_line.clear();
+        match reader.read_until(b'\n', &mut raw_line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let line = String::from_utf8_lossy(&raw_line);
+        let text_opt = if is_claude {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                None
+            } else if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                extract_claude_stream_text(&v, &mut emitted_delta)
+            } else {
+                // Fallback if Claude emitted plain text instead of NDJSON.
+                emitted_delta = true;
+                Some(line.into_owned())
+            }
+        } else if line.is_empty() {
+            None
+        } else {
+            Some(line.into_owned())
+        };
+
+        if let Some(text) = text_opt
+            && !text.is_empty()
+        {
+            if write_sse_delta(stream, &id, now, model, first, &text).is_err() {
+                // Client TCP socket disconnected mid-stream: kill CLI child immediately.
+                guard.kill_and_wait();
+                return Ok(());
+            }
+            first = false;
+        }
+    }
+
+    let status = guard.wait();
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+    if first && let Ok(st) = status && !st.success() {
+        let msg = if !stderr_text.is_empty() {
+            stderr_text
+        } else {
+            format!("{binary} exited with {st}")
+        };
+        let _ = write_sse_delta(stream, &id, now, model, true, &format!("Error: {msg}"));
+    }
+
+    let done = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": now,
+        "model": model,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+    });
+    let _ = stream.write_all(format!("data: {done}\n\ndata: [DONE]\n\n").as_bytes());
+    let _ = stream.flush();
+    Ok(())
+}
+
+fn run_cli_prompt(forced_provider: Option<&str>, model: &str, prompt: &str) -> Result<String, String> {
+    let (binary, model_id) = resolve_cli_target(forced_provider, model)?;
+    let bin = cached_binary(binary).ok_or_else(|| format!("{binary} CLI not found"))?;
+    let is_claude = binary == "claude";
+
+    let mut cmd = crate::engine::silent_cmd(bin);
+    if is_claude {
+        cmd.args(["-p", "--model", model_id, "--output-format", "text"])
+            .stdin(Stdio::piped());
+    } else {
+        cmd.args(["-p", prompt, "--model", model_id, "--output-format", "text"])
+            .stdin(Stdio::null());
+    }
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    if is_claude
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let payload = prompt.to_string();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(payload.as_bytes());
+        });
+    }
+
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -189,7 +578,7 @@ fn handle(mut stream: TcpStream) {
                 data.push(json!({"id": format!("antigravity/{id}"), "object": "model", "name": label, "owned_by": AGY_PROVIDER}));
             }
         }
-        if matches!(provider, None | Some(CLAUDE_PROVIDER)) && crate::integrations::resolve_binary("claude").is_some() {
+        if matches!(provider, None | Some(CLAUDE_PROVIDER)) && cached_binary("claude").is_some() {
             for (id, label) in claude_models() {
                 data.push(json!({"id": format!("claude-code/{id}"), "object": "model", "name": label, "owned_by": CLAUDE_PROVIDER}));
             }
@@ -210,35 +599,23 @@ fn handle(mut stream: TcpStream) {
             return;
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        if stream_mode {
+            if let Err(e) = stream_cli_prompt(&mut stream, provider, model, &prompt, now) {
+                let err = json!({"error": {"message": e}}).to_string();
+                respond(&mut stream, "502 Bad Gateway", "application/json", err.as_bytes());
+            }
+            return;
+        }
         match run_cli_prompt(provider, model, &prompt) {
             Ok(reply) => {
-                if stream_mode {
-                    let chunk = json!({
-                        "id": format!("chatcmpl-cli-{now}"),
-                        "object": "chat.completion.chunk",
-                        "created": now,
-                        "model": model,
-                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": reply}, "finish_reason": null}]
-                    });
-                    let done = json!({
-                        "id": format!("chatcmpl-cli-{now}"),
-                        "object": "chat.completion.chunk",
-                        "created": now,
-                        "model": model,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
-                    });
-                    let sse = format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n");
-                    respond(&mut stream, "200 OK", "text/event-stream", sse.as_bytes());
-                } else {
-                    let resp = json!({
-                        "id": format!("chatcmpl-cli-{now}"),
-                        "object": "chat.completion",
-                        "created": now,
-                        "model": model,
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}]
-                    }).to_string();
-                    respond(&mut stream, "200 OK", "application/json", resp.as_bytes());
-                }
+                let resp = json!({
+                    "id": format!("chatcmpl-cli-{now}"),
+                    "object": "chat.completion",
+                    "created": now,
+                    "model": model,
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}]
+                }).to_string();
+                respond(&mut stream, "200 OK", "application/json", resp.as_bytes());
             }
             Err(e) => {
                 let err = json!({"error": {"message": e}}).to_string();
@@ -266,4 +643,23 @@ fn isolates_provider_routes() {
     assert_eq!(parse_route("/antigravity/v1/models"), (Some(AGY_PROVIDER), "/v1/models"));
     assert_eq!(parse_route("/claude-code/v1/chat/completions"), (Some(CLAUDE_PROVIDER), "/v1/chat/completions"));
     assert_eq!(parse_route("/v1/models"), (None, "/v1/models"));
+}
+
+#[test]
+fn decodes_chunked_http_body() {
+    let raw = b"5\r\nHello\r\n7;ext=1\r\n, world\r\n0\r\n\r\n";
+    let mut reader = BufReader::new(&raw[..]);
+    let decoded = read_chunked_body(&mut reader).expect("chunked");
+    assert_eq!(decoded, b"Hello, world");
+}
+
+#[test]
+fn extracts_claude_stream_deltas_without_duplicating_result() {
+    let mut emitted = false;
+    let d1 = json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi "}}});
+    let d2 = json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "there"}});
+    let res = json!({"type": "result", "result": "Hi there"});
+    assert_eq!(extract_claude_stream_text(&d1, &mut emitted).as_deref(), Some("Hi "));
+    assert_eq!(extract_claude_stream_text(&d2, &mut emitted).as_deref(), Some("there"));
+    assert_eq!(extract_claude_stream_text(&res, &mut emitted), None);
 }

@@ -31,6 +31,13 @@ pub struct Server {
     pub tools: Option<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum MarketSource {
+    #[default]
+    LobeHub,
+    Smithery,
+}
+
 #[derive(Clone, Debug)]
 pub struct MarketItem {
     pub id: String,
@@ -49,12 +56,19 @@ pub struct MarketItem {
     pub featured: bool,
     pub starter: bool,
     pub is_mcp: bool,
+    pub source: MarketSource,
+    pub mcp_url: Option<String>,
+    pub mcp_command: Option<(String, Vec<String>)>,
 }
 
 pub struct Ext {
     market: [Vec<MarketItem>; 2],
     pages: [usize; 2],
     loading: [bool; 2],
+    market_source: MarketSource,
+    smithery_items: Vec<MarketItem>,
+    smithery_loading: bool,
+    smithery_loaded: bool,
     tag: [String; 2],
     selected: [Option<String>; 2],
     subtab: [usize; 2],
@@ -63,6 +77,7 @@ pub struct Ext {
     pub open: bool,
     pub tab: Tab,
     pub search: Entity<TextInput>,
+    pub quick_install: Entity<TextInput>,
     pub name: Entity<TextInput>,
     pub target: Entity<TextInput>,
     pub agent_name: Entity<TextInput>,
@@ -122,6 +137,7 @@ fn spawn_telegram_process(token: &str, owner: &str, models: &str, allow_all: boo
 impl Ext {
     pub fn new(cx: &mut Context<VouyApp>) -> (Self, Vec<Subscription>) {
         let search = cx.new(|cx| TextInput::new("Search marketplace, tags, servers, and skills...", cx).translated());
+        let quick_install = cx.new(|cx| TextInput::new("Quick install: MCP URL, npx command, @scope/pkg, or github.com/user/repo", cx).translated());
         let name = cx.new(|cx| TextInput::new("Name", cx).translated());
         let target = cx.new(|cx| TextInput::new("URL or command", cx).translated());
         let agent_name = cx.new(|cx| TextInput::new("Agent name", cx).translated());
@@ -158,7 +174,7 @@ impl Ext {
         } else {
             (None, None)
         };
-        let subs = [&search, &name, &target, &agent_name, &repo, &tg_token, &tg_owner, &tg_models]
+        let subs = [&search, &quick_install, &name, &target, &agent_name, &repo, &tg_token, &tg_owner, &tg_models]
             .iter()
             .map(|e| cx.subscribe(*e, |_, _, _: &InputEvent, cx| cx.notify()))
             .collect();
@@ -167,6 +183,10 @@ impl Ext {
                 market: Default::default(),
                 pages: [0; 2],
                 loading: [false; 2],
+                market_source: MarketSource::LobeHub,
+                smithery_items: Vec::new(),
+                smithery_loading: false,
+                smithery_loaded: false,
                 tag: ["All".into(), "All".into()],
                 selected: [None, None],
                 subtab: [0, 0],
@@ -175,6 +195,7 @@ impl Ext {
                 open: false,
                 tab: Tab::Connectors,
                 search,
+                quick_install,
                 name,
                 target,
                 agent_name,
@@ -319,40 +340,311 @@ fn list_servers() -> Vec<Server> {
         .unwrap_or_default()
 }
 
-fn launch_mcp_login(name: &str) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let cmd = format!("'{}' mcp login '{}'", exe.display().to_string().replace('\'', "'\\''"), name.replace('\'', "'\\''"));
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("osascript")
-            .args([
-                "-e",
-                &format!(r#"tell application "Terminal" to do script "{cmd}""#),
-                "-e",
-                r#"tell application "Terminal" to activate"#,
-            ])
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        return Ok(());
+fn curl_json(url: &str, timeout_secs: u64) -> Option<Value> {
+    let t = timeout_secs.to_string();
+    let out = engine::silent_cmd("curl")
+        .args(["-q", "-fsSL", "--max-time", &t, "-H", "Accept: application/json", "-A", "Vouy/1.0", url])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("cmd.exe")
-            .creation_flags(0x10)
-            .args(["/d", "/k", &format!("\"{}\" mcp login \"{name}\"", exe.display())])
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        return Ok(());
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn url_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
     }
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("x-terminal-emulator")
-            .args(["-e", exe.to_string_lossy().as_ref(), "mcp", "login", name])
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        return Ok(());
+    out
+}
+
+enum McpInstallSpec {
+    Http(String),
+    Stdio(String, Vec<String>),
+}
+
+fn json_str_args(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+fn clean_http_url(raw: &str) -> Option<String> {
+    let u = raw.trim();
+    if !(u.starts_with("http://") || u.starts_with("https://")) || u.chars().any(char::is_whitespace) {
+        return None;
     }
+    let after_scheme = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://"))?;
+    let host = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return None;
+    }
+    Some(u.to_string())
+}
+
+fn split_stdio_command(raw_cmd: &str, mut args: Vec<String>) -> Option<(String, Vec<String>)> {
+    let cmd = raw_cmd.trim();
+    if cmd.is_empty() {
+        return None;
+    }
+    if args.is_empty() && cmd.contains(char::is_whitespace) {
+        let mut parts = cmd.split_whitespace().map(str::to_string);
+        let head = parts.next()?;
+        args = parts.collect();
+        return Some((head, args));
+    }
+    Some((cmd.to_string(), args))
+}
+
+fn extract_mcp_spec_from_json(v: &Value) -> Option<McpInstallSpec> {
+    if let Some(spec) = extract_mcp_spec_inner(v) {
+        return Some(spec);
+    }
+    for nested in ["manifest", "data"] {
+        if v[nested].is_object()
+            && let Some(spec) = extract_mcp_spec_inner(&v[nested])
+        {
+            return Some(spec);
+        }
+    }
+    None
+}
+
+fn extract_mcp_spec_inner(v: &Value) -> Option<McpInstallSpec> {
+    // 1. Direct HTTP/SSE URL fields
+    for candidate in [
+        v["config"]["url"].as_str(),
+        v["mcp"]["url"].as_str(),
+        v["url"].as_str(),
+        v["serverUrl"].as_str(),
+        v["deploymentUrl"].as_str(),
+        v["endpoint"].as_str(),
+    ] {
+        if let Some(u) = candidate.and_then(clean_http_url)
+            && !u.contains("github.com")
+            && !u.contains("lobehub.com")
+            && !u.contains("npmjs.com")
+        {
+            return Some(McpInstallSpec::Http(u));
+        }
+    }
+
+    // 2. Direct stdio command + args
+    for obj in [&v["config"], &v["stdio"], &v["mcp"], v] {
+        if let Some(cmd_raw) = obj["command"].as_str()
+            && let Some((cmd, args)) = split_stdio_command(cmd_raw, json_str_args(&obj["args"]))
+        {
+            return Some(McpInstallSpec::Stdio(cmd, args));
+        }
+    }
+
+    // 3. LobeHub deploymentOptions / Smithery connections arrays
+    for arr_key in ["deploymentOptions", "connections"] {
+        if let Some(arr) = v[arr_key].as_array() {
+            // Prefer remote HTTP/SSE if available
+            for opt in arr {
+                let conn = if opt["connection"].is_object() { &opt["connection"] } else { opt };
+                for url_key in ["deploymentUrl", "url", "endpoint"] {
+                    if let Some(u) = conn[url_key].as_str().and_then(clean_http_url) {
+                        return Some(McpInstallSpec::Http(u));
+                    }
+                }
+            }
+            // Otherwise check stdio connection or npx/uvx package
+            for opt in arr {
+                let conn = if opt["connection"].is_object() { &opt["connection"] } else { opt };
+                if let Some(cmd_raw) = conn["command"].as_str()
+                    && let Some((cmd, args)) = split_stdio_command(cmd_raw, json_str_args(&conn["args"]))
+                {
+                    return Some(McpInstallSpec::Stdio(cmd, args));
+                }
+                let method = opt["installationMethod"].as_str().unwrap_or("");
+                if let Some(pkg) = opt["packageName"]
+                    .as_str()
+                    .or_else(|| conn["packageName"].as_str())
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty() && !p.chars().any(char::is_whitespace))
+                {
+                    if method.eq_ignore_ascii_case("uv") || method.eq_ignore_ascii_case("uvx") || method.eq_ignore_ascii_case("pypi") {
+                        return Some(McpInstallSpec::Stdio("uvx".into(), vec![pkg.to_string()]));
+                    }
+                    return Some(McpInstallSpec::Stdio("npx".into(), vec!["-y".into(), pkg.to_string()]));
+                }
+            }
+        }
+    }
+
+    // 4. Package name fallback
+    for pkg_key in ["packageName", "npm", "package"] {
+        if let Some(pkg) = v[pkg_key]
+            .as_str()
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && !p.chars().any(char::is_whitespace))
+        {
+            return Some(McpInstallSpec::Stdio("npx".into(), vec!["-y".into(), pkg.to_string()]));
+        }
+    }
+
+    None
+}
+
+fn fetch_smithery_items(query: &str) -> Option<Vec<MarketItem>> {
+    let q = url_encode_query(query.trim());
+    let url = if q.is_empty() {
+        "https://registry.smithery.ai/servers?pageSize=24".to_string()
+    } else {
+        format!("https://registry.smithery.ai/servers?q={q}&pageSize=24")
+    };
+    let v = curl_json(&url, 10)?;
+    let arr = v["servers"].as_array()?;
+    let mut items = Vec::with_capacity(arr.len());
+    for s in arr {
+        let id = s["qualifiedName"].as_str().or_else(|| s["id"].as_str()).unwrap_or("").trim();
+        if id.is_empty() {
+            continue;
+        }
+        let title = s["displayName"]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| title_case_slug(id));
+        let author = id.split('/').next().unwrap_or("smithery").trim_start_matches('@').to_string();
+        let description = s["description"].as_str().unwrap_or("MCP server from Smithery registry.").trim().to_string();
+        let avatar_url = s["iconUrl"].as_str().filter(|u| u.starts_with("https://")).unwrap_or("").to_string();
+        let cached = if !avatar_url.is_empty() {
+            let p = avatar_cache_path(&avatar_url);
+            if p.is_file() { Some(p) } else { None }
+        } else {
+            None
+        };
+        let use_count = s["useCount"].as_u64().unwrap_or(0);
+        let installs = if use_count >= 1000 {
+            format!("{:.1}k", use_count as f64 / 1000.0)
+        } else if use_count > 0 {
+            use_count.to_string()
+        } else {
+            String::new()
+        };
+        let github_url = s["homepage"].as_str().filter(|u| u.starts_with("https://github.com/")).unwrap_or("").to_string();
+        let page_url = format!("https://smithery.ai/server/{id}");
+        let mcp_url = s["deploymentUrl"].as_str().and_then(clean_http_url);
+        let remote = s["remote"].as_bool().unwrap_or(false);
+        let category = if remote { "Remote".into() } else { "Smithery".into() };
+        items.push(MarketItem {
+            id: id.to_string(),
+            title,
+            author,
+            description,
+            category,
+            rating: String::new(),
+            rating_val: if s["verified"].as_bool().unwrap_or(false) { 4.8 } else { 0.0 },
+            installs,
+            stars: String::new(),
+            avatar_url,
+            avatar_path: cached,
+            github_url,
+            page_url,
+            featured: s["verified"].as_bool().unwrap_or(false),
+            starter: false,
+            is_mcp: true,
+            source: MarketSource::Smithery,
+            mcp_url,
+            mcp_command: None,
+        });
+    }
+    Some(items)
+}
+
+fn resolve_mcp_install(item: &MarketItem) -> Result<(String, McpInstallSpec), String> {
+    let mut name = slug(&item.id);
+    if name.is_empty() {
+        name = slug(&item.title);
+    }
+    if name.len() > 40 {
+        name.truncate(40);
+        name = name.trim_end_matches('-').to_string();
+    }
+    if name.is_empty() {
+        return Err("Invalid MCP server identifier".into());
+    }
+    if let Some(u) = item.mcp_url.as_deref().and_then(clean_http_url) {
+        return Ok((name, McpInstallSpec::Http(u)));
+    }
+    if let Some((cmd, args)) = &item.mcp_command
+        && let Some((c, a)) = split_stdio_command(cmd, args.clone())
+    {
+        return Ok((name, McpInstallSpec::Stdio(c, a)));
+    }
+
+    match item.source {
+        MarketSource::LobeHub => {
+            let encoded = url_encode_query(&item.id);
+            for url in [
+                format!("https://market.lobehub.com/api/v1/plugins/{encoded}/manifest"),
+                format!("https://market.lobehub.com/api/v1/plugins/{encoded}"),
+            ] {
+                if let Some(v) = curl_json(&url, 10)
+                    && let Some(spec) = extract_mcp_spec_from_json(&v)
+                {
+                    return Ok((name, spec));
+                }
+            }
+            // Fallback: try Smithery registry lookup by id or title
+            if let Some(v) = curl_json(&format!("https://registry.smithery.ai/servers/{encoded}"), 8)
+                && let Some(spec) = extract_mcp_spec_from_json(&v)
+            {
+                return Ok((name, spec));
+            }
+            if item.id.starts_with('@') && item.id.contains('/') {
+                return Ok((name, McpInstallSpec::Stdio("npx".into(), vec!["-y".into(), item.id.clone()])));
+            }
+            Err(format!("Could not fetch install manifest for {}", item.title))
+        }
+        MarketSource::Smithery => {
+            let encoded_path = item
+                .id
+                .split('/')
+                .map(url_encode_query)
+                .collect::<Vec<_>>()
+                .join("/");
+            let detail_url = format!("https://registry.smithery.ai/servers/{encoded_path}");
+            if let Some(v) = curl_json(&detail_url, 10)
+                && let Some(spec) = extract_mcp_spec_from_json(&v)
+            {
+                return Ok((name, spec));
+            }
+            // Fallback: Smithery CLI runner via npx
+            Ok((
+                name,
+                McpInstallSpec::Stdio(
+                    "npx".into(),
+                    vec!["-y".into(), "@smithery/cli@latest".into(), "run".into(), item.id.clone()],
+                ),
+            ))
+        }
+    }
+}
+
+fn mcp_add_args(name: &str, spec: McpInstallSpec) -> Vec<String> {
+    let mut args = vec!["mcp".into(), "add".into(), "--global".into(), "--no-login".into(), name.to_string()];
+    match spec {
+        McpInstallSpec::Http(url) => args.push(url),
+        McpInstallSpec::Stdio(cmd, cmd_args) => {
+            args.push("--".into());
+            args.push(cmd);
+            args.extend(cmd_args);
+        }
+    }
+    args
 }
 
 fn agents_dir() -> PathBuf {
@@ -474,7 +766,8 @@ fn extract_github_urls(html: &str) -> HashMap<String, String> {
         if url.ends_with(".png") || url.ends_with(".jpg") || url.len() <= marker.len() + 2 {
             continue;
         }
-        let after = &html[pos..html.len().min(pos + 220)];
+        let limit = html.floor_char_boundary(html.len().min(pos + 220));
+        let after = &html[pos..limit];
         if let Some(q) = after.find("\\\"") {
             let id_start = q + 2;
             if let Some(q2) = after[id_start..].find("\\\"") {
@@ -615,6 +908,9 @@ fn parse_lobehub_items(html: &str, is_mcp: bool) -> Vec<MarketItem> {
             featured,
             starter: false,
             is_mcp,
+            source: MarketSource::LobeHub,
+            mcp_url: None,
+            mcp_command: None,
         });
     }
 
@@ -641,6 +937,9 @@ fn starter_market_items() -> Vec<MarketItem> {
             featured: true,
             starter: true,
             is_mcp: false,
+            source: MarketSource::LobeHub,
+            mcp_url: None,
+            mcp_command: None,
         })
         .collect()
 }
@@ -791,6 +1090,188 @@ impl VouyApp {
         .detach();
     }
 
+    fn start_mcp_login(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.ext.busy.is_some() {
+            return;
+        }
+        self.ext.busy = Some(name.clone());
+        self.ext.status = Some((true, crate::tf!("Opening sign-in for {name} in your browser…", name = name)));
+        cx.notify();
+        let n2 = name.clone();
+        let task = cx.background_executor().spawn(async move {
+            let out = engine::command()
+                .args(["mcp", "login", &n2])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| e.to_string())?;
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            if out.status.success() {
+                let line = stdout
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .last()
+                    .map(|l| l.trim().to_string())
+                    .unwrap_or_else(|| crate::tf!("Signed in to {name}", name = n2));
+                Ok(line)
+            } else {
+                let line = stderr
+                    .lines()
+                    .chain(stdout.lines())
+                    .filter(|l| !l.trim().is_empty())
+                    .last()
+                    .map(|l| l.trim().to_string())
+                    .unwrap_or_else(|| tr("Could not complete sign-in"));
+                Err(line)
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.ext.busy = None;
+                app.ext.status = Some(match res {
+                    Ok(msg) => (true, msg),
+                    Err(e) => (false, e),
+                });
+                app.last_config.clear();
+                app.ext_refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_market_mcp(&mut self, item: MarketItem, cx: &mut Context<Self>) {
+        if self.ext.busy.is_some() {
+            return;
+        }
+        let title = item.title.clone();
+        self.ext.busy = Some(item.id.clone());
+        self.ext.status = Some((true, crate::tf!("Installing {name}…", name = title)));
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let (name, spec) = resolve_mcp_install(&item)?;
+            let is_http = matches!(spec, McpInstallSpec::Http(_));
+            let args = mcp_add_args(&name, spec);
+            run_cli(args)?;
+            Ok::<_, String>((name, is_http))
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.ext.busy = None;
+                app.ext.status = Some(match res {
+                    Ok((name, true)) => (true, crate::tf!("{name} installed — click Sign in if authentication is required", name = name)),
+                    Ok((name, false)) => (true, crate::tf!("{name} installed", name = name)),
+                    Err(e) => (false, e),
+                });
+                app.last_config.clear();
+                app.ext_refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn quick_install_entry(&mut self, idx: usize, raw: String, cx: &mut Context<Self>) {
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() || self.ext.busy.is_some() {
+            return;
+        }
+        if idx == 1 {
+            self.ext.quick_install.update(cx, |i, cx| i.clear(cx));
+            self.install_market_skill(trimmed, cx);
+            return;
+        }
+        // MCP quick-install: supports HTTP(S) URL, stdio command, @scope/pkg, or github.com/owner/repo
+        let (mut name, spec) = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let Some(url) = trimmed.split_whitespace().next().and_then(clean_http_url) else {
+                self.ext.status = Some((false, tr("Enter a valid http:// or https:// MCP URL.")));
+                cx.notify();
+                return;
+            };
+            if let Some((_, rest)) = url.split_once("github.com/") {
+                let repo = rest.trim_end_matches('/').trim_end_matches(".git");
+                let slug_name = repo.rsplit('/').next().map(slug).filter(|s| !s.is_empty()).unwrap_or_else(|| "mcpserver".into());
+                (slug_name, McpInstallSpec::Stdio("npx".into(), vec!["-y".into(), format!("github:{repo}")]))
+            } else {
+                let host = url
+                    .strip_prefix("https://")
+                    .or_else(|| url.strip_prefix("http://"))
+                    .unwrap_or(&url)
+                    .split(['/', '?', '#', ':'])
+                    .next()
+                    .unwrap_or("mcp")
+                    .split('.')
+                    .find(|p| !p.is_empty() && !matches!(*p, "mcp" | "api" | "www"))
+                    .unwrap_or("mcp");
+                let slug_name = slug(host);
+                (if slug_name.is_empty() { "mcpserver".into() } else { slug_name }, McpInstallSpec::Http(url))
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("github.com/") {
+            let repo = rest.split_whitespace().next().unwrap_or("").trim_end_matches('/').trim_end_matches(".git");
+            if repo.is_empty() {
+                self.ext.status = Some((false, tr("Enter a valid GitHub repository path.")));
+                cx.notify();
+                return;
+            }
+            let slug_name = repo.rsplit('/').next().map(slug).filter(|s| !s.is_empty()).unwrap_or_else(|| "mcpserver".into());
+            (slug_name, McpInstallSpec::Stdio("npx".into(), vec!["-y".into(), format!("github:{repo}")]))
+        } else if trimmed.contains(char::is_whitespace) {
+            let mut parts = trimmed.split_whitespace().map(str::to_string);
+            let cmd = parts.next().unwrap_or_default();
+            let args: Vec<String> = parts.collect();
+            let raw_name = args.iter().rev().find(|a| !a.starts_with('-')).map(|s| s.as_str()).unwrap_or(&cmd);
+            let slug_name = slug(raw_name.rsplit('/').next().unwrap_or(raw_name));
+            (slug_name, McpInstallSpec::Stdio(cmd, args))
+        } else {
+            // Bare npm package or @scope/pkg
+            let slug_name = slug(trimmed.rsplit('/').next().unwrap_or(&trimmed));
+            (slug_name, McpInstallSpec::Stdio("npx".into(), vec!["-y".into(), trimmed.clone()]))
+        };
+        if name.len() > 40 {
+            name.truncate(40);
+            name = name.trim_end_matches('-').to_string();
+        }
+        if name.is_empty() {
+            name = "mcpserver".into();
+        }
+        let args = mcp_add_args(&name, spec);
+        self.ext.quick_install.update(cx, |i, cx| i.clear(cx));
+        self.ext_run(name, args, "Server added", cx);
+    }
+
+    fn load_smithery(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.ext.smithery_loading {
+            return;
+        }
+        self.ext.smithery_loading = true;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move { fetch_smithery_items(&query) });
+        cx.spawn(async move |this, cx| {
+            let results = task.await;
+            let _ = this.update(cx, |a, cx| {
+                a.ext.smithery_loading = false;
+                a.ext.smithery_loaded = true;
+                if let Some(items) = results {
+                    let mut avatars = Vec::new();
+                    for it in &items {
+                        if !it.avatar_url.is_empty() && it.avatar_path.is_none() {
+                            avatars.push(it.avatar_url.clone());
+                        }
+                    }
+                    a.ext.smithery_items = items;
+                    a.ext.status = None;
+                    a.fetch_avatars(avatars, cx);
+                } else {
+                    a.ext.status = Some((false, tr("Could not reach Smithery registry. Try again.")));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn fetch_avatars(&mut self, urls: Vec<String>, cx: &mut Context<Self>) {
         let mut to_fetch = Vec::new();
         for url in urls {
@@ -803,40 +1284,70 @@ impl VouyApp {
             }
             self.ext.avatar_inflight.insert(url.clone());
             to_fetch.push((url, path));
+            if to_fetch.len() >= 24 {
+                break;
+            }
         }
         if to_fetch.is_empty() {
             return;
         }
+        let attempted: Vec<String> = to_fetch.iter().map(|(u, _)| u.clone()).collect();
         let dir = avatars_dir();
         let task = cx.background_executor().spawn(async move {
             let _ = std::fs::create_dir_all(&dir);
-            let mut done = Vec::new();
-            for (url, path) in to_fetch.into_iter().take(24) {
-                let tmp = path.with_extension("part");
-                let ok = engine::silent_cmd("curl")
-                    .args(["-q", "-fsSL", "--max-time", "8", "--max-filesize", "512000", "-o"])
-                    .arg(&tmp)
-                    .arg(&url)
-                    .status()
-                    .is_ok_and(|s| s.success());
-                if ok && tmp.is_file() && std::fs::rename(&tmp, &path).is_ok() {
-                    done.push((url, path));
-                } else {
-                    let _ = std::fs::remove_file(&tmp);
-                }
+            let queue = std::sync::Arc::new(std::sync::Mutex::new(to_fetch));
+            let done = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let workers = 6usize;
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let q = queue.clone();
+                let d = done.clone();
+                handles.push(std::thread::spawn(move || {
+                    loop {
+                        let next = { q.lock().ok().and_then(|mut v| v.pop()) };
+                        let Some((url, path)) = next else { break };
+                        let tmp = path.with_extension("part");
+                        let ok = engine::silent_cmd("curl")
+                            .args(["-q", "-fsSL", "--max-time", "3", "--max-filesize", "512000", "-o"])
+                            .arg(&tmp)
+                            .arg(&url)
+                            .stdin(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .is_ok_and(|s| s.success());
+                        if ok && tmp.is_file() && std::fs::rename(&tmp, &path).is_ok() {
+                            if let Ok(mut out) = d.lock() {
+                                out.push((url, path));
+                            }
+                        } else {
+                            let _ = std::fs::remove_file(&tmp);
+                        }
+                    }
+                }));
             }
-            done
+            for h in handles {
+                let _ = h.join();
+            }
+            let finished = done.lock().map(|v| v.clone()).unwrap_or_default();
+            (attempted, finished)
         });
         cx.spawn(async move |this, cx| {
-            let done = task.await;
+            let (attempted, done) = task.await;
             let _ = this.update(cx, |app, cx| {
-                for (url, path) in done {
+                for url in attempted {
                     app.ext.avatar_inflight.remove(&url);
+                }
+                for (url, path) in done {
                     for list in &mut app.ext.market {
                         for item in list.iter_mut() {
                             if item.avatar_url == url {
                                 item.avatar_path = Some(path.clone());
                             }
+                        }
+                    }
+                    for item in &mut app.ext.smithery_items {
+                        if item.avatar_url == url {
+                            item.avatar_path = Some(path.clone());
                         }
                     }
                 }
@@ -1179,11 +1690,7 @@ impl VouyApp {
                     let s2 = sl.clone();
                     self.ext_text_button(SharedString::from(format!("conn-login-{sl}")), tr("Sign in"), true, cx)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ext.status = Some(match launch_mcp_login(&s2) {
-                                Ok(()) => (true, crate::tf!("Opening sign-in for {name} in Terminal", name = s2)),
-                                Err(e) => (false, e),
-                            });
-                            cx.notify();
+                            this.start_mcp_login(s2.clone(), cx);
                         }))
                         .into_any_element()
                 } else if busy {
@@ -1192,7 +1699,7 @@ impl VouyApp {
                     let (name, url) = (c.name, c.url);
                     self.ext_text_button(SharedString::from(format!("conn-{sl}")), tr("Connect"), true, cx)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ext_run(name.to_string(), vec!["mcp".into(), "add".into(), "--global".into(), slug(name), url.into()], "Server added — click Sign in to authenticate", cx);
+                            this.ext_run(name.to_string(), vec!["mcp".into(), "add".into(), "--global".into(), "--no-login".into(), slug(name), url.into()], "Server added — click Sign in to authenticate", cx);
                         }))
                         .into_any_element()
                 };
@@ -1208,14 +1715,22 @@ impl VouyApp {
 
     fn preview_panel(&self, idx: usize, item: &MarketItem, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
-        let installed = !item.is_mcp && self.ext.skills.iter().any(|sk| sk.path.ends_with(&item.id));
+        let installed = if item.is_mcp {
+            let sl = slug(&item.id);
+            self.ext.servers.iter().any(|s| s.name == sl || s.name == item.id)
+        } else {
+            self.ext.skills.iter().any(|sk| sk.path.ends_with(&item.id))
+        };
         let gh = item.github_url.clone();
         let id = item.id.clone();
         let detail = item.description.clone();
         let is_starter = item.starter;
         let is_mcp = item.is_mcp;
+        let installing = self.ext.busy.as_deref() == Some(item.id.as_str());
         let install_btn: AnyElement = if installed {
             div().px(px(12.)).py(px(6.)).rounded_full().bg(t.field).text_size(px(12.5)).text_color(t.muted).child(tr("Installed")).into_any_element()
+        } else if installing {
+            div().px(px(12.)).py(px(6.)).rounded_full().bg(t.field).text_size(px(12.5)).text_color(t.muted).child(tr("Installing...")).into_any_element()
         } else if is_starter {
             button("prev-install-starter", tr("Install"), true, cx)
                 .on_click(cx.listener(move |this, _, _, cx| this.install_starter(id.clone(), detail.clone(), cx)))
@@ -1226,9 +1741,9 @@ impl VouyApp {
                 .on_click(cx.listener(move |this, _, _, cx| this.install_market_skill(repo_url.clone(), cx)))
                 .into_any_element()
         } else {
-            let p_url = item.page_url.clone();
+            let mcp_item = item.clone();
             button("prev-install-mcp", tr("Install"), true, cx)
-                .on_click(move |_, _, cx| cx.open_url(&p_url))
+                .on_click(cx.listener(move |this, _, _, cx| this.install_market_mcp(mcp_item.clone(), cx)))
                 .into_any_element()
         };
 
@@ -1321,7 +1836,13 @@ impl VouyApp {
         let t = *Theme::get(cx);
         let id_sel = item.id.clone();
         let selected = self.ext.selected[idx].as_deref() == Some(item.id.as_str());
-        let installed = !item.is_mcp && self.ext.skills.iter().any(|sk| sk.path.ends_with(&item.id));
+        let installed = if item.is_mcp {
+            let sl = slug(&item.id);
+            self.ext.servers.iter().any(|s| s.name == sl || s.name == item.id)
+        } else {
+            self.ext.skills.iter().any(|sk| sk.path.ends_with(&item.id))
+        };
+        let installing = self.ext.busy.as_deref() == Some(item.id.as_str());
         let desc = if item.description.chars().count() > 118 {
             item.description.chars().take(118).collect::<String>() + "…"
         } else {
@@ -1334,25 +1855,24 @@ impl VouyApp {
             (true, false) => format!("★ {}", item.rating),
             (true, true) => String::new(),
         };
-        let card_install_id = item.id.clone();
-        let card_install_desc = item.description.clone();
-        let card_install_gh = item.github_url.clone();
-        let card_install_page = item.page_url.clone();
-        let card_is_starter = item.starter;
-        let card_is_mcp = item.is_mcp;
+        let card_item = item.clone();
         let card_action: AnyElement = if installed {
             div().text_size(px(12.)).text_color(t.good).child(tr("Installed")).into_any_element()
+        } else if installing {
+            div().text_size(px(12.)).text_color(t.muted).child(tr("Installing...")).into_any_element()
         } else {
             self.ext_text_button(SharedString::from(format!("mkt-inst-{idx}-{}", item.id)), tr("Install"), true, cx)
                 .bg(t.field)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    if card_is_starter {
-                        this.install_starter(card_install_id.clone(), card_install_desc.clone(), cx);
-                    } else if !card_is_mcp && card_install_gh.starts_with("https://github.com/") {
-                        this.install_market_skill(card_install_gh.clone(), cx);
-                    } else if !card_install_page.is_empty() {
-                        cx.open_url(&card_install_page);
+                    if card_item.starter {
+                        this.install_starter(card_item.id.clone(), card_item.description.clone(), cx);
+                    } else if !card_item.is_mcp && card_item.github_url.starts_with("https://github.com/") {
+                        this.install_market_skill(card_item.github_url.clone(), cx);
+                    } else if card_item.is_mcp {
+                        this.install_market_mcp(card_item.clone(), cx);
+                    } else if !card_item.page_url.is_empty() {
+                        cx.open_url(&card_item.page_url);
                     }
                 }))
                 .into_any_element()
@@ -1453,8 +1973,13 @@ impl VouyApp {
         let t = *Theme::get(cx);
         let q = self.ext.search.read(cx).text().trim().to_lowercase();
         let active_tag = self.ext.tag[idx].clone();
+        let is_smithery = idx == 0 && self.ext.market_source == MarketSource::Smithery;
         let mut all_items: Vec<MarketItem> = if idx == 1 { starter_market_items() } else { vec![] };
-        all_items.extend(self.ext.market[idx].iter().cloned());
+        if is_smithery {
+            all_items.extend(self.ext.smithery_items.iter().cloned());
+        } else {
+            all_items.extend(self.ext.market[idx].iter().cloned());
+        }
 
         let mut tags: Vec<String> = vec!["All".into(), "Featured".into(), "Top rated".into()];
         for it in &all_items {
@@ -1463,7 +1988,81 @@ impl VouyApp {
             }
         }
 
-        let mut out = vec![self.ext_title("Marketplace", cx)];
+        let mut out = vec![];
+        // Quick-install input bar (GitHub / npm / MCP URL)
+        out.push(
+            div()
+                .pb(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().flex_1().child(field(&self.ext.quick_install, cx)))
+                .child(button(SharedString::from(format!("mkt-quick-inst-{idx}")), tr("Quick install"), true, cx).on_click(cx.listener(move |this, _, _, cx| {
+                    let raw = this.ext.quick_install.read(cx).text().trim().to_string();
+                    this.quick_install_entry(idx, raw, cx);
+                })))
+                .into_any_element(),
+        );
+
+        if idx == 0 {
+            let sources = [
+                (MarketSource::LobeHub, "LobeHub"),
+                (MarketSource::Smithery, "Smithery"),
+            ];
+            let q_smithery = self.ext.search.read(cx).text().trim().to_string();
+            out.push(
+                div()
+                    .pb(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .children(sources.into_iter().map(|(src, label)| {
+                                let on = self.ext.market_source == src;
+                                div()
+                                    .id(SharedString::from(format!("mkt-src-{label}")))
+                                    .h(px(28.))
+                                    .px(px(12.))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.))
+                                    .font_weight(if on { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
+                                    .bg(if on { t.selected } else { t.hover })
+                                    .text_color(if on { t.text } else { t.muted })
+                                    .hover(|s| if on { s } else { s.bg(t.selected).text_color(t.text) })
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.ext.market_source = src;
+                                        this.ext.selected[0] = None;
+                                        if src == MarketSource::Smithery && !this.ext.smithery_loaded && !this.ext.smithery_loading {
+                                            let q = this.ext.search.read(cx).text().trim().to_string();
+                                            this.load_smithery(q, cx);
+                                        }
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .when(is_smithery, |d| {
+                        let q2 = q_smithery.clone();
+                        d.child(
+                            self.ext_text_button("smithery-search", tr(if self.ext.smithery_loading { "Searching..." } else { "Search Smithery" }), true, cx)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.load_smithery(q2.clone(), cx);
+                                })),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        out.push(self.ext_title("Marketplace", cx));
         let tag_row = div()
             .pb(px(10.))
             .flex()
@@ -1522,31 +2121,48 @@ impl VouyApp {
             filtered.sort_by(|a, b| b.rating_val.partial_cmp(&a.rating_val).unwrap_or(std::cmp::Ordering::Equal));
         }
 
-        if filtered.is_empty() && !self.ext.loading[idx] {
+        let is_loading = if is_smithery { self.ext.smithery_loading } else { self.ext.loading[idx] };
+        if filtered.is_empty() && !is_loading {
             out.push(div().py(px(14.)).text_size(px(13.)).text_color(t.muted).child(tr(if q.is_empty() { "No items loaded yet" } else { "Nothing matches" })).into_any_element());
         } else {
             let cards: Vec<AnyElement> = filtered.into_iter().take(120).map(|it| self.market_card(idx, it, cx)).collect();
             out.push(div().mx(px(-5.)).flex().flex_wrap().children(cards).into_any_element());
         }
 
-        let footer_label = if self.ext.loading[idx] {
-            "Loading..."
-        } else if self.ext.pages[idx] == 0 {
-            "Load marketplace"
+        if is_smithery {
+            let q_reload = self.ext.search.read(cx).text().trim().to_string();
+            let footer_label = if self.ext.smithery_loading { "Loading..." } else { "Refresh Smithery" };
+            out.push(
+                div()
+                    .pt(px(12.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .when(self.ext.smithery_loading, |d| d.child(crate::ui::spinner("mkt-spin-smithery", 13., t.muted)))
+                    .child(button("mkt-more-smithery", tr(footer_label), false, cx).on_click(cx.listener(move |this, _, _, cx| this.load_smithery(q_reload.clone(), cx))))
+                    .into_any_element(),
+            );
         } else {
-            "Load more"
-        };
-        out.push(
-            div()
-                .pt(px(12.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(8.))
-                .when(self.ext.loading[idx], |d| d.child(crate::ui::spinner(SharedString::from(format!("mkt-spin-{idx}")), 13., t.muted)))
-                .child(button(SharedString::from(format!("mkt-more-{idx}")), tr(footer_label), false, cx).on_click(cx.listener(move |this, _, _, cx| this.load_market(idx, cx))))
-                .into_any_element(),
-        );
+            let footer_label = if self.ext.loading[idx] {
+                "Loading..."
+            } else if self.ext.pages[idx] == 0 {
+                "Load marketplace"
+            } else {
+                "Load more"
+            };
+            out.push(
+                div()
+                    .pt(px(12.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .when(self.ext.loading[idx], |d| d.child(crate::ui::spinner(SharedString::from(format!("mkt-spin-{idx}")), 13., t.muted)))
+                    .child(button(SharedString::from(format!("mkt-more-{idx}")), tr(footer_label), false, cx).on_click(cx.listener(move |this, _, _, cx| this.load_market(idx, cx))))
+                    .into_any_element(),
+            );
+        }
         out
     }
 
@@ -1617,11 +2233,7 @@ impl VouyApp {
                         .gap(px(4.))
                         .when(is_http, |d| {
                             d.child(self.ext_text_button(("srv-login", i), tr("Sign in"), true, cx).on_click(cx.listener(move |this, _, _, cx| {
-                                this.ext.status = Some(match launch_mcp_login(&n_login) {
-                                    Ok(()) => (true, crate::tf!("Opening sign-in for {name} in Terminal", name = n_login)),
-                                    Err(e) => (false, e),
-                                });
-                                cx.notify();
+                                this.start_mcp_login(n_login.clone(), cx);
                             })))
                         })
                         .child(self.ext_text_button(("srv-chk", i), tr("Check"), false, cx).on_click(cx.listener(move |this, _, _, cx| this.check_server(n_check.clone(), cx))))
@@ -1675,7 +2287,7 @@ impl VouyApp {
                     if name.is_empty() || target.is_empty() {
                         return;
                     }
-                    let mut args: Vec<String> = vec!["mcp".into(), "add".into(), "--global".into(), name.clone()];
+                    let mut args: Vec<String> = vec!["mcp".into(), "add".into(), "--global".into(), "--no-login".into(), name.clone()];
                     if target.starts_with("http://") || target.starts_with("https://") {
                         args.push(target);
                     } else {
@@ -1939,7 +2551,7 @@ impl VouyApp {
             .flex_1()
             .overflow_y_scroll()
             .track_scroll(&self.ext.scroll)
-            .on_scroll_wheel(cx.listener(move |this, _, _, cx| {
+            .on_scroll(cx.listener(move |this, _, _, cx| {
                 let idx = match this.ext.tab {
                     Tab::Servers => Some(0),
                     Tab::Skills => Some(1),
@@ -1971,6 +2583,47 @@ impl VouyApp {
     }
 }
 
+fn discover_skill_dirs(root: &std::path::Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if root.join("SKILL.md").is_file() {
+        out.push(root.to_path_buf());
+        return;
+    }
+    if depth == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(root) else { return };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let fname = entry.file_name();
+        let name = fname.to_string_lossy();
+        if name.starts_with('.') || name == "node_modules" || name == "target" {
+            continue;
+        }
+        discover_skill_dirs(&path, depth - 1, out);
+    }
+}
+
+fn copy_dir_recursive(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let fname = entry.file_name();
+        if fname == ".git" {
+            continue;
+        }
+        let target = to.join(&fname);
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
 fn import_skill(input: &str) -> Result<String, String> {
     let mut url = input.trim().trim_end_matches('/').to_string();
     if !url.contains("://") && !url.starts_with("git@") {
@@ -1979,28 +2632,79 @@ fn import_skill(input: &str) -> Result<String, String> {
     if !(url.starts_with("https://") || url.starts_with("git@")) {
         return Err(tr("Use an https or git address"));
     }
-    let name: String = url.rsplit('/').next().unwrap_or("skill").trim_end_matches(".git").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
-    if name.is_empty() {
+    let repo_name: String = url
+        .rsplit('/')
+        .next()
+        .unwrap_or("skill")
+        .trim_end_matches(".git")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if repo_name.is_empty() {
         return Err(tr("Use an https or git address"));
     }
-    let dir = config::skills_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let dest = dir.join(&name);
-    if dest.exists() {
-        return Err(crate::tf!("A skill named {name} is already installed", name = name));
+    let skills_root = config::skills_dir();
+    std::fs::create_dir_all(&skills_root).map_err(|e| e.to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let tmp = config::dir().join("cache").join(format!("skill-import-{}-{stamp}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    if let Some(parent) = tmp.parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
-    let out = crate::engine::silent_cmd("git").args(["clone", "--depth", "1", "--quiet", &url]).arg(&dest).output().map_err(|e| e.to_string())?;
+    let out = crate::engine::silent_cmd("git")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["clone", "--depth", "1", "--quiet", &url])
+        .arg(&tmp)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
     if !out.status.success() {
-        let _ = std::fs::remove_dir_all(&dest);
+        let _ = std::fs::remove_dir_all(&tmp);
         let err = String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or_default().to_string();
         return Err(if err.is_empty() { tr("Could not download the skill") } else { err });
     }
-    let _ = std::fs::remove_dir_all(dest.join(".git"));
-    if !dest.join("SKILL.md").is_file() {
-        let _ = std::fs::remove_dir_all(&dest);
-        return Err(tr("That repository has no SKILL.md at its top level"));
+    let _ = std::fs::remove_dir_all(tmp.join(".git"));
+
+    let mut found = Vec::new();
+    discover_skill_dirs(&tmp, 2, &mut found);
+    if found.is_empty() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(tr("That repository has no SKILL.md"));
     }
-    Ok(name)
+
+    let mut installed = Vec::new();
+    for src in &found {
+        let skill_name = if src == &tmp {
+            repo_name.clone()
+        } else {
+            src.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| repo_name.clone())
+        };
+        let dest = skills_root.join(&skill_name);
+        if dest.exists() {
+            if found.len() == 1 {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(crate::tf!("A skill named {name} is already installed", name = skill_name));
+            }
+            continue;
+        }
+        if let Err(e) = copy_dir_recursive(src, &dest) {
+            let _ = std::fs::remove_dir_all(&dest);
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e.to_string());
+        }
+        installed.push(skill_name);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    if installed.is_empty() {
+        return Err(tr("All skills in that repository are already installed"));
+    }
+    Ok(installed.join(", "))
 }
 
 pub fn configured_server_names(app: &VouyApp) -> Vec<String> {

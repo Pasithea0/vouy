@@ -115,6 +115,7 @@ pub const Success = struct {
 pub const FailureKind = enum {
     non_success_status,
     unexpected_content_encoding,
+    content_decoding_failed,
 };
 
 pub const Failure = struct {
@@ -190,52 +191,51 @@ pub fn fetch(alloc: Allocator, initial: url_policy.ValidatedUrl, options: FetchO
             }
         }
 
-        if (response.content_encoding_count > 1)
-            return unexpectedContentEncoding(alloc, response.status, response.content_encoding orelse "multiple Content-Encoding fields");
-
-        const content_encoding = if (response.content_encoding) |encoding|
-            parseContentEncoding(encoding) orelse
-                return unexpectedContentEncoding(alloc, response.status, encoding)
+        const encodings_opt: ?ContentEncodingList = if (response.content_encoding) |encoding|
+            parseContentEncoding(encoding)
         else
-            std.http.ContentEncoding.identity;
-
-        if (content_encoding != .identity) {
-            if (response.status.class() != .success)
-                return unexpectedContentEncoding(alloc, response.status, response.content_encoding.?);
-
-            const decoded_body = decodeContentEncoding(alloc, content_encoding, response.body, options.max_body_bytes) catch |err| switch (err) {
-                error.OutOfMemory, error.BodyTooLarge => return err,
-                else => return unexpectedContentEncoding(alloc, response.status, response.content_encoding.?),
-            };
-            errdefer alloc.free(decoded_body);
-            const final_url = try alloc.dupe(u8, current.retrieval_url);
-            errdefer alloc.free(final_url);
-            const content_type = if (response.content_type) |mime| try alloc.dupe(u8, mime) else null;
-            return .{ .success = .{
-                .final_url = final_url,
-                .status = response.status,
-                .body = decoded_body,
-                .content_type = content_type,
-            } };
-        }
+            ContentEncodingList{};
 
         if (response.status.class() != .success) {
+            const error_body = blk: {
+                if (response.body.len == 0) break :blk try alloc.dupe(u8, "");
+                if (encodings_opt) |encodings| {
+                    if (encodings.len > 0) {
+                        break :blk decodeContentEncodings(alloc, encodings.slice(), response.body, options.max_body_bytes) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => try alloc.dupe(u8, response.body),
+                        };
+                    }
+                }
+                break :blk try alloc.dupe(u8, response.body);
+            };
             return .{ .failure = .{
                 .kind = .non_success_status,
                 .status = response.status,
-                .body = try alloc.dupe(u8, response.body),
+                .body = error_body,
             } };
         }
 
+        const encodings = encodings_opt orelse
+            return unexpectedContentEncoding(alloc, response.status, response.content_encoding.?);
+
+        const decoded_body = if (response.body.len == 0)
+            try alloc.dupe(u8, "")
+        else if (encodings.len == 0)
+            try alloc.dupe(u8, response.body)
+        else
+            decodeContentEncodings(alloc, encodings.slice(), response.body, options.max_body_bytes) catch |err| switch (err) {
+                error.OutOfMemory, error.BodyTooLarge => return err,
+                else => return contentDecodingFailed(alloc, response.status, response.content_encoding.?),
+            };
+        errdefer alloc.free(decoded_body);
         const final_url = try alloc.dupe(u8, current.retrieval_url);
         errdefer alloc.free(final_url);
-        const body = try alloc.dupe(u8, response.body);
-        errdefer alloc.free(body);
         const content_type = if (response.content_type) |mime| try alloc.dupe(u8, mime) else null;
         return .{ .success = .{
             .final_url = final_url,
             .status = response.status,
-            .body = body,
+            .body = decoded_body,
             .content_type = content_type,
         } };
     }
@@ -251,40 +251,74 @@ fn unexpectedContentEncoding(alloc: Allocator, status: std.http.Status, encoding
     } };
 }
 
-fn parseContentEncoding(encoding: []const u8) ?std.http.ContentEncoding {
-    if (std.ascii.eqlIgnoreCase(encoding, "identity")) return .identity;
-    if (std.ascii.eqlIgnoreCase(encoding, "gzip")) return .gzip;
-    if (std.ascii.eqlIgnoreCase(encoding, "deflate")) return .deflate;
-    if (std.ascii.eqlIgnoreCase(encoding, "zstd")) return .zstd;
+fn contentDecodingFailed(alloc: Allocator, status: std.http.Status, encoding: []const u8) !Result {
+    return .{ .failure = .{
+        .kind = .content_decoding_failed,
+        .status = status,
+        .content_encoding = try alloc.dupe(u8, encoding),
+    } };
+}
+
+const max_content_encodings: usize = 8;
+
+const ContentEncodingList = struct {
+    items: [max_content_encodings]std.http.ContentEncoding = undefined,
+    len: usize = 0,
+
+    fn slice(self: *const ContentEncodingList) []const std.http.ContentEncoding {
+        return self.items[0..self.len];
+    }
+};
+
+fn parseContentEncodingToken(token: []const u8) ?std.http.ContentEncoding {
+    const trimmed = std.mem.trim(u8, token, " \t");
+    if (trimmed.len == 0) return null;
+    if (std.ascii.eqlIgnoreCase(trimmed, "identity")) return .identity;
+    if (std.ascii.eqlIgnoreCase(trimmed, "gzip") or std.ascii.eqlIgnoreCase(trimmed, "x-gzip")) return .gzip;
+    if (std.ascii.eqlIgnoreCase(trimmed, "deflate")) return .deflate;
+    if (std.ascii.eqlIgnoreCase(trimmed, "zstd")) return .zstd;
     return null;
 }
 
-fn decodeContentEncoding(
+fn parseContentEncoding(encoding: []const u8) ?ContentEncodingList {
+    var list: ContentEncodingList = .{};
+    var it = std.mem.splitScalar(u8, encoding, ',');
+    while (it.next()) |raw_part| {
+        const trimmed = std.mem.trim(u8, raw_part, " \t");
+        if (trimmed.len == 0) continue;
+        const coding = parseContentEncodingToken(trimmed) orelse return null;
+        if (coding == .identity) continue;
+        if (list.len >= max_content_encodings) return null;
+        list.items[list.len] = coding;
+        list.len += 1;
+    }
+    return list;
+}
+
+fn decodeContentEncodings(
     alloc: Allocator,
-    content_encoding: std.http.ContentEncoding,
+    encodings: []const std.http.ContentEncoding,
     encoded: []const u8,
     cap: usize,
 ) ![]u8 {
-    const scratch_len: usize = switch (content_encoding) {
-        .gzip, .deflate => std.compress.flate.max_window_len,
-        .zstd => http_decompress.zstd_decompress_buffer_bytes,
-        .identity, .compress => unreachable,
-    };
-    const scratch = try alloc.alloc(u8, scratch_len);
-    defer alloc.free(scratch);
+    if (encoded.len == 0) return alloc.dupe(u8, "");
+    if (encodings.len == 0) {
+        if (encoded.len > cap) return error.BodyTooLarge;
+        return alloc.dupe(u8, encoded);
+    }
 
-    var encoded_reader: std.Io.Reader = .fixed(encoded);
-    var decompressor: http_decompress.Decompress = undefined;
-    const decoded_reader = http_decompress.Decompress.init(&decompressor, &encoded_reader, scratch, content_encoding);
-    var decoded: std.ArrayList(u8) = .empty;
-    errdefer decoded.deinit(alloc);
-    const overflow_limit = std.math.add(usize, cap, 1) catch return error.BodyTooLarge;
-    decoded_reader.appendRemaining(alloc, &decoded, .limited(overflow_limit)) catch |err| switch (err) {
-        error.StreamTooLong => return error.BodyTooLarge,
-        else => return err,
-    };
-    if (decoded.items.len > cap) return error.BodyTooLarge;
-    return decoded.toOwnedSlice(alloc);
+    var current: ?[]u8 = null;
+    errdefer if (current) |buf| alloc.free(buf);
+
+    var idx = encodings.len;
+    while (idx > 0) {
+        idx -= 1;
+        const input = current orelse encoded;
+        const next = try http_decompress.decodeSlice(alloc, encodings[idx], input, cap);
+        if (current) |buf| alloc.free(buf);
+        current = next;
+    }
+    return current.?;
 }
 
 fn hopOptions(options: FetchOptions) FetchOptions {
@@ -1019,8 +1053,13 @@ fn applyHeadField(
     if (std.ascii.eqlIgnoreCase(field.name, "Location")) {
         try text_utils.replaceOwned(alloc, &parsed.location, field.value);
     } else if (std.ascii.eqlIgnoreCase(field.name, "Content-Encoding")) {
-        if (parsed.content_encoding == null)
+        if (parsed.content_encoding) |existing| {
+            const joined = try std.fmt.allocPrint(alloc, "{s}, {s}", .{ existing, field.value });
+            alloc.free(existing);
+            parsed.content_encoding = joined;
+        } else {
             try text_utils.replaceOwned(alloc, &parsed.content_encoding, field.value);
+        }
         parsed.content_encoding_count += 1;
     } else if (std.ascii.eqlIgnoreCase(field.name, "Content-Type")) {
         try text_utils.replaceOwned(alloc, &parsed.content_type, field.value);
@@ -3087,12 +3126,24 @@ test "web_fetch advertises supported content codings" {
     );
 }
 
-test "web_fetch decodes each supported content coding" {
+test "web_fetch decodes each supported content coding including x-gzip, raw deflate, stacked, and empty" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct { encoding: []const u8, body: []const u8 }{
-        .{ .encoding = "gzip", .body = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xcb\x48\xcd\xc9\xc9\x07\x00\x86\xa6\x10\x36\x05\x00\x00\x00" },
-        .{ .encoding = "deflate", .body = "\x78\x9c\xcb\x48\xcd\xc9\xc9\x07\x00\x06\x2c\x02\x15" },
-        .{ .encoding = "zstd", .body = "\x28\xb5\x2f\xfd\x04\x58\x29\x00\x00\x68\x65\x6c\x6c\x6f\xa3\x6d\x9f\x88" },
+    const gzip_hello = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xcb\x48\xcd\xc9\xc9\x07\x00\x86\xa6\x10\x36\x05\x00\x00\x00";
+    const deflate_hello = "\x78\x9c\xcb\x48\xcd\xc9\xc9\x07\x00\x06\x2c\x02\x15";
+    const raw_deflate_hello = "\xcb\x48\xcd\xc9\xc9\x07\x00";
+    const zstd_hello = "\x28\xb5\x2f\xfd\x04\x58\x29\x00\x00\x68\x65\x6c\x6c\x6f\xa3\x6d\x9f\x88";
+    const stacked_gzip_then_deflate = try compressFlateForTest(alloc, gzip_hello, .zlib);
+    defer alloc.free(stacked_gzip_then_deflate);
+
+    const cases = [_]struct { encoding: []const u8, body: []const u8, expected: []const u8 }{
+        .{ .encoding = "gzip", .body = gzip_hello, .expected = "hello" },
+        .{ .encoding = " x-gzip ", .body = gzip_hello, .expected = "hello" },
+        .{ .encoding = "gzip, identity", .body = gzip_hello, .expected = "hello" },
+        .{ .encoding = "deflate", .body = deflate_hello, .expected = "hello" },
+        .{ .encoding = "deflate", .body = raw_deflate_hello, .expected = "hello" },
+        .{ .encoding = "zstd", .body = zstd_hello, .expected = "hello" },
+        .{ .encoding = "gzip, deflate", .body = stacked_gzip_then_deflate, .expected = "hello" },
+        .{ .encoding = "gzip", .body = "", .expected = "" },
     };
 
     for (cases) |case| {
@@ -3110,26 +3161,22 @@ test "web_fetch decodes each supported content coding" {
         defer result.deinit(alloc);
 
         try std.testing.expect(result == .success);
-        try std.testing.expectEqualStrings("hello", result.success.body);
+        try std.testing.expectEqualStrings(case.expected, result.success.body);
     }
 }
 
-test "web_fetch rejects repeated or chained content encodings" {
+test "web_fetch rejects unsupported content encodings and distinguishes decode failures" {
     const alloc = std.testing.allocator;
-    const cases = [_][]const u8{
-        "HTTP/1.1 200 OK\r\n" ++
-            "Content-Encoding: gzip\r\n" ++
-            "Content-Encoding: identity\r\n" ++
-            "Content-Length: 5\r\n\r\nhello",
-        "HTTP/1.1 200 OK\r\n" ++
-            "Content-Encoding: gzip, identity\r\n" ++
-            "Content-Length: 5\r\n\r\nhello",
+    const unsupported_cases = [_][]const u8{
         "HTTP/1.1 200 OK\r\n" ++
             "Content-Encoding: br\r\n" ++
             "Content-Length: 5\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\n" ++
+            "Content-Encoding: gzip, br\r\n" ++
+            "Content-Length: 5\r\n\r\nhello",
     };
 
-    for (cases) |payload| {
+    for (unsupported_cases) |payload| {
         var resolver = FakeResolver{ .addresses = &.{try ip("93.184.216.34", 443)} };
         defer resolver.deinit(alloc);
         var connector = RawResponseConnector{ .payload = payload };
@@ -3144,6 +3191,33 @@ test "web_fetch rejects repeated or chained content encodings" {
 
         try std.testing.expect(result == .failure);
         try std.testing.expectEqual(.unexpected_content_encoding, result.failure.kind);
+    }
+
+    const decode_fail_cases = [_][]const u8{
+        "HTTP/1.1 200 OK\r\n" ++
+            "Content-Encoding: gzip\r\n" ++
+            "Content-Encoding: identity\r\n" ++
+            "Content-Length: 5\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\n" ++
+            "Content-Encoding: gzip, identity\r\n" ++
+            "Content-Length: 5\r\n\r\nhello",
+    };
+
+    for (decode_fail_cases) |payload| {
+        var resolver = FakeResolver{ .addresses = &.{try ip("93.184.216.34", 443)} };
+        defer resolver.deinit(alloc);
+        var connector = RawResponseConnector{ .payload = payload };
+        var target = try url_policy.normalize(alloc, "https://example.com/corrupt");
+        defer target.deinit(alloc);
+
+        var result = try fetch(alloc, target, .{}, .{
+            .resolver = resolver.resolver(),
+            .connector = connector.connector(),
+        });
+        defer result.deinit(alloc);
+
+        try std.testing.expect(result == .failure);
+        try std.testing.expectEqual(.content_decoding_failed, result.failure.kind);
     }
 }
 
@@ -3181,7 +3255,7 @@ test "web_fetch decoded body cap is inclusive" {
     }
 }
 
-test "web_fetch leaves redirects ahead of content encoding and rejects encoded error statuses" {
+test "web_fetch leaves redirects ahead of content encoding and preserves non-success status for encoded errors" {
     const alloc = std.testing.allocator;
     var target = try url_policy.normalize(alloc, "https://example.com/start");
     defer target.deinit(alloc);
@@ -3204,6 +3278,7 @@ test "web_fetch leaves redirects ahead of content encoding and rejects encoded e
         try std.testing.expectEqualStrings("next", result.success.body);
     }
 
+    const gzip_hello = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xcb\x48\xcd\xc9\xc9\x07\x00\x86\xa6\x10\x36\x05\x00\x00\x00";
     for ([_]std.http.Status{ .not_found, .internal_server_error }) |status| {
         var resolver = FakeResolver{ .addresses = &.{try ip("93.184.216.34", 443)} };
         defer resolver.deinit(alloc);
@@ -3216,7 +3291,26 @@ test "web_fetch leaves redirects ahead of content encoding and rejects encoded e
         });
         defer result.deinit(alloc);
         try std.testing.expect(result == .failure);
-        try std.testing.expectEqual(.unexpected_content_encoding, result.failure.kind);
+        try std.testing.expectEqual(.non_success_status, result.failure.kind);
+        try std.testing.expectEqual(status, result.failure.status.?);
+        try std.testing.expectEqualStrings("not gzip", result.failure.body);
+    }
+
+    {
+        var resolver = FakeResolver{ .addresses = &.{try ip("93.184.216.34", 443)} };
+        defer resolver.deinit(alloc);
+        var connector = FakeConnector{ .responses = &.{.{ .status = .not_found, .body = gzip_hello, .content_encoding = "gzip" }} };
+        defer connector.deinit(alloc);
+
+        var result = try fetch(alloc, target, .{}, .{
+            .resolver = resolver.resolver(),
+            .connector = connector.connector(),
+        });
+        defer result.deinit(alloc);
+        try std.testing.expect(result == .failure);
+        try std.testing.expectEqual(.non_success_status, result.failure.kind);
+        try std.testing.expectEqual(std.http.Status.not_found, result.failure.status.?);
+        try std.testing.expectEqualStrings("hello", result.failure.body);
     }
 }
 
@@ -3543,13 +3637,13 @@ test "web_fetch ordinary non success and unexpected content encoding never conve
 
     var encoding_connector = FakeConnector{ .responses = &.{.{ .status = .ok, .body = "compressed", .content_encoding = "gzip" }} };
     defer encoding_connector.deinit(alloc);
-    var unexpected_encoding = try fetch(alloc, target, .{}, .{
+    var decode_failed = try fetch(alloc, target, .{}, .{
         .resolver = resolver.resolver(),
         .connector = encoding_connector.connector(),
     });
-    defer unexpected_encoding.deinit(alloc);
-    try std.testing.expect(unexpected_encoding == .failure);
-    try std.testing.expectEqual(.unexpected_content_encoding, unexpected_encoding.failure.kind);
+    defer decode_failed.deinit(alloc);
+    try std.testing.expect(decode_failed == .failure);
+    try std.testing.expectEqual(.content_decoding_failed, decode_failed.failure.kind);
 }
 
 test "web_fetch body timeout cancellation and ten mebibyte cap are bounded" {

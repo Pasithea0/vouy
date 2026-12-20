@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
-const LATEST: i64 = 3;
+const LATEST: i64 = 4;
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct MemoryRow {
@@ -91,6 +91,7 @@ fn migrate(conn: &Connection, legacy: Option<&Path>) -> rusqlite::Result<()> {
                 );
                 CREATE INDEX IF NOT EXISTS memories_scope_project ON memories(scope, project_path);",
             )?,
+            4 => tx.execute_batch(crate::attention::SCHEMA_SQL)?,
             _ => {}
         }
         tx.execute("DELETE FROM schema_version", [])?;
@@ -248,6 +249,14 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_thread(&self, id: &str) -> Result<(), String> {
+        lock(&self.conn)
+            .execute("DELETE FROM threads WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        self.write().threads.retain(|r| r.id != id);
+        Ok(())
+    }
+
     pub fn draft(&self, cwd: &str) -> Option<String> {
         self.read().drafts.get(cwd).cloned()
     }
@@ -400,6 +409,10 @@ pub fn cached_threads() -> Vec<ThreadRow> {
 
 pub fn replace_threads(rows: Vec<ThreadRow>) -> Result<(), String> {
     store().replace_threads(rows)
+}
+
+pub fn delete_thread(id: &str) {
+    let _ = store().delete_thread(id);
 }
 
 pub fn draft(cwd: &str) -> Option<String> {

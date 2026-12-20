@@ -1,6 +1,10 @@
+#ifndef VERSION
+  #define VERSION "0.1.29"
+#endif
+
 [Setup]
 AppName=Vouy
-AppVersion=0.1.26
+AppVersion={#VERSION}
 AppPublisher=Woozlit
 DefaultDirName={autopf}\Vouy
 DefaultGroupName=Vouy
@@ -28,4 +32,4 @@ Name: "{autoprograms}\Vouy"; Filename: "{app}\Vouy.exe"
 Name: "{autodesktop}\Vouy"; Filename: "{app}\Vouy.exe"
 
 [Run]
-Filename: "{app}\Vouy.exe"; Description: "Open Vouy"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Vouy.exe"; Description: "Open Vouy"; Flags: nowait postinstall

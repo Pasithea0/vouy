@@ -266,19 +266,41 @@ pub fn createSkillTemplate(alloc: Allocator, skills_dir: []const u8, name: []con
     return skill_file_path;
 }
 
+fn skillInstallTempDir(alloc: Allocator) ![]u8 {
+    const base: []const u8 = if (comptime @import("builtin").target.os.tag == .windows)
+        blk: {
+            if (io_mod.getenv("TEMP")) |dir| if (dir.len > 0) break :blk dir;
+            if (io_mod.getenv("TMP")) |dir| if (dir.len > 0) break :blk dir;
+            break :blk "C:\\Windows\\Temp";
+        }
+    else
+        "/tmp";
+    const leaf = try std.fmt.allocPrint(alloc, "vouy-skill-install-{d}", .{io_mod.milliTimestamp()});
+    defer alloc.free(leaf);
+    return std.Io.Dir.path.join(alloc, &.{ base, leaf });
+}
+
 fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, filter: ?[]const u8) !InstallResult {
     try io_mod.makeDirRecursive(skills_dir);
 
-    const tmp_dir = try alloc.print("/tmp/vouy-skill-install-{d}", .{io_mod.milliTimestamp()});
+    const tmp_dir = try skillInstallTempDir(alloc);
     defer alloc.free(tmp_dir);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), tmp_dir) catch {};
 
     const git_url = try cloneUrlForSource(alloc, url);
     defer alloc.free(git_url);
 
+    var env_map: std.process.Environ.Map = io_mod.cloneEnvironMap(alloc) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => std.process.Environ.Map.init(alloc),
+    };
+    defer env_map.deinit();
+    try env_map.put("GIT_TERMINAL_PROMPT", "0");
+
     const argv = [_][]const u8{ "git", "clone", "--depth", "1", git_url, tmp_dir };
     const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = &argv,
+        .environ_map = &env_map,
         .stderr = .pipe,
         .stdout = .pipe,
     }, .{});

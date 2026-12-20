@@ -148,11 +148,7 @@ pub fn install(r: &Release) -> Result<(), String> {
         "windows" => {
             let target = std::env::current_exe().map_err(|e| e.to_string())?;
             let apply = file.parent().unwrap_or(Path::new(".")).join("apply-update.ps1");
-            std::fs::write(
-                &apply,
-                "$processId = [int]$args[0]\n$source = $args[1]\n$target = $args[2]\nwhile (Get-Process -Id $processId -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 200 }\n$new = \"$target.new\"\nCopy-Item -LiteralPath $source -Destination $new -Force\nMove-Item -LiteralPath $new -Destination $target -Force\nStart-Process -FilePath $target\n",
-            )
-            .map_err(|e| e.to_string())?;
+            std::fs::write(&apply, windows_apply_script()).map_err(|e| e.to_string())?;
             crate::engine::silent_cmd("powershell.exe")
                 .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
                 .arg(apply)
@@ -168,6 +164,82 @@ pub fn install(r: &Release) -> Result<(), String> {
         _ => return Err("Updates are not available on this system".into()),
     }
     Ok(())
+}
+
+fn windows_apply_script() -> &'static str {
+    r#"$ErrorActionPreference = 'Stop'
+$processId = [int]$args[0]
+$source = $args[1]
+$target = $args[2]
+
+$logDir = Join-Path $env:LOCALAPPDATA 'Vouy'
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$log = Join-Path $logDir 'update.log'
+
+function Write-Log([string]$msg) {
+    Add-Content -Path $log -Value ("$(Get-Date -Format o) " + $msg)
+}
+
+function Replace-Binary([string]$from, [string]$to) {
+    $new = "$to.new"
+    $lastErr = $null
+    for ($attempt = 1; $attempt -le 10; $attempt++) {
+        try {
+            Copy-Item -LiteralPath $from -Destination $new -Force
+            Move-Item -LiteralPath $new -Destination $to -Force
+            return
+        } catch {
+            $lastErr = $_
+            Write-Log "Replace attempt $attempt failed: $_"
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    throw "Failed to replace $to after 10 attempts: $lastErr"
+}
+
+try {
+    Write-Log "Starting update: pid=$processId source=$source target=$target"
+    while (Get-Process -Id $processId -ErrorAction SilentlyContinue) {
+        Start-Sleep -Milliseconds 200
+    }
+
+    $leaf = Split-Path -Leaf $source
+    if ($leaf -imatch 'setup.*\.exe$') {
+        Write-Log "Running Inno Setup installer silently: $source"
+        $proc = Start-Process -FilePath $source -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS' -Wait -PassThru
+        Write-Log "Installer exited with code $($proc.ExitCode)"
+        if ($proc.ExitCode -ne 0) {
+            throw "Installer exited with code $($proc.ExitCode)"
+        }
+        if (-not (Get-Process -Name 'Vouy' -ErrorAction SilentlyContinue)) {
+            Start-Process -FilePath $target
+        }
+    } elseif ($leaf -imatch '\.zip$') {
+        $extractDir = Join-Path (Split-Path -Parent $source) 'unpacked'
+        if (Test-Path -LiteralPath $extractDir) {
+            Remove-Item -LiteralPath $extractDir -Recurse -Force
+        }
+        Write-Log "Extracting zip archive to $extractDir"
+        Expand-Archive -LiteralPath $source -DestinationPath $extractDir -Force
+        $exe = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter 'Vouy.exe' -File | Select-Object -First 1
+        if (-not $exe) {
+            $exe = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter '*.exe' -File | Where-Object { $_.Name -inotmatch 'setup' } | Select-Object -First 1
+        }
+        if (-not $exe) {
+            throw "No Vouy executable found in $source"
+        }
+        Replace-Binary $exe.FullName $target
+        Start-Process -FilePath $target
+    } else {
+        Replace-Binary $source $target
+        Start-Process -FilePath $target
+    }
+    Write-Log "Update completed successfully"
+} catch {
+    Write-Log "ERROR: $_"
+    exit 1
+}
+"#
 }
 
 #[cfg(test)]

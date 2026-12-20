@@ -7,7 +7,10 @@ macro_rules! key {
 }
 
 mod app;
+mod attention;
+mod bundled_skills;
 mod companion;
+mod office_preview;
 mod pip;
 mod computer;
 mod copilot;
@@ -55,6 +58,7 @@ mod tides;
 mod integrations;
 mod ui;
 mod dictation;
+mod view_attention;
 mod view_chat;
 mod view_crew;
 mod view_extensions;
@@ -259,6 +263,7 @@ fn main() {
         apple_fm::start();
         cli_bridge::start();
         db::init();
+        std::thread::spawn(bundled_skills::ensure_bundled_skills);
         remote_server::auto_start_if_paired();
         let system_dark = !matches!(cx.window_appearance(), gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight);
         cx.set_global(theme::Theme::resolve(&theme::Theme::pref(), system_dark));

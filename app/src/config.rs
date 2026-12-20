@@ -285,6 +285,176 @@ pub fn remove_key(name: &str) -> Result<(), String> {
     save_keys(k)
 }
 
+fn openai_reasoning_efforts(include_xhigh: bool) -> Value {
+    if include_xhigh {
+        json!({
+            "low": {"reasoning_effort": "low"},
+            "medium": {"reasoning_effort": "medium"},
+            "high": {"reasoning_effort": "high"},
+            "xhigh": {"reasoning_effort": "xhigh"}
+        })
+    } else {
+        json!({
+            "low": {"reasoning_effort": "low"},
+            "medium": {"reasoning_effort": "medium"},
+            "high": {"reasoning_effort": "high"}
+        })
+    }
+}
+
+fn anthropic_reasoning_efforts() -> Value {
+    json!({
+        "low": {"thinking": {"type": "enabled", "budget_tokens": 2048}},
+        "medium": {"thinking": {"type": "enabled", "budget_tokens": 8192}},
+        "high": {"thinking": {"type": "enabled", "budget_tokens": 16384}},
+        "max": {"thinking": {"type": "enabled", "budget_tokens": 32768}}
+    })
+}
+
+fn deepseek_reasoning_efforts() -> Value {
+    json!({
+        "low": {"thinking": {"type": "enabled"}},
+        "medium": {"thinking": {"type": "enabled"}},
+        "high": {"thinking": {"type": "enabled"}}
+    })
+}
+
+fn provider_model_profile(name: &str, protocol: &str) -> (Value, Map<String, Value>) {
+    let mut meta = Map::new();
+    match name {
+        "deepseek" => {
+            let efforts = deepseek_reasoning_efforts();
+            let defaults = json!({
+                "context_window": 131072,
+                "max_output_tokens": 8192,
+                "supports_tool_use": true,
+                "supports_vision": false,
+                "reasoning_efforts": efforts
+            });
+            meta.insert(
+                "deepseek-chat".into(),
+                json!({
+                    "context_window": 131072,
+                    "max_output_tokens": 8192,
+                    "supports_tool_use": true,
+                    "supports_vision": false,
+                    "reasoning_efforts": deepseek_reasoning_efforts()
+                }),
+            );
+            meta.insert(
+                "deepseek-reasoner".into(),
+                json!({
+                    "context_window": 131072,
+                    "max_output_tokens": 65536,
+                    "supports_tool_use": true,
+                    "supports_vision": false,
+                    "reasoning_efforts": deepseek_reasoning_efforts()
+                }),
+            );
+            (defaults, meta)
+        }
+        "anthropic" => {
+            let defaults = json!({
+                "context_window": 200000,
+                "max_output_tokens": 16384,
+                "supports_tool_use": true,
+                "supports_vision": true,
+                "reasoning_efforts": anthropic_reasoning_efforts()
+            });
+            for m in [
+                "claude-opus-4-6",
+                "claude-sonnet-4-6",
+                "claude-opus-4-5",
+                "claude-sonnet-4-5",
+                "claude-opus-4-0",
+                "claude-sonnet-4-0",
+                "claude-3-7-sonnet-latest",
+            ] {
+                meta.insert(
+                    m.into(),
+                    json!({
+                        "context_window": 200000,
+                        "max_output_tokens": 64000,
+                        "supports_tool_use": true,
+                        "supports_vision": true,
+                        "reasoning_efforts": anthropic_reasoning_efforts()
+                    }),
+                );
+            }
+            (defaults, meta)
+        }
+        "openai" | "openrouter" | "copilot" | "github-models" => {
+            let defaults = json!({
+                "context_window": 128000,
+                "max_output_tokens": 16384,
+                "supports_tool_use": true,
+                "supports_vision": true,
+                "reasoning_efforts": openai_reasoning_efforts(true)
+            });
+            (defaults, meta)
+        }
+        "xai" => {
+            let defaults = json!({
+                "context_window": 256000,
+                "max_output_tokens": 16384,
+                "supports_tool_use": true,
+                "supports_vision": true,
+                "reasoning_efforts": openai_reasoning_efforts(false)
+            });
+            (defaults, meta)
+        }
+        "gemini" => {
+            let defaults = json!({
+                "context_window": 1000000,
+                "max_output_tokens": 65536,
+                "supports_tool_use": true,
+                "supports_vision": true,
+                "reasoning_efforts": openai_reasoning_efforts(false)
+            });
+            (defaults, meta)
+        }
+        "qwen" | "moonshot" | "kimi-code" => {
+            let defaults = json!({
+                "context_window": 131072,
+                "max_output_tokens": 16384,
+                "supports_tool_use": true,
+                "supports_vision": true,
+                "reasoning_efforts": openai_reasoning_efforts(false)
+            });
+            (defaults, meta)
+        }
+        "ollama-local" | "ollama-cloud" | "lmstudio" => {
+            let defaults = json!({
+                "context_window": 131072,
+                "max_output_tokens": 8192,
+                "supports_tool_use": true,
+                "supports_vision": true,
+                "reasoning_efforts": openai_reasoning_efforts(false)
+            });
+            (defaults, meta)
+        }
+        _ if protocol == "anthropic-messages" => {
+            let defaults = json!({
+                "context_window": 200000,
+                "max_output_tokens": 16384,
+                "supports_tool_use": true,
+                "supports_vision": true,
+                "reasoning_efforts": anthropic_reasoning_efforts()
+            });
+            (defaults, meta)
+        }
+        _ => {
+            let defaults = json!({
+                "context_window": 128000,
+                "max_output_tokens": 8192,
+                "supports_tool_use": true,
+                "supports_vision": false
+            });
+            (defaults, meta)
+        }
+    }
+}
+
 pub fn add_provider(name: &str, base_url: &str, protocol: &str, model: &str, needs_key: bool) -> Result<(), String> {
     let name = name.trim();
     let ok = !name.is_empty() && name.len() <= 40 && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) && name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
@@ -300,15 +470,17 @@ pub fn add_provider(name: &str, base_url: &str, protocol: &str, model: &str, nee
     }
     let mut s = settings();
     let env = format!("{}_API_KEY", name.to_uppercase().replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
-    let mut meta = Map::new();
+    let (defaults, mut meta) = provider_model_profile(name, protocol);
     let model = model.trim();
-    if !model.is_empty() {
-        meta.insert(model.into(), json!({"context_window": 128000, "max_output_tokens": 8192, "supports_tool_use": true, "supports_vision": false}));
+    if !model.is_empty() && !meta.contains_key(model) {
+        meta.insert(model.into(), defaults.clone());
     }
     let mut entry = json!({
         "protocol": protocol,
         "base_url": base_url,
         "auth": if needs_key { json!({"type": "bearer", "env": env}) } else { json!({"type": "none"}) },
+        "fetch_models": true,
+        "model_defaults": defaults,
         "model_metadata": meta,
     });
     if protocol == "openai-chat-completions" {
@@ -348,6 +520,43 @@ pub fn migrate_legacy_model() {
                 let next = u.replacen("/v1", &format!("/{name}/v1"), 1);
                 cfg["base_url"] = json!(next);
                 repaired = true;
+            }
+            if name != "apple" && cfg.get("fetch_models").is_none() {
+                cfg["fetch_models"] = json!(true);
+                repaired = true;
+            }
+            let protocol = cfg["protocol"].as_str().unwrap_or("openai-chat-completions").to_string();
+            let (defaults, preset_meta) = provider_model_profile(name, &protocol);
+            if defaults.get("reasoning_efforts").is_some() {
+                if !cfg["model_defaults"].is_object() {
+                    cfg["model_defaults"] = defaults.clone();
+                    repaired = true;
+                } else if cfg["model_defaults"].get("reasoning_efforts").is_none() {
+                    cfg["model_defaults"]["reasoning_efforts"] = defaults["reasoning_efforts"].clone();
+                    repaired = true;
+                }
+            }
+            if !preset_meta.is_empty() {
+                if !cfg["model_metadata"].is_object() {
+                    cfg["model_metadata"] = json!({});
+                }
+                if let Some(meta) = cfg["model_metadata"].as_object_mut() {
+                    for (mid, mval) in preset_meta {
+                        match meta.get_mut(&mid) {
+                            None => {
+                                meta.insert(mid, mval);
+                                repaired = true;
+                            }
+                            Some(existing) if existing.is_object() && existing.get("reasoning_efforts").is_none() => {
+                                if let Some(efforts) = mval.get("reasoning_efforts") {
+                                    existing["reasoning_efforts"] = efforts.clone();
+                                    repaired = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
     }

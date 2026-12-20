@@ -71,7 +71,10 @@ pub fn list() -> Vec<Tide> {
 }
 
 pub fn create(name: &str, prompt: &str, folder: &str, model: Option<&str>, access: &str, schedule: &str) -> Result<(), String> {
-    let prompt = prompt.trim().trim_start_matches('-');
+    let prompt = prompt.trim().trim_start_matches('-').trim();
+    if prompt.is_empty() {
+        return Err(tr("A prompt is required"));
+    }
     let mut args = vec!["add", prompt, "--name", name, "--folder", folder, "--access", access, "--every", schedule];
     if let Some(m) = model.filter(|m| !m.is_empty()) {
         args.extend(["--model", m]);
@@ -100,16 +103,24 @@ pub fn describe(schedule: &str) -> String {
     if let Some(time) = schedule.strip_prefix("daily ") {
         return tf!("Every day at {time}", time = time);
     }
-    let (digits, unit) = schedule.split_at(schedule.len().saturating_sub(1));
-    let n: u64 = digits.parse().unwrap_or(0);
+    let Some(unit) = schedule.chars().last() else {
+        return schedule.to_string();
+    };
+    let digits = &schedule[..schedule.len() - unit.len_utf8()];
+    let Ok(n) = digits.parse::<u64>() else {
+        return schedule.to_string();
+    };
+    if n == 0 {
+        return schedule.to_string();
+    }
     match (unit, n) {
-        ("s", _) => tf!("Every {n} seconds", n = n),
-        ("m", 1) => tr("Every minute"),
-        ("m", _) => tf!("Every {n} minutes", n = n),
-        ("h", 1) => tr("Every hour"),
-        ("h", _) => tf!("Every {n} hours", n = n),
-        ("d", 1) => tr("Every day"),
-        ("d", _) => tf!("Every {n} days", n = n),
+        ('s', _) => tf!("Every {n} seconds", n = n),
+        ('m', 1) => tr("Every minute"),
+        ('m', _) => tf!("Every {n} minutes", n = n),
+        ('h', 1) => tr("Every hour"),
+        ('h', _) => tf!("Every {n} hours", n = n),
+        ('d', 1) => tr("Every day"),
+        ('d', _) => tf!("Every {n} days", n = n),
         _ => schedule.to_string(),
     }
 }
@@ -248,13 +259,217 @@ fn run_turn(t: &Tide, session: &mut String) -> Result<(), String> {
     result.map(|_| ())
 }
 
+fn parse_notifications_pref(val: Option<&Value>) -> bool {
+    match val {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            !(trimmed.eq_ignore_ascii_case("false")
+                || trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("no"))
+        }
+        Some(Value::Number(n)) => n.as_i64() != Some(0),
+        _ => true,
+    }
+}
+
+fn notifications_enabled() -> bool {
+    let val = crate::db::pref("notifications");
+    parse_notifications_pref(val.as_ref())
+}
+
+fn last_event_path() -> PathBuf {
+    home().join(".vouy/monitors/last_event.json")
+}
+
+fn write_last_event(id: &str, name: &str, ok: bool, ts: u64) {
+    let path = last_event_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = json!({
+        "id": id,
+        "name": name,
+        "ok": ok,
+        "ts": ts,
+    });
+    if let Ok(text) = serde_json::to_string(&payload) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+            return;
+        }
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn parse_recent_event(raw: &str) -> Option<(String, String, bool, u64)> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let id = v["id"].as_str().map(str::trim).filter(|s| !s.is_empty())?.to_string();
+    let name = v["name"].as_str()?.to_string();
+    let ok = v["ok"].as_bool()?;
+    let ts = v["ts"].as_u64()?;
+    Some((id, name, ok, ts))
+}
+
+pub fn recent_event() -> Option<(String, String, bool, u64)> {
+    let raw = std::fs::read_to_string(last_event_path()).ok()?;
+    parse_recent_event(&raw)
+}
+
+fn tide_to_json(t: &Tide) -> Value {
+    json!({
+        "id": t.id,
+        "name": t.name,
+        "prompt": t.prompt,
+        "workspace": t.workspace,
+        "model": t.model,
+        "access": t.access,
+        "schedule": t.schedule,
+        "paused": t.paused,
+        "nextRunMs": t.next_run_ms,
+        "lastRunMs": t.last_run_ms,
+        "lastSession": t.last_session,
+        "lastStatus": t.last_status,
+    })
+}
+
+pub fn handle_agent_tool(args: &Value) -> Value {
+    let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    match action.as_str() {
+        "list" => {
+            let items: Vec<Value> = list().iter().map(tide_to_json).collect();
+            json!({ "ok": true, "tides": items })
+        }
+        "create" => {
+            let Some(prompt) = args["prompt"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return json!({ "ok": false, "error": "Missing required field: prompt" });
+            };
+            let name = args["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| prompt.chars().take(50).collect());
+            let folder = args["folder"]
+                .as_str()
+                .or_else(|| args["workspace"].as_str())
+                .or_else(|| args["cwd"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| home().to_string_lossy().to_string());
+            let model = args["model"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let access_raw = args["access"]
+                .as_str()
+                .map(|s| s.trim().to_ascii_lowercase());
+            let access = match access_raw.as_deref() {
+                Some("edit") => "edit",
+                Some("full") => "full",
+                _ => "read",
+            };
+            let schedule = args["schedule"]
+                .as_str()
+                .or_else(|| args["every"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("1d");
+            match create(&name, prompt, &folder, model, access, schedule) {
+                Ok(()) => {
+                    ensure_runner();
+                    json!({
+                        "ok": true,
+                        "name": name,
+                        "folder": folder,
+                        "access": access,
+                        "schedule": schedule,
+                    })
+                }
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        "run" => {
+            let Some(id) = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return json!({ "ok": false, "error": "Missing required field: id" });
+            };
+            match run_now(id) {
+                Ok(()) => json!({ "ok": true, "id": id }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        "pause" => {
+            let Some(id) = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return json!({ "ok": false, "error": "Missing required field: id" });
+            };
+            match set_paused(id, true) {
+                Ok(()) => json!({ "ok": true, "id": id, "paused": true }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        "resume" => {
+            let Some(id) = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return json!({ "ok": false, "error": "Missing required field: id" });
+            };
+            match set_paused(id, false) {
+                Ok(()) => json!({ "ok": true, "id": id, "paused": false }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        "delete" | "remove" => {
+            let Some(id) = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return json!({ "ok": false, "error": "Missing required field: id" });
+            };
+            match remove(id) {
+                Ok(()) => json!({ "ok": true, "id": id, "deleted": true }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        "set_access" => {
+            let Some(id) = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return json!({ "ok": false, "error": "Missing required field: id" });
+            };
+            let mode_raw = args["access"]
+                .as_str()
+                .or_else(|| args["mode"].as_str())
+                .map(|s| s.trim().to_ascii_lowercase());
+            let mode = match mode_raw.as_deref() {
+                Some("read") => "read",
+                Some("edit") => "edit",
+                Some("full") => "full",
+                _ => {
+                    return json!({ "ok": false, "error": "Invalid or missing access mode (expected read, edit, or full)" });
+                }
+            };
+            match set_access(id, mode) {
+                Ok(()) => json!({ "ok": true, "id": id, "access": mode }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        other => json!({ "ok": false, "error": format!("Unknown tides action: {other}") }),
+    }
+}
+
 fn execute(t: &Tide) {
     let _ = cli(&["start", &t.id]);
     let mut session = String::new();
     let ok = run_turn(t, &mut session).is_ok();
     let status = if ok { "ok" } else { "failed" };
     let _ = cli(&["finish", &t.id, "--session", &session, "--status", status]);
-    crate::config::notify(&tr(if ok { "Tide finished" } else { "Tide failed" }), &t.name);
+    let ts = now_ms();
+    write_last_event(&t.id, &t.name, ok, ts);
+    if notifications_enabled() {
+        let title = if ok {
+            format!("Tide completed: {}", t.name)
+        } else {
+            format!("Tide failed: {}", t.name)
+        };
+        let body = if ok {
+            tr("Scheduled automation finished.")
+        } else {
+            tr("Scheduled automation encountered an error.")
+        };
+        crate::config::notify(&title, &body);
+    }
 }
 
 fn lock_file() -> Option<std::fs::File> {
@@ -448,6 +663,32 @@ mod tests {
         assert_eq!(describe("1h"), "Every hour");
         assert_eq!(describe("30m"), "Every 30 minutes");
         assert_eq!(describe("2d"), "Every 2 days");
+        assert_eq!(describe("10分"), "10分");
+        assert_eq!(describe("0m"), "0m");
+        assert_eq!(describe(""), "");
+    }
+
+    #[test]
+    fn parses_notifications_pref_variants() {
+        assert!(parse_notifications_pref(None));
+        assert!(parse_notifications_pref(Some(&json!(true))));
+        assert!(!parse_notifications_pref(Some(&json!(false))));
+        assert!(!parse_notifications_pref(Some(&json!("false"))));
+        assert!(!parse_notifications_pref(Some(&json!(" FALSE "))));
+        assert!(!parse_notifications_pref(Some(&json!("0"))));
+        assert!(!parse_notifications_pref(Some(&json!("off"))));
+        assert!(parse_notifications_pref(Some(&json!("true"))));
+    }
+
+    #[test]
+    fn parses_recent_event_gracefully() {
+        assert!(parse_recent_event("").is_none());
+        assert!(parse_recent_event("{corrupt").is_none());
+        assert!(parse_recent_event(r#"{"id":"","name":"x","ok":true,"ts":1}"#).is_none());
+        assert_eq!(
+            parse_recent_event(r#"{"id":"t1","name":"Daily","ok":true,"ts":123}"#),
+            Some(("t1".into(), "Daily".into(), true, 123))
+        );
     }
 
     #[test]
@@ -467,6 +708,18 @@ mod tests {
     fn plist_runs_the_serve_subcommand() {
         let p = plist();
         assert!(p.contains("<string>tides</string><string>serve</string>") && p.contains(LABEL));
+    }
+
+    #[test]
+    fn agent_tool_validates_inputs() {
+        let bad_action = handle_agent_tool(&json!({"action": "noop"}));
+        assert_eq!(bad_action["ok"], false);
+        let missing_prompt = handle_agent_tool(&json!({"action": "create"}));
+        assert_eq!(missing_prompt["ok"], false);
+        let missing_id = handle_agent_tool(&json!({"action": "pause"}));
+        assert_eq!(missing_id["ok"], false);
+        let bad_access = handle_agent_tool(&json!({"action": "set_access", "id": "t1", "access": "admin"}));
+        assert_eq!(bad_access["ok"], false);
     }
 }
 

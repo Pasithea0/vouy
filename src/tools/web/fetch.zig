@@ -279,6 +279,7 @@ fn fetchResultFailure(alloc: Allocator, url: []const u8, failure: http_fetch.Fai
     return switch (failure.kind) {
         .non_success_status => try nonSuccessFailure(alloc, url, failure),
         .unexpected_content_encoding => try unexpectedEncodingFailure(alloc, url, failure),
+        .content_decoding_failed => try contentDecodingFailure(alloc, url, failure),
     };
 }
 
@@ -316,7 +317,24 @@ fn unexpectedEncodingFailure(alloc: Allocator, url: []const u8, failure: http_fe
         .tool_name = "web_fetch",
         .message = "web_fetch received unsupported content encoding",
         .details = &details,
-        .suggestion = "Use a URL that serves identity-encoded text content.",
+        .suggestion = "Use a URL that serves gzip, deflate, zstd, or identity encoded content.",
+    });
+}
+
+fn contentDecodingFailure(alloc: Allocator, url: []const u8, failure: http_fetch.Failure) tool_dispatch.DispatchError![]u8 {
+    const display_url = try url_reader.displayAlloc(alloc, url);
+    defer alloc.free(display_url);
+    const details = [_]tool_result_errors.Detail{
+        .{ .name = "field", .value = .{ .string = "url" } },
+        .{ .name = "url", .value = .{ .shown_url = display_url } },
+        .{ .name = "status", .value = .{ .unsigned = @backingInt(failure.status.?) } },
+        .{ .name = "content_encoding", .value = .{ .string = failure.content_encoding.? } },
+    };
+    return try tool_result_errors.toolExecutionFailureJson(alloc, .{
+        .tool_name = "web_fetch",
+        .message = "web_fetch failed to decode response body",
+        .details = &details,
+        .suggestion = "The server sent a malformed or mismatched compressed body for its Content-Encoding header.",
     });
 }
 
@@ -1435,7 +1453,7 @@ test "web_fetch returns structured failures for non success encoding and cross h
     }
 
     {
-        var transport = MockTransport{ .content_encoding = "gzip" };
+        var transport = MockTransport{ .content_encoding = "br" };
         defer transport.deinit(alloc);
         var result = try callUrl(alloc, "https://example.com/compressed", &transport);
         defer result.deinit(alloc);
@@ -1446,6 +1464,21 @@ test "web_fetch returns structured failures for non success encoding and cross h
         };
         try std.testing.expect(tool_result_errors.isToolExecutionFailedOutput(body));
         try std.testing.expect(std.mem.find(u8, body, "unsupported content encoding") != null);
+        try std.testing.expect(std.mem.find(u8, body, "br") != null);
+    }
+
+    {
+        var transport = MockTransport{ .content_encoding = "gzip" };
+        defer transport.deinit(alloc);
+        var result = try callUrl(alloc, "https://example.com/corrupt-gzip", &transport);
+        defer result.deinit(alloc);
+        const body = switch (result) {
+            .rich => return error.TestUnexpectedRichResult,
+            .success => return error.TestExpectedEqual,
+            .failure => |body| body,
+        };
+        try std.testing.expect(tool_result_errors.isToolExecutionFailedOutput(body));
+        try std.testing.expect(std.mem.find(u8, body, "failed to decode response body") != null);
         try std.testing.expect(std.mem.find(u8, body, "gzip") != null);
     }
 

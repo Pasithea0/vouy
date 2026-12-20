@@ -1364,16 +1364,39 @@ fn liveLibcEnviron() ?RawEnviron {
 /// `vouy mcp: `.
 pub const no_home_dir_reason = "HOME is not set to an absolute path";
 
+threadlocal var windows_home_drive_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+
+fn windowsHomeDrivePath() ?[]const u8 {
+    const drive = getenv("HOMEDRIVE") orelse return null;
+    const path = getenv("HOMEPATH") orelse return null;
+    if (drive.len == 0 or path.len == 0) return null;
+    const total = drive.len + path.len;
+    if (total > windows_home_drive_path_buf.len) return null;
+    @memcpy(windows_home_drive_path_buf[0..drive.len], drive);
+    @memcpy(windows_home_drive_path_buf[drive.len..total], path);
+    return windows_home_drive_path_buf[0..total];
+}
+
 /// The home directory vouy keeps its own files under: `HOME` when it is an
-/// absolute path, otherwise `VOUY_HOME`'s parent, or null when `VOUY_HOME` is
-/// unset too. An empty or relative `HOME` counts as unset, so vouy never builds
+/// absolute path (falling back to `USERPROFILE` or `HOMEDRIVE`+`HOMEPATH` on
+/// Windows), otherwise `VOUY_HOME`'s parent, or null when `VOUY_HOME` is
+/// unset too. An empty or relative value counts as unset, so vouy never builds
 /// profile paths relative to the current folder. Child processes still
 /// inherit `HOME` unchanged.
 pub fn homeDir() ?[]const u8 {
     // With HOME unset, VOUY_HOME alone names vouy's files, so its parent serves.
-    const home = getenv("HOME") orelse return profile_paths.vouyHomeParent();
-    if (!std.Io.Dir.path.isAbsolute(home)) return profile_paths.vouyHomeParent();
-    return home;
+    if (getenv("HOME")) |home| {
+        if (std.Io.Dir.path.isAbsolute(home)) return home;
+    }
+    if (comptime builtin.target.os.tag == .windows) {
+        if (getenv("USERPROFILE")) |profile| {
+            if (std.Io.Dir.path.isAbsolute(profile)) return profile;
+        }
+        if (windowsHomeDrivePath()) |drive_path| {
+            if (std.Io.Dir.path.isAbsolute(drive_path)) return drive_path;
+        }
+    }
+    return profile_paths.vouyHomeParent();
 }
 
 pub fn e2eFailIfDurableMutationAttempted() void {
