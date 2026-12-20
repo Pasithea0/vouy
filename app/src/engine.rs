@@ -256,6 +256,7 @@ impl Engine {
             bg_task_tool(),
             browser_inspect_tool(),
             browser_screenshot_tool(),
+            preview_audit_tool(),
             font_pair_search_tool(),
             motion_preset_tool(),
             generate_icon_svg_tool(),
@@ -365,6 +366,20 @@ fn browser_screenshot_tool() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {}
+        }
+    })
+}
+
+fn preview_audit_tool() -> Value {
+    json!({
+        "name": "preview_audit",
+        "description": "Render a URL offscreen at desktop (1440x900) and mobile (390x844) viewports without disturbing the user's sidebar preview. Returns inline PNG screenshots plus DOM audit metrics (horizontal overflow, scroll height, broken images, loaded fonts, headings, and JS console errors) for visual self-review.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "URL to audit (defaults to the current built-in preview URL if omitted)."},
+                "wait_ms": {"type": "integer", "description": "Optional milliseconds to wait after page load before measuring and snapshotting (default 600, max 5000)."}
+            }
         }
     })
 }

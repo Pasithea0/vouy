@@ -7,7 +7,7 @@ const types = @import("../shared/types.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const Allocator = std.mem.Allocator;
 
-pub const default_max_tool_result_bytes: usize = 64 * 1024;
+pub const default_max_tool_result_bytes: usize = 32 * 1024;
 pub const unsized_tool_view_max_bytes: usize = 16 * 1024;
 pub const min_configured_tool_result_bytes: usize = 1024;
 

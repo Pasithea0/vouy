@@ -138,11 +138,16 @@ pub const Size = struct {
     }
 };
 
+/// Absolute ceiling on the automatic compaction point so large-window models
+/// do not compound uncompacted context past 72K tokens.
+const max_auto_compact_tokens: usize = 72_000;
+
 /// Request size, in tokens, at which automatic compaction starts: `percent`
-/// of the model's usable input.
+/// of the model's usable input, capped at `max_auto_compact_tokens`.
 fn compactAtTokens(capabilities: model_capabilities.Capabilities, percent: u8) ?usize {
     const usable = usableInputTokens(capabilities) orelse return null;
-    return percentOf(usable, @min(settings.max_percent, @max(settings.min_percent, percent)));
+    const percent_tokens = percentOf(usable, @min(settings.max_percent, @max(settings.min_percent, percent)));
+    return @min(percent_tokens, max_auto_compact_tokens);
 }
 
 fn percentOf(tokens: usize, percent: usize) usize {
@@ -502,11 +507,16 @@ test "retained context keeps at most the requested number of turns" {
 }
 
 test "automatic compaction starts at the configured share of usable input" {
-    const capabilities = model_capabilities.Capabilities{ .context_window = 1_000_000, .max_output_tokens = 128_000 };
-    try testing.expectEqual(@as(?usize, 697_600), compactAtTokens(capabilities, 80));
-    try testing.expectEqual(@as(?usize, 87_200), compactAtTokens(capabilities, 10));
-    try testing.expectEqual(@as(?usize, 697_600), compactAtTokens(capabilities, 100));
-    try testing.expectEqual(@as(?usize, 87_200), compactAtTokens(capabilities, 1));
+    const medium = model_capabilities.Capabilities{ .context_window = 100_000, .max_output_tokens = 20_000 };
+    try testing.expectEqual(@as(?usize, 64_000), compactAtTokens(medium, 80));
+    try testing.expectEqual(@as(?usize, 8_000), compactAtTokens(medium, 10));
+    try testing.expectEqual(@as(?usize, 64_000), compactAtTokens(medium, 100));
+    try testing.expectEqual(@as(?usize, 8_000), compactAtTokens(medium, 1));
+    // Large-window models cap at max_auto_compact_tokens to prevent runaway context compounding.
+    const large = model_capabilities.Capabilities{ .context_window = 1_000_000, .max_output_tokens = 128_000 };
+    try testing.expectEqual(@as(?usize, max_auto_compact_tokens), compactAtTokens(large, 80));
+    try testing.expectEqual(@as(?usize, max_auto_compact_tokens), compactAtTokens(large, 10));
+    try testing.expectEqual(@as(?usize, max_auto_compact_tokens), compactAtTokens(large, 100));
     try testing.expectEqual(@as(?usize, null), compactAtTokens(.{}, 80));
 }
 

@@ -97,6 +97,15 @@ mod imp {
         fn vouy_preview_take_inspected(id: i64, buf: *mut c_char, cap: usize) -> usize;
         fn vouy_preview_snapshot(id: i64, path: *const c_char) -> i32;
         fn vouy_preview_dom_summary(id: i64, buf: *mut c_char, cap: usize) -> usize;
+        fn vouy_preview_audit_viewport(
+            url: *const c_char,
+            width: i32,
+            height: i32,
+            wait_ms: i32,
+            png_path: *const c_char,
+            buf: *mut c_char,
+            cap: usize,
+        ) -> i32;
         fn vouy_screen_capture_allowed() -> i32;
         fn vouy_request_screen_capture() -> i32;
         fn vouy_voice_start(language: *const c_char) -> i32;
@@ -218,6 +227,37 @@ mod imp {
         let mut buf = vec![0u8; 8192];
         let n = unsafe { vouy_preview_dom_summary(id, buf.as_mut_ptr().cast(), buf.len()) };
         String::from_utf8_lossy(&buf[..n.min(buf.len())]).to_string()
+    }
+
+    pub fn audit_viewport(
+        url: &str,
+        width: u32,
+        height: u32,
+        wait_ms: u32,
+        out_png: &std::path::Path,
+    ) -> Option<String> {
+        if let Some(parent) = out_png.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let c_url = CString::new(url).ok()?;
+        let c_png = CString::new(out_png.to_string_lossy().as_ref()).ok()?;
+        let mut buf = vec![0u8; 32768];
+        let n = unsafe {
+            vouy_preview_audit_viewport(
+                c_url.as_ptr(),
+                width as i32,
+                height as i32,
+                wait_ms as i32,
+                c_png.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if n <= 0 {
+            return None;
+        }
+        let len = (n as usize).min(buf.len());
+        Some(String::from_utf8_lossy(&buf[..len]).to_string())
     }
 
     pub fn live_frame(_id: i64) -> Option<std::path::PathBuf> { None }
@@ -596,6 +636,16 @@ mod imp {
         inst.data.lock().map(|d| d.dom.clone()).unwrap_or_default()
     }
 
+    pub fn audit_viewport(
+        _url: &str,
+        _width: u32,
+        _height: u32,
+        _wait_ms: u32,
+        _out_png: &std::path::Path,
+    ) -> Option<String> {
+        None
+    }
+
     pub fn live_frame(id: i64) -> Option<PathBuf> {
         let Ok(map) = instances().lock() else { return None };
         let Some(inst) = map.get(&id) else { return None };
@@ -658,6 +708,15 @@ mod imp {
     pub fn take_inspected(_id: i64) -> Option<String> { None }
     pub fn snapshot(_id: i64, _path: &std::path::Path) -> bool { false }
     pub fn dom_summary(_id: i64) -> String { String::new() }
+    pub fn audit_viewport(
+        _url: &str,
+        _width: u32,
+        _height: u32,
+        _wait_ms: u32,
+        _out_png: &std::path::Path,
+    ) -> Option<String> {
+        None
+    }
     pub fn live_frame(_id: i64) -> Option<std::path::PathBuf> { None }
     pub fn frame_version(_id: i64) -> u64 { 0 }
     pub fn send_click(_id: i64, _x: f32, _y: f32) {}
@@ -683,12 +742,13 @@ mod imp {
 }
 
 pub use imp::{
-    back, console_clear, console_logs, create, destroy, dom_summary, error_count, forward,
-    frame_version, glide_clear_annotations, glide_exec_action, glide_hud_hide, glide_hud_is_open,
-    glide_hud_poll_event, glide_hud_set_state, glide_hud_show, glide_screen_context, live_frame,
-    load, reload, request_screen_capture, screen_capture_allowed, send_click, send_key,
-    send_scroll, set_inspect, snapshot, state, sync_frame, take_inspected, voice_clear_transcript,
-    voice_speak, voice_start, voice_start_in, voice_state, voice_stop, voice_stop_speaking,
+    audit_viewport, back, console_clear, console_logs, create, destroy, dom_summary, error_count,
+    forward, frame_version, glide_clear_annotations, glide_exec_action, glide_hud_hide,
+    glide_hud_is_open, glide_hud_poll_event, glide_hud_set_state, glide_hud_show,
+    glide_screen_context, live_frame, load, reload, request_screen_capture, screen_capture_allowed,
+    send_click, send_key, send_scroll, set_inspect, snapshot, state, sync_frame, take_inspected,
+    voice_clear_transcript, voice_speak, voice_start, voice_start_in, voice_state, voice_stop,
+    voice_stop_speaking,
 };
 
 #[cfg(test)]

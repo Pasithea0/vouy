@@ -77,10 +77,14 @@ impl VouyApp {
         preview::voice_stop();
         preview::voice_clear_transcript();
         if !discard && self.input.read(cx).text() == state.rendered {
-            let speech = if latest.has_error || latest.text.is_empty() {
+            let speech = if latest.has_error || latest.text.trim().is_empty() {
                 &state.speech
-            } else {
+            } else if latest.text.trim().len() >= state.speech.trim().len()
+                || latest.text.trim().starts_with(state.speech.trim())
+            {
                 &latest.text
+            } else {
+                &state.speech
             };
             if !speech.trim().is_empty() {
                 let (text, caret) = state.compose(speech.trim());
@@ -147,7 +151,14 @@ impl VouyApp {
                             *last = (voice.level.clamp(0., 1.).sqrt() * 18.) as u8;
                         }
                         if !voice.text.is_empty() {
-                            app.dictation.speech = voice.text;
+                            let next = voice.text.trim();
+                            let curr = app.dictation.speech.trim();
+                            if curr.is_empty()
+                                || next.len() >= curr.len()
+                                || next.starts_with(curr)
+                            {
+                                app.dictation.speech = voice.text;
+                            }
                         }
                         if let Some(started) = app.dictation.finishing {
                             if !voice.listening || started.elapsed().as_secs() >= 12 {

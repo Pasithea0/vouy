@@ -4,6 +4,18 @@ All notable changes to Vouy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.32] - 2026-12-20
+
+### Added
+- **Built-in Offscreen `preview_audit` Tool** (`app/apple/preview.swift`, `app/src/preview.rs`, `app/src/engine.rs`, `app/src/app.rs`): Native offscreen `WKWebView` visual self-review that captures desktop (`1440×900`) and mobile (`390×844`) PNGs, checks horizontal overflow, broken images, headings, loaded fonts, and console errors, and returns both screenshots inline via `contentType: "rich"`.
+- **Full Claude Code Model Lineup & Effort Forwarding** (`app/src/cli_bridge.rs`, `app/src/config.rs`, `app/src/view_settings.rs`): Expanded Claude Code to all 13 models (`claude-opus-4-7`, `claude-opus-4-6`, `claude-sonnet-4-6`, `claude-opus-4-5`, `claude-sonnet-4-5`, `claude-haiku-4-5`, `claude-opus-4-1`, `claude-opus-4-0`, `claude-sonnet-4-0`, `claude-3-7-sonnet-latest`, plus `opus`/`sonnet`/`haiku` aliases), updated default to `claude-sonnet-4-6`, and forwarded `--effort` to both `claude` and `agy`.
+- **Tide Rate-Limit Circuit Breaker** (`app/src/tides.rs`): Bounded headless Tide runs (`VOUY_MAX_AGENT_STEPS = 20`) and added exponential backoff after 3 consecutive `rate_limited` errors so background Tides never burn thousands of failed retries.
+
+### Fixed
+- **Live Thinking & Tool Calls in `agy` & `claude` CLI Bridges** (`app/src/cli_bridge.rs`): Switched `agy` from `--output-format text` to `--output-format stream-json`, streamed `thinking_delta`/`thinking` blocks and `tool_use`/`tool_result` progress into Vouy's collapsible Thought UI (`reasoning_content`), reset multi-turn delta tracking on `message_start`, and fixed double-prefixed model IDs (`claude-code/claude-code/...`).
+- **macOS STT Early Cutoff & Pause-Reset Data Loss** (`app/apple/preview.swift`, `app/src/dictation.rs`): Preserved earlier spoken segments when `SFSpeechRecognizer` resets `formattedString` after a brief pause, added a 12-buffer PCM audio ring buffer replayed across task restarts, immediately restarted recognition on transient errors (`1110`, `216`, `203`, `209`, `301`) instead of waiting for loud audio, called `endAudio()` before cancelling, and guarded `dictation.rs` against shorter reset overwrites.
+- **Usage & Token Bloat** (`app/src/usage.rs`, `src/core/compactor/window.zig`, `src/core/tooling/tool_result_limits.zig`): Excluded failed `rate_limited` retries from billable request counts, applied 90% prompt-cache read discounts (`cache_read_tokens`) in cost estimates, capped auto-compaction at 72K tokens max, and halved inline tool-result limits (`64KB` → `32KB`).
+
 ## [0.1.31] - 2026-12-20
 
 ### Added

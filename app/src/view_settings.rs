@@ -770,7 +770,7 @@ impl VouyApp {
             let first = crate::cli_bridge::agy_models().into_iter().next().map(|(id, _)| format!("antigravity/{id}")).unwrap_or_default();
             (crate::cli_bridge::AGY_PROVIDER, first)
         } else {
-            (crate::cli_bridge::CLAUDE_PROVIDER, "claude-code/claude-sonnet-4-5".into())
+            (crate::cli_bridge::CLAUDE_PROVIDER, "claude-code/claude-sonnet-4-6".into())
         };
         let Some(url) = crate::cli_bridge::base_url_for(name) else {
             self.engine_error = Some(tr("Local model bridge is unavailable"));

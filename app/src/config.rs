@@ -362,10 +362,12 @@ fn provider_model_profile(name: &str, protocol: &str) -> (Value, Map<String, Val
                 "reasoning_efforts": anthropic_reasoning_efforts()
             });
             for m in [
+                "claude-opus-4-7",
                 "claude-opus-4-6",
                 "claude-sonnet-4-6",
                 "claude-opus-4-5",
                 "claude-sonnet-4-5",
+                "claude-haiku-4-5",
                 "claude-opus-4-0",
                 "claude-sonnet-4-0",
                 "claude-3-7-sonnet-latest",
@@ -440,6 +442,16 @@ fn provider_model_profile(name: &str, protocol: &str) -> (Value, Map<String, Val
                 "supports_tool_use": true,
                 "supports_vision": true,
                 "reasoning_efforts": anthropic_reasoning_efforts()
+            });
+            (defaults, meta)
+        }
+        "claude-code" | "antigravity" => {
+            let defaults = json!({
+                "context_window": 200000,
+                "max_output_tokens": 16384,
+                "supports_tool_use": true,
+                "supports_vision": true,
+                "reasoning_efforts": openai_reasoning_efforts(true)
             });
             (defaults, meta)
         }

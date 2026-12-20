@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -10,6 +12,76 @@ use crate::i18n::tr;
 use crate::tf;
 
 const LABEL: &str = "uy.vo.vouy.tides";
+const TIDE_MAX_AGENT_STEPS: &str = "20";
+const RATE_LIMIT_THRESHOLD: u32 = 3;
+const RATE_LIMIT_BASE_BACKOFF_MS: u64 = 5 * 60 * 1000;
+const RATE_LIMIT_MAX_BACKOFF_MS: u64 = 60 * 60 * 1000;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BackoffState {
+    consecutive_rate_limits: u32,
+    skip_until_ms: u64,
+}
+
+#[derive(Default)]
+struct RateLimitBreaker {
+    by_tide: HashMap<String, BackoffState>,
+}
+
+impl RateLimitBreaker {
+    fn should_skip(&self, tide_id: &str, now_ms: u64) -> bool {
+        self.by_tide.get(tide_id).is_some_and(|s| now_ms < s.skip_until_ms)
+    }
+
+    fn record_success(&mut self, tide_id: &str) {
+        self.by_tide.remove(tide_id);
+    }
+
+    fn record_error(&mut self, tide_id: &str, err: &str, now_ms: u64) -> bool {
+        if !is_rate_limit_error(err) {
+            if let Some(state) = self.by_tide.get_mut(tide_id) {
+                state.consecutive_rate_limits = 0;
+            }
+            return false;
+        }
+        let state = self.by_tide.entry(tide_id.to_string()).or_default();
+        state.consecutive_rate_limits = state.consecutive_rate_limits.saturating_add(1);
+        if state.consecutive_rate_limits >= RATE_LIMIT_THRESHOLD {
+            let exp = (state.consecutive_rate_limits - RATE_LIMIT_THRESHOLD).min(4);
+            let backoff = RATE_LIMIT_BASE_BACKOFF_MS.saturating_mul(1u64 << exp).min(RATE_LIMIT_MAX_BACKOFF_MS);
+            state.skip_until_ms = now_ms.saturating_add(backoff);
+            return true;
+        }
+        false
+    }
+}
+
+fn is_rate_limit_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("rate_limited")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("429")
+}
+
+fn rate_limit_breaker() -> &'static Mutex<RateLimitBreaker> {
+    static BREAKER: OnceLock<Mutex<RateLimitBreaker>> = OnceLock::new();
+    BREAKER.get_or_init(|| Mutex::new(RateLimitBreaker::default()))
+}
+
+fn breaker_should_skip(tide_id: &str, now: u64) -> bool {
+    rate_limit_breaker().lock().map(|b| b.should_skip(tide_id, now)).unwrap_or(false)
+}
+
+fn breaker_record_success(tide_id: &str) {
+    if let Ok(mut b) = rate_limit_breaker().lock() {
+        b.record_success(tide_id);
+    }
+}
+
+fn breaker_record_error(tide_id: &str, err: &str, now: u64) -> bool {
+    rate_limit_breaker().lock().map(|mut b| b.record_error(tide_id, err, now)).unwrap_or(false)
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tide {
@@ -230,7 +302,12 @@ pub fn access_label(access: &str) -> String {
 }
 
 fn run_turn(t: &Tide, session: &mut String) -> Result<(), String> {
-    let mut child = engine::command().arg("acp").current_dir(home()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    let mut cmd = engine::command();
+    cmd.arg("acp").current_dir(home()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    if std::env::var_os("VOUY_MAX_AGENT_STEPS").is_none() {
+        cmd.env("VOUY_MAX_AGENT_STEPS", TIDE_MAX_AGENT_STEPS);
+    }
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let stdin = child.stdin.take().ok_or("no stdin")?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let mut rpc = Rpc { stdin, lines: BufReader::new(stdout).lines(), next: 1, access: t.access.clone() };
@@ -452,10 +529,17 @@ pub fn handle_agent_tool(args: &Value) -> Value {
 fn execute(t: &Tide) {
     let _ = cli(&["start", &t.id]);
     let mut session = String::new();
-    let ok = run_turn(t, &mut session).is_ok();
+    let result = run_turn(t, &mut session);
+    let ok = result.is_ok();
+    let ts = now_ms();
+    match &result {
+        Ok(()) => breaker_record_success(&t.id),
+        Err(err) => {
+            breaker_record_error(&t.id, err, ts);
+        }
+    }
     let status = if ok { "ok" } else { "failed" };
     let _ = cli(&["finish", &t.id, "--session", &session, "--status", status]);
-    let ts = now_ms();
     write_last_event(&t.id, &t.name, ok, ts);
     if notifications_enabled() {
         let title = if ok {
@@ -501,7 +585,11 @@ fn serve(with_app: bool) -> i32 {
         let bridge_on = cfg!(target_os = "macos") && crate::imessage_bridge::enabled();
         if !bridge_on || ticks % 4 == 0 {
             if let Ok(v) = cli(&["due"]) {
+                let now = now_ms();
                 for t in v["tides"].as_array().into_iter().flatten().filter_map(Tide::parse) {
+                    if breaker_should_skip(&t.id, now) {
+                        continue;
+                    }
                     std::thread::spawn(move || execute(&t));
                 }
             }
@@ -720,6 +808,39 @@ mod tests {
         assert_eq!(missing_id["ok"], false);
         let bad_access = handle_agent_tool(&json!({"action": "set_access", "id": "t1", "access": "admin"}));
         assert_eq!(bad_access["ok"], false);
+    }
+
+    #[test]
+    fn rate_limit_breaker_backs_off_and_resets() {
+        assert!(is_rate_limit_error("provider returned rate_limited"));
+        assert!(is_rate_limit_error("HTTP 429 Too Many Requests"));
+        assert!(is_rate_limit_error("Rate limit exceeded"));
+        assert!(!is_rate_limit_error("connection reset by peer"));
+
+        let mut breaker = RateLimitBreaker::default();
+        let t0 = 1_000_000u64;
+        // Non-rate-limit errors do not trip the breaker.
+        assert!(!breaker.record_error("t1", "timeout", t0));
+        assert!(!breaker.should_skip("t1", t0));
+
+        // First two rate_limited errors stay below threshold.
+        assert!(!breaker.record_error("t1", "rate_limited", t0));
+        assert!(!breaker.record_error("t1", "rate_limited", t0 + 1000));
+        assert!(!breaker.should_skip("t1", t0 + 1000));
+
+        // Third consecutive rate_limited opens circuit for 5 minutes.
+        assert!(breaker.record_error("t1", "429 rate limit", t0 + 2000));
+        assert!(breaker.should_skip("t1", t0 + 2000 + RATE_LIMIT_BASE_BACKOFF_MS - 1));
+        assert!(!breaker.should_skip("t1", t0 + 2000 + RATE_LIMIT_BASE_BACKOFF_MS));
+
+        // Fourth consecutive hit doubles backoff to 10 minutes.
+        assert!(breaker.record_error("t1", "rate_limited", t0 + 10_000));
+        assert!(breaker.should_skip("t1", t0 + 10_000 + RATE_LIMIT_BASE_BACKOFF_MS * 2 - 1));
+        assert!(!breaker.should_skip("t1", t0 + 10_000 + RATE_LIMIT_BASE_BACKOFF_MS * 2));
+
+        // Success clears backoff state completely.
+        breaker.record_success("t1");
+        assert!(!breaker.should_skip("t1", t0 + 10_000));
     }
 }
 

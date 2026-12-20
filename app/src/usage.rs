@@ -67,9 +67,14 @@ pub fn rate_per_m(provider: &str, model: &str) -> (f64, f64) {
     }
 }
 
-pub fn estimate_cost(provider: &str, model: &str, input: u64, output: u64) -> f64 {
+pub fn estimate_cost_with_cache(provider: &str, model: &str, input: u64, cache_read: u64, output: u64) -> f64 {
     let (ri, ro) = rate_per_m(provider, model);
-    (input as f64 * ri + output as f64 * ro) / 1_000_000.0
+    let uncached = input.saturating_sub(cache_read);
+    (uncached as f64 * ri + cache_read as f64 * (ri * 0.10) + output as f64 * ro) / 1_000_000.0
+}
+
+pub fn estimate_cost(provider: &str, model: &str, input: u64, output: u64) -> f64 {
+    estimate_cost_with_cache(provider, model, input, 0, output)
 }
 
 pub fn usd(cost: f64) -> String {
@@ -86,12 +91,18 @@ pub fn add_call(map: &mut HashMap<(String, String), Row>, s: &mut Summary, d: &V
     if d["purpose"].as_str().is_some_and(|p| p != "turn") {
         return 0.0;
     }
+    if d["outcome"].as_str() == Some("failed") {
+        return 0.0;
+    }
     let input = d["input_tokens"].as_u64().unwrap_or(0);
+    let cache_read = d["cache_read_tokens"].as_u64().unwrap_or(0);
     let output = d["output_tokens"].as_u64().unwrap_or(0);
     let provider = d["provider"].as_str().unwrap_or("unknown").to_string();
     let model = d["served_model"].as_str().or(d["model"].as_str()).unwrap_or("unknown");
     let model = model.strip_prefix(&format!("{provider}/")).unwrap_or(model).to_string();
-    let cost = d["cost_usd"].as_f64().unwrap_or_else(|| estimate_cost(&provider, &model, input, output));
+    let cost = d["cost_usd"]
+        .as_f64()
+        .unwrap_or_else(|| estimate_cost_with_cache(&provider, &model, input, cache_read, output));
     let r = map.entry((provider.clone(), model.clone())).or_insert_with(|| Row { provider, model, ..Row::default() });
     r.calls += 1;
     r.input += input;
@@ -161,6 +172,9 @@ pub fn load() -> Summary {
                 if d["purpose"].as_str().is_some_and(|p| p != "turn") {
                     continue;
                 }
+                if d["outcome"].as_str() == Some("failed") {
+                    continue;
+                }
                 let cost = add_call(&mut map, &mut s, d, week_start);
                 tr.calls += 1;
                 tr.input += d["input_tokens"].as_u64().unwrap_or(0);
@@ -214,5 +228,47 @@ mod tests {
         let c = estimate_cost("anthropic", "claude-sonnet-4", 1_000_000, 100_000);
         assert!((c - 4.5).abs() < 1e-6);
         assert_eq!(usd(c), "$4.50");
+    }
+
+    #[test]
+    fn skips_failed_calls_and_discounts_cache_read_tokens() {
+        let mut map = HashMap::new();
+        let mut s = Summary { daily: vec![0; 280], ..Summary::default() };
+
+        let failed = serde_json::json!({
+            "purpose": "turn",
+            "outcome": "failed",
+            "error": "rate_limited",
+            "provider": "anthropic",
+            "model": "claude-sonnet-4",
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "at_ms": 100
+        });
+        assert_eq!(add_call(&mut map, &mut s, &failed, 50), 0.0);
+        assert!(map.is_empty());
+        assert_eq!((s.total_input, s.total_output, s.total_cost), (0, 0, 0.0));
+
+        // Sonnet 4: $3/M input, $0.30/M cache read (10%), $15/M output.
+        // 200K uncached ($0.60) + 800K cache_read ($0.24) + 100K output ($1.50) = $2.34.
+        let cached = serde_json::json!({
+            "purpose": "turn",
+            "outcome": "ok",
+            "provider": "anthropic",
+            "model": "claude-sonnet-4",
+            "input_tokens": 1_000_000,
+            "cache_read_tokens": 800_000,
+            "output_tokens": 100_000,
+            "at_ms": 100
+        });
+        let cost = add_call(&mut map, &mut s, &cached, 50);
+        assert!((cost - 2.34).abs() < 1e-6, "expected $2.34, got {cost}");
+        let r = &map[&("anthropic".to_string(), "claude-sonnet-4".to_string())];
+        assert_eq!((r.calls, r.input, r.output), (1, 1_000_000, 100_000));
+        assert!((r.cost - 2.34).abs() < 1e-6);
+
+        // Backward compatibility when cache_read == 0.
+        let full = estimate_cost_with_cache("anthropic", "claude-sonnet-4", 1_000_000, 0, 100_000);
+        assert!((full - estimate_cost("anthropic", "claude-sonnet-4", 1_000_000, 100_000)).abs() < 1e-9);
     }
 }

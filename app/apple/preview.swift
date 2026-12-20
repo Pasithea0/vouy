@@ -652,7 +652,60 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
     private var audioLevel: Float = 0.0
     private var lastSpeechMs: Int64 = 0
     private var transcript: String = ""
+    private var committedPrefix: String = ""
+    private var lastTaskText: String = ""
+    private var recentBuffers: [AVAudioPCMBuffer] = []
+    private let maxRecentBuffers = 12
     private var errorText: String = ""
+
+    private func joinTranscript(_ a: String, _ b: String) -> String {
+        let ta = a.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tb = b.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ta.isEmpty { return tb }
+        if tb.isEmpty { return ta }
+        return ta + " " + tb
+    }
+
+    private func sharesMeaningfulPrefix(_ prev: String, _ curr: String) -> Bool {
+        let p = prev.lowercased()
+        let c = curr.lowercased()
+        if c.isEmpty { return true }
+        if c.count >= 4 && p.hasPrefix(c) { return true }
+        var common = 0
+        for (a, b) in zip(p, c) {
+            if a == b { common += 1 } else { break }
+        }
+        let threshold = min(6, max(3, p.count / 2))
+        return common >= threshold
+    }
+
+    private func clonePCMBuffer(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else {
+            return nil
+        }
+        copy.frameLength = buffer.frameLength
+        let channels = Int(buffer.format.channelCount)
+        let frames = Int(buffer.frameLength)
+        if let src = buffer.floatChannelData, let dst = copy.floatChannelData {
+            for ch in 0..<channels {
+                memcpy(dst[ch], src[ch], frames * MemoryLayout<Float>.size)
+            }
+            return copy
+        }
+        if let src = buffer.int16ChannelData, let dst = copy.int16ChannelData {
+            for ch in 0..<channels {
+                memcpy(dst[ch], src[ch], frames * MemoryLayout<Int16>.size)
+            }
+            return copy
+        }
+        if let src = buffer.int32ChannelData, let dst = copy.int32ChannelData {
+            for ch in 0..<channels {
+                memcpy(dst[ch], src[ch], frames * MemoryLayout<Int32>.size)
+            }
+            return copy
+        }
+        return nil
+    }
 
     override init() {
         super.init()
@@ -757,6 +810,14 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
                     if !isListening || isSpeaking {
                         return
                     }
+                    if let copy = self.clonePCMBuffer(buffer) {
+                        self.lock.lock()
+                        self.recentBuffers.append(copy)
+                        if self.recentBuffers.count > self.maxRecentBuffers {
+                            self.recentBuffers.removeFirst(self.recentBuffers.count - self.maxRecentBuffers)
+                        }
+                        self.lock.unlock()
+                    }
                     if let req = currentReq {
                         req.append(buffer)
                     } else if rms > 0.014 && !hasTask {
@@ -827,9 +888,9 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
         request = nil
         taskActive = false
         lock.unlock()
+        old?.endAudio()
         task?.cancel()
         task = nil
-        old?.endAudio()
     }
 
     private func startRecognitionTask() {
@@ -842,30 +903,51 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
         req.taskHint = .dictation
         req.contextualStrings = ["Vouy", "Glide", "GitHub", "Xcode", "SwiftUI", "TypeScript", "macOS", "Codex"]
         lock.lock()
-        let prefix = transcript.isEmpty ? "" : transcript + " "
+        let replay = self.recentBuffers
+        self.recentBuffers.removeAll(keepingCapacity: true)
+        lock.unlock()
+        for buf in replay {
+            req.append(buf)
+        }
+        lock.lock()
+        self.committedPrefix = self.transcript
+        self.lastTaskText = ""
         self.request = req
         self.taskActive = true
         lock.unlock()
 
+        let transientCodes: Set<Int> = [1110, 216, 203, 209, 301]
         self.task = rec.recognitionTask(with: req) { [weak self, weak req] result, err in
             DispatchQueue.main.async {
                 guard let self, let req, self.request === req else { return }
                 if let res = result {
                     let text = res.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
                     self.lock.lock()
-                    if !text.isEmpty && self.transcript != prefix + text {
-                        self.transcript = prefix + text
-                        self.lastSpeechMs = self.nowMs()
+                    if !text.isEmpty {
+                        if !self.lastTaskText.isEmpty && text.count < self.lastTaskText.count && !self.sharesMeaningfulPrefix(self.lastTaskText, text) {
+                            self.committedPrefix = self.joinTranscript(self.committedPrefix, self.lastTaskText)
+                        }
+                        self.lastTaskText = text
+                        let combined = self.joinTranscript(self.committedPrefix, text)
+                        if self.transcript != combined {
+                            self.transcript = combined
+                            self.lastSpeechMs = self.nowMs()
+                        }
                     }
                     self.lock.unlock()
                 }
                 if result?.isFinal == true || err != nil {
                     self.endRecognitionTaskOnly()
-                    if let error = err as NSError?, error.code != 1110 && error.code != 216 {
+                    if let error = err as NSError?, !transientCodes.contains(error.code) {
                         self.stopListeningInternal()
                         self.setError(error.localizedDescription)
-                    } else if self.listening && !self.speaking && result?.isFinal == true {
-                        self.startRecognitionTask()
+                    } else {
+                        self.lock.lock()
+                        let shouldRestart = self.listening && !self.speaking
+                        self.lock.unlock()
+                        if shouldRestart {
+                            self.startRecognitionTask()
+                        }
                     }
                 }
             }
@@ -874,6 +956,9 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
 
     private func stopListeningInternal() {
         endRecognitionTaskOnly()
+        lock.lock()
+        recentBuffers.removeAll(keepingCapacity: true)
+        lock.unlock()
         if let obs = configObserver {
             NotificationCenter.default.removeObserver(obs)
             configObserver = nil
@@ -902,10 +987,22 @@ private final class GlideVoiceHost: NSObject, AVSpeechSynthesizerDelegate {
     func clearTranscript() {
         lock.lock()
         transcript = ""
+        committedPrefix = ""
+        lastTaskText = ""
         lastSpeechMs = 0
+        recentBuffers.removeAll(keepingCapacity: true)
+        let wasListening = listening
+        let epoch = listenEpoch
         lock.unlock()
-        DispatchQueue.main.async {
-            self.endRecognitionTaskOnly()
+        if wasListening {
+            DispatchQueue.main.async {
+                self.lock.lock()
+                let stillSame = self.listening && self.listenEpoch == epoch
+                self.lock.unlock()
+                if stillSame {
+                    self.endRecognitionTaskOnly()
+                }
+            }
         }
     }
 
@@ -1111,4 +1208,210 @@ public func vouyVoiceStopSpeaking() {
 @_cdecl("vouy_voice_state")
 public func vouyVoiceState(_ flags: UnsafeMutablePointer<Int32>?, _ level: UnsafeMutablePointer<Float>?, _ lastMs: UnsafeMutablePointer<Int64>?, _ buf: UnsafeMutablePointer<CChar>?, _ cap: Int) -> Int {
     return GlideVoiceHost.shared.pollState(flags, level, lastMs, buf, cap)
+}
+
+private final class PreviewAuditRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+    let webView: WKWebView
+    let pngPath: String
+    let waitMs: Int
+    let width: Int
+    let height: Int
+    private let sem: DispatchSemaphore
+    private var consoleErrors: [String] = []
+    private var finished = false
+    var resultJSON: String = ""
+
+    init(width: Int, height: Int, waitMs: Int, pngPath: String, sem: DispatchSemaphore) {
+        self.width = width
+        self.height = height
+        self.waitMs = waitMs
+        self.pngPath = pngPath
+        self.sem = sem
+
+        let cfg = WKWebViewConfiguration()
+        let ucc = WKUserContentController()
+        let hook = """
+        (function(){
+          function send(msg){try{window.webkit.messageHandlers.vouyAuditConsole.postMessage(String(msg).slice(0,500));}catch(_){}}
+          var origErr = console.error;
+          console.error = function(){
+            try { send(Array.prototype.slice.call(arguments).map(function(a){try{return typeof a==='object'?JSON.stringify(a):String(a);}catch(_){return String(a);}}).join(' ')); } catch(_) {}
+            if (origErr) return origErr.apply(console, arguments);
+          };
+          window.addEventListener('error', function(e){ send('Error: ' + (e.message||e.type) + (e.filename ? ' ('+e.filename+':'+e.lineno+')' : '')); });
+          window.addEventListener('unhandledrejection', function(e){ send('UnhandledRejection: ' + (e.reason && e.reason.message ? e.reason.message : String(e.reason))); });
+        })();
+        """
+        ucc.addUserScript(WKUserScript(source: hook, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        cfg.userContentController = ucc
+        self.webView = WKWebView(frame: NSRect(x: 0, y: 0, width: width, height: height), configuration: cfg)
+        super.init()
+        ucc.add(self, name: "vouyAuditConsole")
+        self.webView.navigationDelegate = self
+    }
+
+    func start(url: URL) {
+        if url.isFileURL {
+            webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+        } else {
+            webView.load(URLRequest(url: url))
+        }
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "vouyAuditConsole" && consoleErrors.count < 20 {
+            consoleErrors.append(String(describing: message.body))
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(waitMs)) { [weak self] in
+            self?.collectAndSnapshot()
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
+        finishWithError(error.localizedDescription)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
+        finishWithError(error.localizedDescription)
+    }
+
+    private func finishWithError(_ msg: String) {
+        guard !finished else { return }
+        let payload: [String: Any] = [
+            "width": width,
+            "height": height,
+            "error": msg,
+            "consoleErrors": consoleErrors,
+            "snapshotOk": false,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload),
+           let s = String(data: data, encoding: .utf8) {
+            resultJSON = s
+        }
+        cleanupAndSignal()
+    }
+
+    private func collectAndSnapshot() {
+        guard !finished else { return }
+        let script = """
+        (function(){
+          var sw = (document.documentElement && document.documentElement.scrollWidth) ? document.documentElement.scrollWidth : 0;
+          var iw = window.innerWidth || 0;
+          var sh = (document.documentElement && document.documentElement.scrollHeight) ? document.documentElement.scrollHeight : 0;
+          var imgs = Array.prototype.slice.call(document.querySelectorAll('img'));
+          var broken = imgs.filter(function(i){ return i.complete && i.naturalWidth === 0; }).map(function(i){ return i.getAttribute('src') || i.alt || '(empty)'; }).slice(0, 10);
+          var hs = Array.prototype.slice.call(document.querySelectorAll('h1,h2,h3')).slice(0, 12).map(function(h){ return h.tagName.toLowerCase() + ': ' + (h.innerText || '').trim().slice(0, 80); });
+          var fonts = [];
+          try {
+            if (document.fonts) {
+              var seen = {};
+              document.fonts.forEach(function(f){ if (f.status === 'loaded' && !seen[f.family]) { seen[f.family] = true; fonts.push(f.family); } });
+            }
+          } catch(_) {}
+          return JSON.stringify({
+            url: location.href || '',
+            title: document.title || '',
+            overflowX: Math.max(0, Math.round(sw - iw)),
+            scrollHeight: Math.round(sh),
+            brokenImages: broken,
+            headings: hs,
+            loadedFonts: fonts.slice(0, 12)
+          });
+        })();
+        """
+        webView.evaluateJavaScript(script) { [weak self] val, _ in
+            guard let self = self, !self.finished else { return }
+            var dict: [String: Any] = [:]
+            if let s = val as? String,
+               let data = s.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                dict = obj
+            }
+            dict["width"] = self.width
+            dict["height"] = self.height
+            dict["consoleErrors"] = self.consoleErrors
+            dict["consoleErrorCount"] = self.consoleErrors.count
+            self.webView.layoutSubtreeIfNeeded()
+            self.webView.takeSnapshot(with: nil) { [weak self] image, _ in
+                guard let self = self, !self.finished else { return }
+                var snapOk = false
+                if let img = image,
+                   let tiff = img.tiffRepresentation,
+                   let rep = NSBitmapImageRep(data: tiff),
+                   let png = rep.representation(using: .png, properties: [:]) {
+                    do {
+                        try png.write(to: URL(fileURLWithPath: self.pngPath))
+                        snapOk = true
+                    } catch {}
+                }
+                dict["snapshotOk"] = snapOk
+                if let outData = try? JSONSerialization.data(withJSONObject: dict),
+                   let outStr = String(data: outData, encoding: .utf8) {
+                    self.resultJSON = outStr
+                }
+                self.cleanupAndSignal()
+            }
+        }
+    }
+
+    func cleanupAndSignal() {
+        guard !finished else { return }
+        finished = true
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "vouyAuditConsole")
+        webView.configuration.userContentController.removeAllUserScripts()
+        sem.signal()
+    }
+}
+
+@_cdecl("vouy_preview_audit_viewport")
+public func vouyPreviewAuditViewport(
+    _ urlPtr: UnsafePointer<CChar>?,
+    _ width: Int32,
+    _ height: Int32,
+    _ waitMs: Int32,
+    _ pngPathPtr: UnsafePointer<CChar>?,
+    _ buf: UnsafeMutablePointer<CChar>?,
+    _ cap: Int
+) -> Int32 {
+    if Thread.isMainThread { return 0 }
+    guard let urlPtr = urlPtr, let pngPathPtr = pngPathPtr else { return 0 }
+    let urlStr = String(cString: urlPtr)
+    let pngPath = String(cString: pngPathPtr)
+    guard let url = URL(string: urlStr) else { return 0 }
+
+    let w = max(240, min(Int(width), 2560))
+    let h = max(240, min(Int(height), 2560))
+    let wait = max(100, min(Int(waitMs), 5000))
+    let sem = DispatchSemaphore(value: 0)
+    var runner: PreviewAuditRunner? = nil
+
+    DispatchQueue.main.async {
+        let r = PreviewAuditRunner(width: w, height: h, waitMs: wait, pngPath: pngPath, sem: sem)
+        runner = r
+        r.start(url: url)
+    }
+
+    let waited = sem.wait(timeout: .now() + 8.0)
+    if waited == .timedOut {
+        DispatchQueue.main.async {
+            runner?.cleanupAndSignal()
+            runner = nil
+        }
+        return 0
+    }
+    let out = runner?.resultJSON ?? ""
+    DispatchQueue.main.async {
+        runner = nil
+    }
+    if out.isEmpty { return 0 }
+    return Int32(writeUtf8(out, buf, cap))
 }

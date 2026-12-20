@@ -153,9 +153,19 @@ pub fn agy_models() -> Vec<(String, String)> {
 
 pub fn claude_models() -> Vec<(String, String)> {
     vec![
-        ("claude-sonnet-4-5".into(), "Claude Sonnet 4.5".into()),
+        ("claude-opus-4-7".into(), "Claude Opus 4.7".into()),
+        ("claude-opus-4-6".into(), "Claude Opus 4.6".into()),
+        ("claude-sonnet-4-6".into(), "Claude Sonnet 4.6".into()),
         ("claude-opus-4-5".into(), "Claude Opus 4.5".into()),
+        ("claude-sonnet-4-5".into(), "Claude Sonnet 4.5".into()),
         ("claude-haiku-4-5".into(), "Claude Haiku 4.5".into()),
+        ("claude-opus-4-1".into(), "Claude Opus 4.1".into()),
+        ("claude-opus-4-0".into(), "Claude Opus 4.0".into()),
+        ("claude-sonnet-4-0".into(), "Claude Sonnet 4.0".into()),
+        ("claude-3-7-sonnet-latest".into(), "Claude 3.7 Sonnet".into()),
+        ("opus".into(), "Claude Opus (latest)".into()),
+        ("sonnet".into(), "Claude Sonnet (latest)".into()),
+        ("haiku".into(), "Claude Haiku (latest)".into()),
     ]
 }
 
@@ -279,71 +289,182 @@ fn resolve_cli_target<'a>(forced_provider: Option<&str>, model: &'a str) -> Resu
     }
 }
 
-fn extract_claude_stream_text(v: &Value, emitted_delta: &mut bool) -> Option<String> {
-    match v["type"].as_str()? {
-        "stream_event" => {
-            let ev = &v["event"];
-            if ev["type"].as_str() == Some("content_block_delta")
-                && ev["delta"]["type"].as_str() == Some("text_delta")
-                && let Some(text) = ev["delta"]["text"].as_str()
-                && !text.is_empty()
-            {
-                *emitted_delta = true;
-                return Some(text.to_string());
-            }
-            None
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StreamChunk {
+    Text(String),
+    Reasoning(String),
+}
+
+fn extract_stream_event(ev: &Value, emitted_delta: &mut bool) -> Vec<StreamChunk> {
+    let mut out = Vec::new();
+    match ev["type"].as_str() {
+        Some("message_start") => {
+            *emitted_delta = false;
         }
-        "content_block_delta" => {
-            if v["delta"]["type"].as_str() == Some("text_delta")
-                && let Some(text) = v["delta"]["text"].as_str()
-                && !text.is_empty()
-            {
+        Some("content_block_start") => {
+            let block = &ev["content_block"];
+            if block["type"].as_str() == Some("tool_use") {
+                let name = block["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("tool");
                 *emitted_delta = true;
-                return Some(text.to_string());
+                out.push(StreamChunk::Reasoning(format!("\n→ Tool: {name}\n")));
             }
-            None
         }
+        Some("content_block_delta") => match ev["delta"]["type"].as_str() {
+            Some("text_delta") => {
+                if let Some(text) = ev["delta"]["text"].as_str()
+                    && !text.is_empty()
+                {
+                    *emitted_delta = true;
+                    out.push(StreamChunk::Text(text.to_string()));
+                }
+            }
+            Some("thinking_delta") => {
+                if let Some(thinking) = ev["delta"]["thinking"].as_str()
+                    && !thinking.is_empty()
+                {
+                    *emitted_delta = true;
+                    out.push(StreamChunk::Reasoning(thinking.to_string()));
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    out
+}
+
+fn extract_stream_chunks(v: &Value, emitted_delta: &mut bool) -> Vec<StreamChunk> {
+    let mut out = Vec::new();
+    let Some(kind) = v["type"].as_str() else {
+        return out;
+    };
+    match kind {
+        "stream_event" => extract_stream_event(&v["event"], emitted_delta),
+        "message_start" | "content_block_start" | "content_block_delta" => extract_stream_event(v, emitted_delta),
         "assistant" if !*emitted_delta => {
-            let text: String = v["message"]["content"]
-                .as_array()?
-                .iter()
-                .filter(|b| b["type"].as_str() == Some("text"))
-                .filter_map(|b| b["text"].as_str())
-                .collect();
-            if text.is_empty() {
-                None
-            } else {
-                *emitted_delta = true;
-                Some(text)
+            if let Some(blocks) = v["message"]["content"].as_array().or_else(|| v["content"].as_array()) {
+                for b in blocks {
+                    match b["type"].as_str() {
+                        Some("thinking") => {
+                            if let Some(t) = b["thinking"].as_str().or_else(|| b["text"].as_str())
+                                && !t.is_empty()
+                            {
+                                out.push(StreamChunk::Reasoning(t.to_string()));
+                            }
+                        }
+                        Some("tool_use") => {
+                            let name = b["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("tool");
+                            out.push(StreamChunk::Reasoning(format!("\n→ Tool: {name}\n")));
+                        }
+                        Some("text") => {
+                            if let Some(t) = b["text"].as_str()
+                                && !t.is_empty()
+                            {
+                                out.push(StreamChunk::Text(t.to_string()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else if let Some(text) = v["content"].as_str()
+                && !text.is_empty()
+            {
+                out.push(StreamChunk::Text(text.to_string()));
             }
+            if !out.is_empty() {
+                *emitted_delta = true;
+            }
+            out
+        }
+        "user" => {
+            if let Some(blocks) = v["message"]["content"].as_array().or_else(|| v["content"].as_array()) {
+                for b in blocks {
+                    if b["type"].as_str() == Some("tool_result") {
+                        let status = if b["is_error"].as_bool() == Some(true) {
+                            "✗ Tool error\n".to_string()
+                        } else if let Some(name) = b["name"].as_str().filter(|s| !s.is_empty()) {
+                            format!("✓ {name}\n")
+                        } else {
+                            "✓ Done\n".to_string()
+                        };
+                        out.push(StreamChunk::Reasoning(status));
+                    }
+                }
+            }
+            out
+        }
+        "thought" | "thinking" | "reasoning" => {
+            if let Some(t) = v["thinking"]
+                .as_str()
+                .or_else(|| v["thought"].as_str())
+                .or_else(|| v["text"].as_str())
+                .or_else(|| v["content"].as_str())
+                .or_else(|| v["delta"].as_str())
+                && !t.is_empty()
+            {
+                out.push(StreamChunk::Reasoning(t.to_string()));
+            }
+            out
+        }
+        "tool_call" | "tool_use" => {
+            let name = v["name"]
+                .as_str()
+                .or_else(|| v["tool"].as_str())
+                .or_else(|| v["tool_name"].as_str())
+                .or_else(|| v["call"]["name"].as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("tool");
+            out.push(StreamChunk::Reasoning(format!("\n→ Tool: {name}\n")));
+            out
+        }
+        "tool_result" => {
+            let status = if v["is_error"].as_bool() == Some(true) || v["error"].is_string() {
+                "✗ Tool error\n".to_string()
+            } else if let Some(name) = v["name"].as_str().or_else(|| v["tool"].as_str()).filter(|s| !s.is_empty()) {
+                format!("✓ {name}\n")
+            } else {
+                "✓ Done\n".to_string()
+            };
+            out.push(StreamChunk::Reasoning(status));
+            out
+        }
+        "text" | "message" | "delta" | "content" => {
+            if let Some(t) = v["text"].as_str().or_else(|| v["content"].as_str()).or_else(|| v["delta"].as_str())
+                && !t.is_empty()
+            {
+                *emitted_delta = true;
+                out.push(StreamChunk::Text(t.to_string()));
+            }
+            out
         }
         "result" if !*emitted_delta => {
-            let text = v["result"].as_str()?.to_string();
-            if text.is_empty() {
-                None
-            } else {
+            if let Some(text) = v["result"].as_str().or_else(|| v["text"].as_str()).or_else(|| v["content"].as_str())
+                && !text.is_empty()
+            {
                 *emitted_delta = true;
-                Some(text)
+                out.push(StreamChunk::Text(text.to_string()));
             }
+            out
         }
-        _ => None,
+        _ => out,
     }
 }
 
-fn write_sse_delta(stream: &mut TcpStream, id: &str, now: u64, model: &str, first: bool, text: &str) -> std::io::Result<()> {
-    let delta = if first {
-        json!({"role": "assistant", "content": text})
-    } else {
-        json!({"content": text})
+fn write_sse_delta(stream: &mut TcpStream, id: &str, now: u64, model: &str, first: bool, chunk: &StreamChunk) -> std::io::Result<()> {
+    let delta = match (first, chunk) {
+        (true, StreamChunk::Text(text)) => json!({"role": "assistant", "content": text}),
+        (false, StreamChunk::Text(text)) => json!({"content": text}),
+        (true, StreamChunk::Reasoning(text)) => json!({"role": "assistant", "reasoning_content": text}),
+        (false, StreamChunk::Reasoning(text)) => json!({"reasoning_content": text}),
     };
-    let chunk = json!({
+    let payload = json!({
         "id": id,
         "object": "chat.completion.chunk",
         "created": now,
         "model": model,
         "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
     });
-    stream.write_all(format!("data: {chunk}\n\n").as_bytes())?;
+    stream.write_all(format!("data: {payload}\n\n").as_bytes())?;
     stream.flush()
 }
 
@@ -404,7 +525,14 @@ fn spawn_stderr_drain(stderr: Option<std::process::ChildStderr>) -> std::thread:
     })
 }
 
-fn stream_cli_prompt(stream: &mut TcpStream, forced_provider: Option<&str>, model: &str, prompt: &str, now: u64) -> Result<(), String> {
+fn stream_cli_prompt(
+    stream: &mut TcpStream,
+    forced_provider: Option<&str>,
+    model: &str,
+    prompt: &str,
+    reasoning_effort: Option<&str>,
+    now: u64,
+) -> Result<(), String> {
     let (binary, model_id) = resolve_cli_target(forced_provider, model)?;
     let bin = cached_binary(binary).ok_or_else(|| format!("{binary} CLI not found"))?;
     let is_claude = binary == "claude";
@@ -422,8 +550,11 @@ fn stream_cli_prompt(stream: &mut TcpStream, forced_provider: Option<&str>, mode
         ])
         .stdin(Stdio::piped());
     } else {
-        cmd.args(["-p", prompt, "--model", model_id, "--output-format", "text"])
+        cmd.args(["-p", prompt, "--model", model_id, "--output-format", "stream-json"])
             .stdin(Stdio::null());
+    }
+    if let Some(effort) = reasoning_effort {
+        cmd.args(["--effort", effort]);
     }
     let child = cmd
         .stdout(Stdio::piped())
@@ -468,27 +599,25 @@ fn stream_cli_prompt(stream: &mut TcpStream, forced_provider: Option<&str>, mode
             Err(_) => break,
         }
         let line = String::from_utf8_lossy(&raw_line);
-        let text_opt = if is_claude {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                None
-            } else if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                extract_claude_stream_text(&v, &mut emitted_delta)
-            } else {
-                // Fallback if Claude emitted plain text instead of NDJSON.
-                emitted_delta = true;
-                Some(line.into_owned())
-            }
-        } else if line.is_empty() {
-            None
+        let trimmed = line.trim();
+        let chunks = if trimmed.is_empty() {
+            Vec::new()
+        } else if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            extract_stream_chunks(&v, &mut emitted_delta)
         } else {
-            Some(line.into_owned())
+            // Fallback if a CLI emitted plain text instead of NDJSON.
+            emitted_delta = true;
+            vec![StreamChunk::Text(line.into_owned())]
         };
 
-        if let Some(text) = text_opt
-            && !text.is_empty()
-        {
-            if write_sse_delta(stream, &id, now, model, first, &text).is_err() {
+        for chunk in chunks {
+            let is_empty = match &chunk {
+                StreamChunk::Text(s) | StreamChunk::Reasoning(s) => s.is_empty(),
+            };
+            if is_empty {
+                continue;
+            }
+            if write_sse_delta(stream, &id, now, model, first, &chunk).is_err() {
                 // Client TCP socket disconnected mid-stream: kill CLI child immediately.
                 guard.kill_and_wait();
                 return Ok(());
@@ -505,7 +634,7 @@ fn stream_cli_prompt(stream: &mut TcpStream, forced_provider: Option<&str>, mode
         } else {
             format!("{binary} exited with {st}")
         };
-        let _ = write_sse_delta(stream, &id, now, model, true, &format!("Error: {msg}"));
+        let _ = write_sse_delta(stream, &id, now, model, true, &StreamChunk::Text(format!("Error: {msg}")));
     }
 
     let done = json!({
@@ -520,7 +649,7 @@ fn stream_cli_prompt(stream: &mut TcpStream, forced_provider: Option<&str>, mode
     Ok(())
 }
 
-fn run_cli_prompt(forced_provider: Option<&str>, model: &str, prompt: &str) -> Result<String, String> {
+fn run_cli_prompt(forced_provider: Option<&str>, model: &str, prompt: &str, reasoning_effort: Option<&str>) -> Result<String, String> {
     let (binary, model_id) = resolve_cli_target(forced_provider, model)?;
     let bin = cached_binary(binary).ok_or_else(|| format!("{binary} CLI not found"))?;
     let is_claude = binary == "claude";
@@ -532,6 +661,9 @@ fn run_cli_prompt(forced_provider: Option<&str>, model: &str, prompt: &str) -> R
     } else {
         cmd.args(["-p", prompt, "--model", model_id, "--output-format", "text"])
             .stdin(Stdio::null());
+    }
+    if let Some(effort) = reasoning_effort {
+        cmd.args(["--effort", effort]);
     }
     let mut child = cmd
         .stdout(Stdio::piped())
@@ -575,12 +707,14 @@ fn handle(mut stream: TcpStream) {
         let mut data = Vec::new();
         if matches!(provider, None | Some(AGY_PROVIDER)) {
             for (id, label) in agy_models() {
-                data.push(json!({"id": format!("antigravity/{id}"), "object": "model", "name": label, "owned_by": AGY_PROVIDER}));
+                let model_id = if provider.is_some() { id } else { format!("antigravity/{id}") };
+                data.push(json!({"id": model_id, "object": "model", "name": label, "owned_by": AGY_PROVIDER}));
             }
         }
         if matches!(provider, None | Some(CLAUDE_PROVIDER)) && cached_binary("claude").is_some() {
             for (id, label) in claude_models() {
-                data.push(json!({"id": format!("claude-code/{id}"), "object": "model", "name": label, "owned_by": CLAUDE_PROVIDER}));
+                let model_id = if provider.is_some() { id } else { format!("claude-code/{id}") };
+                data.push(json!({"id": model_id, "object": "model", "name": label, "owned_by": CLAUDE_PROVIDER}));
             }
         }
         let payload = json!({"object": "list", "data": data}).to_string();
@@ -589,9 +723,14 @@ fn handle(mut stream: TcpStream) {
     }
     if method == "POST" && (sub == "/v1/chat/completions" || sub == "/chat/completions") {
         let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        let default_model = if provider == Some(AGY_PROVIDER) { "antigravity/gemini-4-neon-high" } else { "claude-code/claude-sonnet-4-5" };
+        let default_model = if provider == Some(AGY_PROVIDER) { "antigravity/gemini-4-neon-high" } else { "claude-code/claude-sonnet-4-6" };
         let model = req["model"].as_str().unwrap_or(default_model);
         let stream_mode = req["stream"].as_bool().unwrap_or(false);
+        let reasoning_effort = req["reasoning_effort"]
+            .as_str()
+            .or_else(|| req["reasoning"]["effort"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let messages = req["messages"].as_array().map(|v| v.as_slice()).unwrap_or(&[]);
         let prompt = build_prompt(messages);
         if prompt.is_empty() {
@@ -600,13 +739,13 @@ fn handle(mut stream: TcpStream) {
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         if stream_mode {
-            if let Err(e) = stream_cli_prompt(&mut stream, provider, model, &prompt, now) {
+            if let Err(e) = stream_cli_prompt(&mut stream, provider, model, &prompt, reasoning_effort, now) {
                 let err = json!({"error": {"message": e}}).to_string();
                 respond(&mut stream, "502 Bad Gateway", "application/json", err.as_bytes());
             }
             return;
         }
-        match run_cli_prompt(provider, model, &prompt) {
+        match run_cli_prompt(provider, model, &prompt, reasoning_effort) {
             Ok(reply) => {
                 let resp = json!({
                     "id": format!("chatcmpl-cli-{now}"),
@@ -659,7 +798,39 @@ fn extracts_claude_stream_deltas_without_duplicating_result() {
     let d1 = json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi "}}});
     let d2 = json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "there"}});
     let res = json!({"type": "result", "result": "Hi there"});
-    assert_eq!(extract_claude_stream_text(&d1, &mut emitted).as_deref(), Some("Hi "));
-    assert_eq!(extract_claude_stream_text(&d2, &mut emitted).as_deref(), Some("there"));
-    assert_eq!(extract_claude_stream_text(&res, &mut emitted), None);
+    assert_eq!(extract_stream_chunks(&d1, &mut emitted), vec![StreamChunk::Text("Hi ".into())]);
+    assert_eq!(extract_stream_chunks(&d2, &mut emitted), vec![StreamChunk::Text("there".into())]);
+    assert!(extract_stream_chunks(&res, &mut emitted).is_empty());
+}
+
+#[test]
+fn extracts_thinking_tool_use_and_multi_turn_text() {
+    let mut emitted = false;
+    let start1 = json!({"type": "stream_event", "event": {"type": "message_start"}});
+    let think = json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "Checking files..."}}});
+    let tool = json!({"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "tool_use", "name": "Read"}}});
+    let tool_res = json!({"type": "user", "message": {"content": [{"type": "tool_result", "is_error": false}]}});
+    let start2 = json!({"type": "stream_event", "event": {"type": "message_start"}});
+    let reply = json!({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "Ready."}, {"type": "text", "text": "All set!"}]}});
+
+    assert!(extract_stream_chunks(&start1, &mut emitted).is_empty());
+    assert_eq!(extract_stream_chunks(&think, &mut emitted), vec![StreamChunk::Reasoning("Checking files...".into())]);
+    assert_eq!(extract_stream_chunks(&tool, &mut emitted), vec![StreamChunk::Reasoning("\n→ Tool: Read\n".into())]);
+    assert_eq!(extract_stream_chunks(&tool_res, &mut emitted), vec![StreamChunk::Reasoning("✓ Done\n".into())]);
+    assert!(extract_stream_chunks(&start2, &mut emitted).is_empty());
+    assert_eq!(
+        extract_stream_chunks(&reply, &mut emitted),
+        vec![StreamChunk::Reasoning("Ready.".into()), StreamChunk::Text("All set!".into())]
+    );
+}
+
+#[test]
+fn extracts_agy_thought_tool_and_result_chunks() {
+    let mut emitted = false;
+    let thought = json!({"type": "thought", "text": "Planning edit"});
+    let tool = json!({"type": "tool_call", "name": "edit_file"});
+    let res = json!({"type": "result", "result": "Done"});
+    assert_eq!(extract_stream_chunks(&thought, &mut emitted), vec![StreamChunk::Reasoning("Planning edit".into())]);
+    assert_eq!(extract_stream_chunks(&tool, &mut emitted), vec![StreamChunk::Reasoning("\n→ Tool: edit_file\n".into())]);
+    assert_eq!(extract_stream_chunks(&res, &mut emitted), vec![StreamChunk::Text("Done".into())]);
 }

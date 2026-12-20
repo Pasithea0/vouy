@@ -2578,6 +2578,94 @@ impl VouyApp {
                         engine.respond(id, json!({"content": "No built-in browser preview is open to screenshot."}));
                     }
                     cx.notify();
+                } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("preview_audit") {
+                    let engine = s.engine.clone();
+                    let raw_url = params["input"]["url"]
+                        .as_str()
+                        .filter(|u| !u.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            if !self.preview_state.url.is_empty() {
+                                self.preview_state.url.clone()
+                            } else {
+                                self.preview_loaded.clone()
+                            }
+                        });
+                    let Some(url) = crate::preview::normalize_url(&raw_url) else {
+                        engine.respond(id, json!({"content": "Provide a url to audit (or open a page in the built-in preview first)."}));
+                        return;
+                    };
+                    let wait_ms = params["input"]["wait_ms"]
+                        .as_u64()
+                        .unwrap_or(600)
+                        .clamp(100, 5000) as u32;
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let cache_dir = crate::config::dir().join("cache/preview");
+                    let desktop_path = cache_dir.join(format!("audit-{ts}-desktop.png"));
+                    let mobile_path = cache_dir.join(format!("audit-{ts}-mobile.png"));
+                    cx.background_executor()
+                        .spawn(async move {
+                            use base64::Engine as _;
+                            let desktop_raw = crate::preview::audit_viewport(&url, 1440, 900, wait_ms, &desktop_path);
+                            let mobile_raw = crate::preview::audit_viewport(&url, 390, 844, wait_ms, &mobile_path);
+                            if desktop_raw.is_none() && mobile_raw.is_none() {
+                                engine.respond(
+                                    id,
+                                    json!({"content": "Offscreen preview_audit is unavailable on this platform or the page failed to load."}),
+                                );
+                                return;
+                            }
+                            let parse_report = |raw: Option<String>| -> serde_json::Value {
+                                match raw {
+                                    Some(s) => serde_json::from_str::<serde_json::Value>(&s).unwrap_or_else(|_| json!(s)),
+                                    None => serde_json::Value::Null,
+                                }
+                            };
+                            let mut images: Vec<serde_json::Value> = Vec::new();
+                            let mut total_b64 = 0usize;
+                            for path in [&desktop_path, &mobile_path] {
+                                if let Ok(bytes) = std::fs::read(path)
+                                    && !bytes.is_empty()
+                                {
+                                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                    if b64.len() <= 4_800_000 && total_b64 + b64.len() <= 7_500_000 {
+                                        total_b64 += b64.len();
+                                        images.push(json!({
+                                            "type": "image",
+                                            "data": b64,
+                                            "mimeType": "image/png"
+                                        }));
+                                    }
+                                }
+                            }
+                            let summary = json!({
+                                "url": url,
+                                "desktop": parse_report(desktop_raw),
+                                "mobile": parse_report(mobile_raw),
+                                "desktopPath": desktop_path.to_string_lossy(),
+                                "mobilePath": mobile_path.to_string_lossy()
+                            })
+                            .to_string();
+                            if !images.is_empty() {
+                                engine.respond(
+                                    id,
+                                    json!({
+                                        "contentType": "rich",
+                                        "content": serde_json::json!({
+                                            "text": summary,
+                                            "images": images
+                                        }).to_string()
+                                    }),
+                                );
+                            } else {
+                                engine.respond(id, json!({"content": summary}));
+                            }
+                        })
+                        .detach();
+                    cx.notify();
                 } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("font_pair_search") {
                     let mood = params["input"]["mood"].as_str();
                     let reply = crate::design_tools::font_pair_search(mood);
