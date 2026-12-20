@@ -99,7 +99,6 @@ pub fn settings_entry() -> Value {
         "protocol": "openai-chat-completions",
         "base_url": "https://api.githubcopilot.com",
         "auth": {"type": "command", "command": [exe, "copilot-token"]},
-        "headers": {"Copilot-Integration-Id": "vscode-chat", "Editor-Version": "vscode/1.99.0", "Editor-Plugin-Version": "copilot-chat/0.26.0"},
         "tool_choice_mode": "send",
         "model_metadata": {"gpt-4.1": {"context_window": 128000, "max_output_tokens": 16384, "supports_tool_use": true, "supports_vision": true}},
     })
