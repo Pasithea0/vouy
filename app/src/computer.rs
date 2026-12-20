@@ -373,7 +373,15 @@ pub fn hide_overlay() {
     }
 }
 
+/// Emergency stop: immediately release every held mouse button and keyboard virtual key
+/// across the Zig C ABI v1 native input layer so no input can remain stuck.
+pub fn emergency_stop_and_release() {
+    let _ = glide_native::input_release_all();
+    hide_overlay();
+}
+
 pub fn shutdown() {
+    let _ = glide_native::input_release_all();
     #[cfg(target_os = "linux")]
     {
         linux_runtime::shutdown_overlay();
@@ -674,6 +682,10 @@ fn run_windows_single(action: &str, input: &Value) -> Value {
             });
         }
         "click_text" => {
+            if let Some(msg) = glide_control::PrivilegeGuard::check_foreground().user_message() {
+                crate::windows_hud::show_notice(&msg, true);
+                return json!({ "ok": false, "error": msg, "privilege_blocked": true });
+            }
             let needle = input["text"].as_str().unwrap_or("").trim();
             if !needle.is_empty() {
                 let mask = glide_perception::SensitiveWindowMask::default();
@@ -688,6 +700,32 @@ fn run_windows_single(action: &str, input: &Value) -> Value {
         }
         "screenshot" => {
             let max_w = input["max_width"].as_u64().unwrap_or(1280) as u32;
+            if let Ok(mut sess) = glide_capture::ReusableCaptureSession::new()
+                && let Ok(obs) = sess.grab(0, max_w, true, None)
+                && let Some(bgra) = obs.frame
+                && let Ok(frame) = glide_capture::encode_bgra_as_bmp24(&bgra.bytes, bgra.width, bgra.height, bgra.dhash)
+            {
+                let ts = obs.meta.captured_ms;
+                let dir = crate::config::dir().join("cache/screen");
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join(format!("screen-{ts}.bmp"));
+                if std::fs::write(&path, &frame.bytes).is_ok() {
+                    return json!({
+                        "ok": true,
+                        "path": path.to_string_lossy(),
+                        "dhash": frame.dhash,
+                        "width": frame.width,
+                        "height": frame.height,
+                        "display_id": obs.meta.display.display_id,
+                        "dpi_x": obs.meta.display.dpi_x,
+                        "dpi_y": obs.meta.display.dpi_y,
+                        "origin_x": obs.meta.display.origin_x,
+                        "origin_y": obs.meta.display.origin_y,
+                        "active_hwnd": obs.meta.active_hwnd,
+                        "backend": obs.meta.backend,
+                    });
+                }
+            }
             if let Ok(frame) = glide_capture::capture_primary_windows_bmp(max_w) {
                 let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
                 let dir = crate::config::dir().join("cache/screen");
@@ -697,6 +735,24 @@ fn run_windows_single(action: &str, input: &Value) -> Value {
                     return json!({ "ok": true, "path": path.to_string_lossy(), "dhash": frame.dhash, "width": frame.width, "height": frame.height });
                 }
             }
+        }
+        "click" | "double_click" | "right_click" | "middle_click" | "move" | "drag" | "type" | "key" | "scroll" => {
+            if let Some(msg) = glide_control::PrivilegeGuard::check_foreground().user_message() {
+                crate::windows_hud::show_notice(&msg, true);
+                return json!({ "ok": false, "error": msg, "privilege_blocked": true });
+            }
+            let _held_guard = glide_control::HeldInputGuard::new();
+            let mut req = input.clone();
+            if !req.is_object() {
+                req = json!({});
+            }
+            if let Some(obj) = req.as_object_mut() {
+                obj.insert("action".into(), json!(action));
+            }
+            return match windows_runtime::call_daemon(&req) {
+                Ok(res) => res,
+                Err(e) => json!({"ok": false, "error": e}),
+            };
         }
         _ => {}
     }

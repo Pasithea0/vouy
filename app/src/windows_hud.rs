@@ -446,6 +446,64 @@ pub fn overlay_action(
     }
 }
 
+/// Show a compact floating NoticePill toast directly above the Glide HUD bar
+/// (auto-dismissed after 3.5 s) without altering the dark frosted capsule geometry.
+pub fn show_notice(text: &str, is_warn: bool) {
+    let clean: String = text.trim().chars().take(64).collect();
+    if clean.is_empty() {
+        return;
+    }
+    let display = if is_warn {
+        format!("! {clean}")
+    } else {
+        clean
+    };
+    let mut hud_rect = Rect::default();
+    let has_hud = unsafe {
+        let hwnd = HWND_PTR.load(Ordering::Relaxed) as *mut c_void;
+        !hwnd.is_null() && GetWindowRect(hwnd, &mut hud_rect) != 0
+    };
+    if let Ok(mut s) = state().lock() {
+        s.action_text = display.chars().take(34).collect();
+        s.action_until_ms = now_ms() + 3500;
+        if has_hud {
+            s.tip_text = display;
+            s.tip_cx = (hud_rect.left + hud_rect.right) / 2;
+            s.tip_top_y = hud_rect.top + scale_px(SHADOW_PAD_LOGICAL);
+            s.tip_dirty = true;
+        }
+        s.dirty = true;
+    }
+    wake_hud();
+    if has_hud {
+        unsafe {
+            let tip = TIP_PTR.load(Ordering::Relaxed) as *mut c_void;
+            if !tip.is_null() {
+                PostMessageW(tip, WM_APP_TIP_UPDATE, 0, 0);
+            }
+        }
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(3500));
+            let should_clear = state()
+                .lock()
+                .map(|s| s.hover_btn == BTN_NONE && now_ms() >= s.action_until_ms)
+                .unwrap_or(false);
+            if should_clear {
+                if let Ok(mut s) = state().lock() {
+                    s.tip_text.clear();
+                    s.tip_dirty = true;
+                }
+                unsafe {
+                    let tip = TIP_PTR.load(Ordering::Relaxed) as *mut c_void;
+                    if !tip.is_null() {
+                        PostMessageW(tip, WM_APP_TIP_UPDATE, 0, 0);
+                    }
+                }
+            }
+        });
+    }
+}
+
 pub fn overlay_clear() {
     if let Ok(mut s) = state().lock() {
         s.action_text.clear();
@@ -2203,8 +2261,10 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l:
                         };
                         let _ = had_draft;
                         if stop_now {
+                            let _ = glide_native::input_release_all();
                             push_event(json!({ "type": "stop" }));
                             overlay_clear();
+                            show_notice("Stopped · All inputs released", false);
                         }
                     }
                     VK_BACK => {

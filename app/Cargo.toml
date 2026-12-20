@@ -31,8 +31,10 @@ glide-core = { path = "../crates/glide-core" }
 glide-shortcuts = { path = "../crates/glide-shortcuts" }
 glide-ui-model = { path = "../crates/glide-ui-model" }
 glide-perception = { path = "../crates/glide-perception" }
+glide-native = { path = "../crates/glide-native" }
 glide-capture = { path = "../crates/glide-capture" }
 glide-control = { path = "../crates/glide-control" }
+glide-driver = { path = "../crates/glide-driver" }
 glide-voice = { path = "../crates/glide-voice" }
 glide-harness = { path = "../crates/glide-harness" }
 glide-tools = { path = "../crates/glide-tools" }

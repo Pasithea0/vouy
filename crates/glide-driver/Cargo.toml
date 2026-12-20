@@ -1,0 +1,13 @@
+[package]
+name = "glide-driver"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+glide-core = { path = "../glide-core" }
+glide-native = { path = "../glide-native" }
+glide-capture = { path = "../glide-capture" }
+glide-control = { path = "../glide-control" }
+glide-perception = { path = "../glide-perception" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

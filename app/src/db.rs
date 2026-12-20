@@ -7,7 +7,29 @@ use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
-const LATEST: i64 = 6;
+const LATEST: i64 = 7;
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct GlideTaskRow {
+    pub id: String,
+    pub title: String,
+    pub notes: String,
+    pub status: String,
+    pub driver: String,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct GlideActivityRow {
+    pub id: i64,
+    pub task_id: String,
+    pub kind: String,
+    pub summary: String,
+    pub latency_ms: u64,
+    pub ok: bool,
+    pub ts_ms: u64,
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct MemoryRow {
@@ -102,6 +124,34 @@ fn migrate(conn: &Connection, legacy: Option<&Path>) -> rusqlite::Result<()> {
                 "CREATE TABLE IF NOT EXISTS spaces(id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, config_json TEXT NOT NULL, last_used_ms INTEGER NOT NULL DEFAULT 0);",
             )?,
             6 => tx.execute_batch(crate::attention::SCHEMA_SQL)?,
+            7 => tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS glide_tasks(
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'idle',
+                    driver TEXT NOT NULL DEFAULT 'hybrid',
+                    created_ms INTEGER NOT NULL DEFAULT 0,
+                    updated_ms INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS glide_task_activity(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    ok INTEGER NOT NULL DEFAULT 1,
+                    ts_ms INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS glide_activity_task_ts ON glide_task_activity(task_id, ts_ms DESC);
+                CREATE TABLE IF NOT EXISTS glide_feedback(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    positive INTEGER NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    ts_ms INTEGER NOT NULL DEFAULT 0
+                );",
+            )?,
             _ => {}
         }
         tx.execute("DELETE FROM schema_version", [])?;
@@ -494,6 +544,116 @@ pub fn log_action(session_id: &str, space: &str, step_json: &str, before_dom_has
     Ok(())
 }
 
+fn scrub_secret_text(input: &str) -> String {
+    if crate::memory::contains_secret(input) {
+        "[redacted sensitive content]".into()
+    } else {
+        input.chars().take(512).collect()
+    }
+}
+
+impl Store {
+    pub fn glide_upsert_task(&self, id: &str, title: &str, notes: &str, status: &str, driver: &str) -> rusqlite::Result<()> {
+        let safe_title = scrub_secret_text(title);
+        let safe_notes = scrub_secret_text(notes);
+        let ts = now_ms() as i64;
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT INTO glide_tasks(id, title, notes, status, driver, created_ms, updated_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(id) DO UPDATE SET title=excluded.title, notes=excluded.notes, status=excluded.status, driver=excluded.driver, updated_ms=excluded.updated_ms",
+            params![id, safe_title, safe_notes, status, driver, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn glide_latest_task(&self) -> Option<GlideTaskRow> {
+        let conn = lock(&self.conn);
+        conn.query_row(
+            "SELECT id, title, notes, status, driver, created_ms, updated_ms FROM glide_tasks ORDER BY updated_ms DESC LIMIT 1",
+            [],
+            |r| {
+                Ok(GlideTaskRow {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    notes: r.get(2)?,
+                    status: r.get(3)?,
+                    driver: r.get(4)?,
+                    created_ms: r.get::<_, i64>(5)? as u64,
+                    updated_ms: r.get::<_, i64>(6)? as u64,
+                })
+            },
+        )
+        .ok()
+    }
+
+    pub fn glide_log_activity(&self, task_id: &str, kind: &str, summary: &str, latency_ms: u64, ok: bool) -> rusqlite::Result<()> {
+        let safe_summary = scrub_secret_text(summary);
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT INTO glide_task_activity(task_id, kind, summary, latency_ms, ok, ts_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![task_id, kind, safe_summary, latency_ms as i64, i64::from(ok), now_ms() as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn glide_recent_activity(&self, task_id: &str, limit: usize) -> Vec<GlideActivityRow> {
+        let conn = lock(&self.conn);
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, task_id, kind, summary, latency_ms, ok, ts_ms FROM glide_task_activity WHERE task_id=?1 ORDER BY id DESC LIMIT ?2",
+        ) else {
+            return Vec::new();
+        };
+        let mut rows: Vec<GlideActivityRow> = stmt
+            .query_map(params![task_id, limit.clamp(1, 50) as i64], |r| {
+                Ok(GlideActivityRow {
+                    id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    summary: r.get(3)?,
+                    latency_ms: r.get::<_, i64>(4)? as u64,
+                    ok: r.get::<_, i64>(5)? != 0,
+                    ts_ms: r.get::<_, i64>(6)? as u64,
+                })
+            })
+            .ok()
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        rows.reverse();
+        rows
+    }
+
+    pub fn glide_record_feedback(&self, task_id: &str, positive: bool, note: &str) -> rusqlite::Result<()> {
+        let safe_note = scrub_secret_text(note);
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT INTO glide_feedback(task_id, positive, note, ts_ms) VALUES(?1, ?2, ?3, ?4)",
+            params![task_id, i64::from(positive), safe_note, now_ms() as i64],
+        )?;
+        Ok(())
+    }
+}
+
+pub fn glide_upsert_task(id: &str, title: &str, notes: &str, status: &str, driver: &str) {
+    let _ = store().glide_upsert_task(id, title, notes, status, driver);
+}
+
+pub fn glide_latest_task() -> Option<GlideTaskRow> {
+    store().glide_latest_task()
+}
+
+pub fn glide_log_activity(task_id: &str, kind: &str, summary: &str, latency_ms: u64, ok: bool) {
+    let _ = store().glide_log_activity(task_id, kind, summary, latency_ms, ok);
+}
+
+pub fn glide_recent_activity(task_id: &str, limit: usize) -> Vec<GlideActivityRow> {
+    store().glide_recent_activity(task_id, limit)
+}
+
+pub fn glide_record_feedback(task_id: &str, positive: bool, note: &str) {
+    let _ = store().glide_record_feedback(task_id, positive, note);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,6 +759,29 @@ mod tests {
         assert_eq!(s.draft("/w"), None);
         let s = Store::open(&path, None).unwrap();
         assert_eq!(s.draft("/w"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn glide_tasks_activity_and_secret_scrubbing_persist() {
+        let dir = temp("glide-tasks");
+        let path = dir.join("v.db");
+        {
+            let s = Store::open(&path, None).unwrap();
+            s.glide_upsert_task("t1", "Open Calculator", "Check 125% DPI", "running", "hybrid").unwrap();
+            s.glide_log_activity("t1", "action", "Clicked 7", 14, true).unwrap();
+            // Secret tokens must be scrubbed before persisting
+            s.glide_log_activity("t1", "note", "sk-ant-api03-secretvalue1234567890", 0, true).unwrap();
+            s.glide_record_feedback("t1", true, "fast").unwrap();
+        }
+        let s = Store::open(&path, None).unwrap();
+        let task = s.glide_latest_task().expect("task persisted");
+        assert_eq!(task.id, "t1");
+        assert_eq!(task.title, "Open Calculator");
+        let acts = s.glide_recent_activity("t1", 10);
+        assert_eq!(acts.len(), 2);
+        assert_eq!(acts[0].summary, "Clicked 7");
+        assert_eq!(acts[1].summary, "[redacted sensitive content]");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

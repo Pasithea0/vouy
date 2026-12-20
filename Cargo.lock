@@ -1835,9 +1835,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "151665d9be52f9bb40fc7966565d39666f2d1e69233571b71b87791c7e0528b3"
 
 [[package]]
+name = "glide-bench"
+version = "0.1.28"
+dependencies = [
+ "glide-capture",
+ "glide-control",
+ "glide-core",
+ "glide-driver",
+ "glide-native",
+ "glide-perception",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "glide-capture"
 version = "0.1.28"
 dependencies = [
+ "glide-native",
  "serde",
 ]
 
@@ -1846,6 +1861,7 @@ name = "glide-control"
 version = "0.1.28"
 dependencies = [
  "glide-core",
+ "glide-native",
  "serde",
  "serde_json",
 ]
@@ -1859,12 +1875,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "glide-driver"
+version = "0.1.28"
+dependencies = [
+ "glide-capture",
+ "glide-control",
+ "glide-core",
+ "glide-native",
+ "glide-perception",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "glide-harness"
 version = "0.1.28"
 dependencies = [
  "glide-core",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "glide-native"
+version = "0.1.28"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -5672,7 +5708,9 @@ dependencies = [
  "glide-capture",
  "glide-control",
  "glide-core",
+ "glide-driver",
  "glide-harness",
+ "glide-native",
  "glide-openui",
  "glide-perception",
  "glide-shortcuts",

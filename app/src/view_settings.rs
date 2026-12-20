@@ -2856,7 +2856,127 @@ impl VouyApp {
         ];
         out.push(self.group("Local voice stack", voice_rows, cx));
 
-        // 5. Safety Guardrails
+        // 5. Native Rust + Zig & Cua Driver Backend
+        let driver_pref = crate::db::pref("glide_driver_backend")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "hybrid".into());
+        let freshness_ms = crate::db::pref("glide_freshness_max_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1500);
+        let mut drv_seg = div().flex().flex_wrap().gap(px(4.));
+        for (id, label) in [
+            ("hybrid", "Hybrid"),
+            ("native_zig_rust", "Native Zig"),
+            ("cua_mcp", "Cua MCP"),
+        ] {
+            let active = driver_pref == id;
+            let k = id.to_string();
+            drv_seg = drv_seg.child(
+                button(SharedString::from(format!("glide-drv-{id}")), label, active, cx)
+                    .h(px(26.))
+                    .px(px(10.))
+                    .text_size(px(12.))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = crate::db::set_pref("glide_driver_backend", serde_json::json!(k));
+                        cx.notify();
+                    })),
+            );
+        }
+        let native_summary = glide_native::backend_summary();
+        let disp_summary = glide_capture::DisplayTopology::from_live()
+            .ok()
+            .and_then(|topo| {
+                let n = topo.displays.len();
+                topo.primary().map(|p| {
+                    format!(
+                        "{n} display(s) · primary {}x{} @ {}% DPI ({}x{})",
+                        p.pixel_w,
+                        p.pixel_h,
+                        (p.scale_x() * 100.0).round() as u32,
+                        p.dpi_x,
+                        p.dpi_y
+                    )
+                })
+            })
+            .unwrap_or_else(|| "Display topology unavailable".into());
+        let cua_installed = glide_driver::CuaMcpDriver::discover(std::sync::Arc::new(
+            glide_driver::NativeZigRustDriver::default(),
+        ))
+        .is_installed();
+        let driver_rows = vec![
+            self.row(
+                tr("Desktop driver backend"),
+                Some(tr("Hybrid routes browsers through Playwright/APIs/Composio first, desktop via Cua Driver or Native Zig+Rust")),
+                drv_seg.into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.row(
+                tr("Zig native C ABI v1"),
+                Some(format!("{native_summary} · {disp_summary}")),
+                div()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded_full()
+                    .bg(t.field)
+                    .text_size(px(11.5))
+                    .text_color(if glide_native::is_zig_backend_active() { t.good } else { t.muted })
+                    .child(if glide_native::is_zig_backend_active() { "Linked" } else { "Fallback" })
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.row(
+                tr("Cua Driver (trycua/cua, MIT)"),
+                Some(if cua_installed {
+                    "Detected locally · Windows limits: some background Chromium gestures & elevated targets fall back or pause".into()
+                } else {
+                    "Not installed · using Native Rust + Zig C ABI v1 backend".into()
+                }),
+                div()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded_full()
+                    .bg(t.field)
+                    .text_size(px(11.5))
+                    .text_color(if cua_installed { t.good } else { t.muted })
+                    .child(if cua_installed { "Detected" } else { "Optional" })
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.row(
+                tr("Stale-frame rejection window"),
+                Some(format!("Reject desktop actions if captured frame is older than {freshness_ms} ms or foreground HWND changes")),
+                button("glide-fresh-ms", format!("{freshness_ms} ms"), false, cx)
+                    .h(px(26.))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let next = match freshness_ms { 750 => 1500, 1500 => 3000, _ => 750 };
+                        let _ = crate::db::set_pref("glide_freshness_max_ms", serde_json::json!(next));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.row(
+                tr("Emergency input release"),
+                Some(tr("Immediately release all tracked mouse buttons and virtual keys (also triggered by double-Esc)")),
+                button("glide-release-all", tr("Release all inputs"), false, cx)
+                    .h(px(26.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        crate::computer::emergency_stop_and_release();
+                        this.prefs.status = Some((true, "Released all held mouse buttons and virtual keys.".into()));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+        ];
+        out.push(self.group("Native driver & Windows backend", driver_rows, cx));
+
+        // 6. Safety Guardrails
         let safety_rows = vec![
             self.row(
                 tr("Confirm destructive actions"),

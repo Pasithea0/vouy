@@ -45,6 +45,12 @@ pub struct GlideState {
     pub timetravel: glide_core::TimeTravelLog,
     pub repetition: glide_shortcuts::RepetitionDetector,
     pub validator: glide_core::DesktopPlanValidator,
+    pub task_id: String,
+    pub task_title: String,
+    pub task_notes: String,
+    pub task_activity: Vec<(String, String, u64, bool)>,
+    pub last_feedback: Option<bool>,
+    pub notice_banner: Option<(String, bool)>,
     pub turns: Vec<GlideTurn>,
     pub input: Entity<TextInput>,
     live_gen: u64,
@@ -59,6 +65,16 @@ impl GlideState {
             InputEvent::Submit(_) => this.send_glide(cx),
             _ => cx.notify(),
         });
+        let (task_id, task_title, task_notes, task_activity) =
+            if let Some(row) = crate::db::glide_latest_task() {
+                let acts = crate::db::glide_recent_activity(&row.id, 6)
+                    .into_iter()
+                    .map(|a| (a.kind, a.summary, a.latency_ms, a.ok))
+                    .collect();
+                (row.id, row.title, row.notes, acts)
+            } else {
+                (format!("glide-{}", now_ms()), String::new(), String::new(), Vec::new())
+            };
         (
             Self {
                 open: false,
@@ -84,6 +100,12 @@ impl GlideState {
                 timetravel: glide_core::TimeTravelLog::default(),
                 repetition: glide_shortcuts::RepetitionDetector::default(),
                 validator: glide_core::DesktopPlanValidator::default(),
+                task_id,
+                task_title,
+                task_notes,
+                task_activity,
+                last_feedback: None,
+                notice_banner: None,
                 turns: Vec::new(),
                 input,
                 live_gen: 0,
@@ -979,6 +1001,16 @@ impl VouyApp {
         preview::voice_stop();
         preview::voice_stop_speaking();
         preview::glide_clear_annotations();
+        crate::computer::emergency_stop_and_release();
+        let stop_msg = "Stopped · All held keys and mouse buttons released";
+        self.glide.notice_banner = Some((stop_msg.into(), false));
+        self.glide.task_activity.push(("stop".into(), stop_msg.into(), 0, true));
+        if self.glide.task_activity.len() > 8 {
+            self.glide.task_activity.remove(0);
+        }
+        crate::db::glide_log_activity(&self.glide.task_id, "stop", stop_msg, 0, true);
+        #[cfg(target_os = "windows")]
+        crate::windows_hud::show_notice(stop_msg, false);
         cx.notify();
     }
 
@@ -996,6 +1028,35 @@ impl VouyApp {
         if self.glide.busy || text.trim().is_empty() {
             return;
         }
+        let driver_pref = crate::db::pref("glide_driver_backend")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "hybrid".into());
+        let driver_kind = glide_driver::DriverKind::from_id(&driver_pref);
+        let title: String = text.trim().chars().take(64).collect();
+        let fresh_ms = crate::db::pref("glide_freshness_max_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1500);
+        self.glide.task_title = title.clone();
+        self.glide.task_notes = format!(
+            "Driver: {} · Native: {} · Freshness ≤{} ms",
+            driver_kind.label(),
+            glide_native::backend_summary(),
+            fresh_ms
+        );
+        self.glide.last_feedback = None;
+        self.glide.notice_banner = None;
+        self.glide.task_activity.push(("task".into(), title.clone(), 0, true));
+        if self.glide.task_activity.len() > 8 {
+            self.glide.task_activity.remove(0);
+        }
+        crate::db::glide_upsert_task(
+            &self.glide.task_id,
+            &self.glide.task_title,
+            &self.glide.task_notes,
+            "running",
+            driver_kind.id(),
+        );
+        crate::db::glide_log_activity(&self.glide.task_id, "task", &title, 0, true);
         // Parse `/`, `@` (linked to Vouy Crew), and `#` (Composio + local context)
         let ast = glide_core::parse_command(&text);
         if let Some(slash) = ast.slash.clone() {
@@ -2003,6 +2064,189 @@ impl VouyApp {
                 );
             }
             feed_col = feed_col.child(drawer);
+        }
+
+        if let Some((notice_msg, is_warn)) = s.notice_banner.clone() {
+            feed_col = feed_col.child(
+                div()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(9.))
+                    .rounded(px(12.))
+                    .bg(t.field)
+                    .border_1()
+                    .border_color(if is_warn { t.danger } else { t.line_strong })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(if is_warn { t.danger } else { t.text })
+                            .child(notice_msg),
+                    )
+                    .child(
+                        button("glide-notice-dismiss", tr("Dismiss"), false, cx)
+                            .h(px(22.))
+                            .text_size(px(11.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.glide.notice_banner = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        if !s.task_title.is_empty() || !s.task_activity.is_empty() {
+            let driver_pref = crate::db::pref("glide_driver_backend")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "hybrid".into());
+            let driver_kind = glide_driver::DriverKind::from_id(&driver_pref);
+            let mic_label = if s.mic_muted {
+                "Mic muted"
+            } else if s.voice_live {
+                "Mic live"
+            } else {
+                "Mic off"
+            };
+            let cap_label = if s.live { "Screen watch on" } else { "Vision-free DOM" };
+            let mut card = div()
+                .w_full()
+                .p(px(12.))
+                .rounded(px(14.))
+                .bg(t.field)
+                .border_1()
+                .border_color(t.line_strong)
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .truncate()
+                                .child(if s.task_title.is_empty() {
+                                    "Glide task session".to_string()
+                                } else {
+                                    s.task_title.clone()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .px(px(7.))
+                                        .py(px(2.))
+                                        .rounded_full()
+                                        .bg(t.composer)
+                                        .text_size(px(10.5))
+                                        .text_color(if s.voice_live && !s.mic_muted { t.good } else { t.muted })
+                                        .child(mic_label),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(7.))
+                                        .py(px(2.))
+                                        .rounded_full()
+                                        .bg(t.composer)
+                                        .text_size(px(10.5))
+                                        .text_color(if s.live { t.accent } else { t.muted })
+                                        .child(cap_label),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(7.))
+                                        .py(px(2.))
+                                        .rounded_full()
+                                        .bg(t.composer)
+                                        .text_size(px(10.5))
+                                        .text_color(t.soft)
+                                        .child(driver_kind.id()),
+                                ),
+                        ),
+                );
+            if !s.task_notes.is_empty() {
+                card = card.child(div().text_size(px(11.5)).text_color(t.muted).child(s.task_notes.clone()));
+            }
+            if !s.task_activity.is_empty() {
+                let mut acts = div().flex().flex_col().gap(px(3.));
+                for (kind, summary, ms, ok) in s.task_activity.iter().rev().take(4).rev() {
+                    acts = acts.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(8.))
+                            .bg(t.composer)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .min_w_0()
+                                    .child(div().size(px(6.)).rounded_full().bg(if *ok { t.good } else { t.danger }))
+                                    .child(div().text_size(px(11.)).text_color(t.muted).child(kind.clone()))
+                                    .child(div().text_size(px(11.5)).text_color(t.soft).truncate().child(summary.clone())),
+                            )
+                            .when(*ms > 0, |d| d.child(div().text_size(px(10.5)).text_color(t.faint).child(format!("{ms} ms")))),
+                    );
+                }
+                card = card.child(acts);
+            }
+            let fb = s.last_feedback;
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt(px(2.))
+                    .child(div().text_size(px(11.)).text_color(t.faint).child("Task persisted locally (secrets scrubbed)"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                button("glide-fb-up", if fb == Some(true) { "Helpful ✓" } else { "Helpful" }, fb == Some(true), cx)
+                                    .h(px(22.))
+                                    .px(px(8.))
+                                    .text_size(px(11.))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.glide.last_feedback = Some(true);
+                                        crate::db::glide_record_feedback(&this.glide.task_id, true, &this.glide.task_title);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                button("glide-fb-down", if fb == Some(false) { "Issue ✓" } else { "Report issue" }, fb == Some(false), cx)
+                                    .h(px(22.))
+                                    .px(px(8.))
+                                    .text_size(px(11.))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.glide.last_feedback = Some(false);
+                                        crate::db::glide_record_feedback(&this.glide.task_id, false, &this.glide.task_title);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+            feed_col = feed_col.child(card);
         }
 
         if let Some(err) = s.voice_error.as_deref() {
