@@ -1,154 +1,124 @@
 <div align="center">
 
-<img src="app/assets/icon/vouy-full.png" alt="Vouy" height="64" />
+<img src="app/assets/icon/vouy-full.png" alt="Vouy" height="68" />
 
 <br />
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/wordmark-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/wordmark-light.svg" />
-  <img src="docs/images/wordmark-light.svg" alt="Vouy" height="36" />
+  <img src="docs/images/wordmark-light.svg" alt="Vouy" height="38" />
 </picture>
 
 <br /><br />
 
-**Native Zig + Rust AI coding and task workspace for macOS, Windows, and Linux.**
+**One fast native workspace for coding, browsing, planning, and shipping with AI.**
 
-Single binary · 40+ cloud & local models · Multi-agent Crew · Glide voice & screen HUD · Native desktop & iOS control · Built-in Browser, Office & Folios · My Attention & Tides · Encrypted Remote Server
+[English](README.md) · [Español](docs/readme/README.es.md) · [Français](docs/readme/README.fr.md) · [Deutsch](docs/readme/README.de.md) · [日本語](docs/readme/README.ja.md) · [中文](docs/readme/README.zh.md) · [العربية](docs/readme/README.ar.md) · [Português](docs/readme/README.pt.md) · [한국어](docs/readme/README.ko.md)
 
-[Website](https://vo.uy) · [Complete Guide](VOUY_GUIDE.md) · [Changelog](CHANGELOG.md) · [Architecture](docs/architecture.md) · [Remote Engine](docs/remote-engine.md) · [JavaScript SDK](sdk/README.md) · [License](LICENSE)
+<br />
+
+[![Release](https://img.shields.io/github/v/release/mohameodo/vouy?style=flat-square&label=release&color=111111)](https://github.com/mohameodo/vouy/releases)
+[![Open Issues](https://img.shields.io/github/issues/mohameodo/vouy?style=flat-square&label=issues&color=111111)](https://github.com/mohameodo/vouy/issues)
+[![Open PRs](https://img.shields.io/github/issues-pr/mohameodo/vouy?style=flat-square&label=pull%20requests&color=111111)](https://github.com/mohameodo/vouy/pulls)
+[![Stars](https://img.shields.io/github/stars/mohameodo/vouy?style=flat-square&label=stars&color=111111)](https://github.com/mohameodo/vouy/stargazers)
+[![License](https://img.shields.io/github/license/mohameodo/vouy?style=flat-square&color=111111)](LICENSE)
+
+[Website](https://vo.uy) · [Issues](https://github.com/mohameodo/vouy/issues) · [Pull Requests](https://github.com/mohameodo/vouy/pulls) · [Complete Guide](VOUY_GUIDE.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
 ---
 
-## Why Vouy
+## Why people switch to Vouy
 
-Most AI coding tools wrap a browser in Electron, bog down on long sessions, and leave you juggling separate apps for planning, spreadsheets, browser debugging, and background jobs.
+Most AI coding tools ship a heavy browser wrapped in Electron. They eat memory, slow down during long sessions, and still leave you bouncing between your editor, terminal, browser, notes app, spreadsheets, and cron scripts.
 
-Vouy compiles a **Zig 0.17 core agent engine** and a **Rust GPUI desktop interface** (Metal, Vulkan, DirectX 11) into **one native executable**. No Electron, no Node runtime required to run the app, no forced account sign-in, and no telemetry. Your sessions, SQLite workspace, and API keys (`0600`) stay on your machine.
+**Vouy puts everything into a single native binary built with Zig and Rust (GPUI).**
 
----
-
-## Core Capabilities
-
-### Single-Binary Native Architecture
-- **Zig Core + Rust GPUI:** The desktop window spawns itself in `acp` mode (`Vouy acp`) and talks over newline-delimited JSON-RPC 2.0 (ACP) via stdio. If an engine process crashes, the UI stays up; the same engine runs standalone from the terminal or headless on a server.
-- **Local-First Storage:** Preferences, project metadata, thread caches, drafts, and persistent memories live in a WAL-mode SQLite database (`~/.vouy/vouy.db`), alongside CRC-32C-verified session logs in `~/.vouy/sessions/v2/`.
-- **Zero Artificial Step Caps:** Built for long autonomous runs with parallel read/subagent/host tool execution, atomic multi-edit `edit_file` (with TOCTOU-safe staging), structured context compaction, and delivery-aware crash/network recovery.
-
-### Models, Local LLMs, CLI Bridge & Effort Control
-- **40+ Providers & Custom Endpoints:** Built-in support for Anthropic, OpenAI / ChatGPT Codex, DeepSeek, Google Gemini, OpenRouter, xAI Grok, Qwen, Kimi Code, GitHub Copilot, Mistral, Groq, Cerebras, Together, Fireworks, Perplexity, and any custom OpenAI- or Anthropic-compatible `http://` or `https://` endpoint (`vLLM`, `llama.cpp`, LiteLLM).
-- **Local & On-Device Models:** Direct integration with **Ollama**, **Ollama Cloud**, **LM Studio**, and on-device **Apple Intelligence** (`FoundationModels` on macOS 26+ via a local OpenAI-compatible bridge at `127.0.0.1:11436/v1`).
-- **Fast Streaming CLI Bridge & Importer:** Connect local CLIs such as **Claude Code** (`stream-json` true SSE streaming) and **Antigravity** without UI stutter, or import existing sessions and projects from 8 external tools (Claude Code, Codex CLI, OpenCode, Antigravity, Gemini CLI, Cursor, Aider, Continue).
-- **6-Level Effort Slider:** Tune reasoning depth from `Low` -> `Medium` -> `High` -> `Extra` -> `Max` -> `Ultracode`, backed by provider effort mapping, mid-session effort anchoring (preserving prompt caches), model fallback routing (`Route`), Anthropic prompt-cache warming, and a trivial-greeting fast-path.
-- **Smart Composer:** Inline `/` commands (`/plan`, `/goal`, `/forge`, `/sites`, `/compact`, `/tide`, `/attention`, `/folio`, and more), `@` file/folder/MCP mentions, `$` skills and tools, expandable reasoning traces, and a live context-window meter.
-
-### Multi-Agent Crew
-- **Specialized Teammates:** Ships with 5 starter mates (`project-mate`, `design-mate`, `writing-mate`, `research-mate`, `qa-mate`), plus full customization for roles, instructions, avatars, colors, and target hosts.
-- **Parallel Collaboration:** `@mention` teammates to trigger concurrent handoffs (up to `max_concurrent_agents`), track live `[[status: ...]]` progress, recover from interrupted runs via saved checkpoints, and pin **Crew Pets** to the sidebar.
-- **Currents (`team_ask`):** Query multiple configured providers in parallel and synthesize their answers in one turn.
-
-### Glide & Voice
-- **Floating HUD & Live Screen Watch:** On macOS, Glide floats as a borderless glassmorphic pill (`NSGlassEffectView` on macOS 26+ / `NSVisualEffectView` fallback) across Spaces and fullscreen apps, with a 7-bar audio waveform, screen watching, and a global `Esc` x 2 emergency stop. Linux includes an in-app Glide workspace with 1-click local voice setup.
-- **Local Dictation & Neural TTS:** Real-time speech-to-text via Apple `SFSpeechRecognizer` (macOS) or local **faster-whisper** (Linux), paired with **Kokoro-82M** neural TTS, Edge TTS, or native OS speech synthesis.
-
-### Computer Use & iOS Simulator
-- **Cross-Platform Desktop Automation:** 31 native actions covering window management, accessibility UI tree inspection, text clicking, pointer/keyboard/clipboard control, browser tab automation, batched actions, and click-through visual guidance overlays:
-  - **macOS:** `CGEvent`, `AXUIElement`, AppleScript, and `GlideAnnotationOverlay`.
-  - **Linux:** Native Wayland `RemoteDesktop` + `ScreenCast` portals, AT-SPI2, KWin/Hyprland/X11 window control, and a Qt6 click-through overlay.
-  - **Windows:** Silent Win32 + .NET `UIAutomationClient` worker with a layered WinForms overlay.
-- **iOS Simulator (macOS):** Boot, control, install, launch, screenshot, and tap inside Xcode simulators (`xcrun simctl` + `idb`) directly from a live iPhone bezel in the right sidepanel.
-
-### Vouy Anywhere (Remote & Messaging)
-- **Encrypted Personal Server:** Run `vouy-app remote-serve` on a home machine or VPS with `X25519` + `AES-256-GCM` encryption, salted SHA-256 + 256-bit passkey auth, rate limiting, built-in `cloudflared` / `tailscale` / `ngrok` tunnels, and QR pairing with Vouy mobile.
-- **Messaging & Voice Bridges:** Run tasks and receive updates over **Telegram**, the 24/7 macOS **iMessage** bridge (with wake-on-message), **Email**, and **FaceTime Audio** / local voice calls.
-
-### Built-in Browser Preview, Office Preview & Folios
-- **Embedded Browser:** Native `WKWebView` (macOS, with continuous 12px rounded corners) and offscreen Chromium `QtWebEngine` (Linux) with URL navigation, DOM element inspection (click any element to attach its selector + screenshot to the composer), JS console capture, and one-click error fixing.
-- **Native Office Preview:** Inspect `.xlsx`, `.csv`, and `.tsv` spreadsheets (grid, sheet tabs, formula bar, formatted headers and totals), `.docx` Word documents, `.pptx` slide decks, and `.pdf` files right inside the workspace.
-- **Folios, Diffs & Files:** Versioned, exportable deliverables across 13 formats (`markdown`, `mdx`, `code`, `html`, `chart`, `table`, `spreadsheet`, `presentation`, `diagram`, `diff`, `3d`, `media`, `terminal`), alongside live Git Review diffs and a syntax-highlighted project file viewer.
-
-### My Attention & Tides
-- **My Attention:** Local SQLite-backed Notion-style workspace with **Tasks** (priorities, statuses, tags), **Pages** (Markdown notes and specs), and **Databases** (Table and Kanban Board views). Both you and the agent (via the `attention` tool) can create pages, update boards, and check off tasks.
-- **Tides:** Scheduled background automations with an inline plain-English composer, per-Tide permission levels (`read` / `edit` / `full`), run history, and native OS background services (`LaunchAgent` on macOS, `systemd --user` on Linux, Task Scheduler on Windows) so jobs keep running even when the app is closed.
-
-### Extensions, Connectors, Skills & Memory
-- **1-Click MCP Marketplace:** Search and install MCP servers directly from **LobeHub**, **Smithery**, GitHub repositories, npm packages, or direct URLs, with hot reload and shared server pooling across sessions.
-- **Cross-Platform OAuth Connectors:** One-click sign-in for GitHub, Linear, Cloudflare, Figma, Slack, Stripe, Supabase, Notion, Sentry, Datadog, and 30+ other services across macOS, Windows, and Linux.
-- **Skills, Rules, Hooks & Memory:** Ships with 7 cross-device skills (`vouy-cross-device`, `vouy-office-suite`, `vouy-sites-builder`, `vouy-tides-automation`, `vouy-attention-planner`, `vouy-mcp-mastery`, `vouy-deep-engineering`), supports custom `SKILL.md` directories (including `.claude`, `.codex`, `.opencode`, `.agents`), scoped `AGENTS.md` instructions, trust-verified `hooks.json` lifecycle hooks, and SQLite memory with automatic secret/PII filtering.
+It opens fast, scrolls at full refresh rate on Metal, Vulkan, and DirectX 11, and keeps working even on huge codebases and long multi-step tasks. No Electron, no required Node runtime, no forced cloud account, and no telemetry. Your history, drafts, SQLite database, and API keys stay right on your computer.
 
 ---
 
-## Quick Install
+## What it feels like to use
 
-**macOS & Linux (CLI + Desktop App):**
+- **Actually fast.** The agent engine is written in Zig 0.17 and the desktop app is rendered directly on your GPU with Rust GPUI. Tool calls, file reads, diffs, and streaming responses stay responsive even when an agent works through dozens of steps.
+- **Built for real work, not just chat.** You get a live embedded browser (click any element to inspect and fix it), native previews for `.xlsx`, `.docx`, `.pptx`, and `.pdf`, syntax-highlighted file viewing, Git diffs, and exportable Folios right beside your conversation.
+- **Use any model you already trust.** Connect 40+ cloud providers (Anthropic, OpenAI, DeepSeek, Gemini, OpenRouter, xAI, Qwen, Mistral, Groq, Copilot, and custom endpoints) or run completely locally with Ollama, LM Studio, and on-device Apple Intelligence.
+- **One calm place to run projects.** Plan tasks and notes in **My Attention** (tasks, Markdown pages, tables, and Kanban boards), schedule recurring background jobs with **Tides** (which keep running even when the app is closed), and let specialized **Crew** teammates split work in parallel.
+- **Works across your whole machine and phone.** Control desktop windows with **Computer Use**, test apps inside the **iOS Simulator** (macOS), talk hands-free with **Glide** voice HUD, or connect from anywhere through the encrypted **Remote Server** and Telegram, iMessage, or Email bridges.
+- **Stays sharp on long runs.** Atomic multi-edits, structured context compaction, persistent memory, project rules (`AGENTS.md`), MCP marketplace extensions, and reusable skills help even smaller or faster models finish big jobs reliably.
+
+---
+
+## Install in one line
+
+**macOS & Linux (desktop app + CLI):**
 ```bash
 curl -fsSL https://agents.vo.uy/install | sh
 ```
-Pass `--cli` for the standalone CLI only, or `--app` on Linux to install the desktop AppImage.
+Use `--cli` for the terminal tool only, or `--app` on Linux for the AppImage.
 
 **Windows (PowerShell):**
 ```powershell
 irm https://agents.vo.uy/install.ps1 | iex
 ```
 
-**Linux Headless Remote Server:**
+**Linux headless remote server:**
 ```bash
 curl -fsSL https://agents.vo.uy/install-server | sh
 ```
 
 ---
 
-## CLI, SDK & Embeddable Targets
+## Using the terminal
 
-The same Zig core powers the terminal CLI, headless automation, and embeddable runtimes:
+The same Zig core runs straight from your shell:
 
 ```bash
-# Interactive terminal session
+# Open an interactive session
 vouy
 
-# Headless single-shot task with JSON or streaming events
-vouy ask --effort high "Audit the auth middleware and write regression tests"
-vouy ask --stream-events "Summarize recent git commits"
+# Run a focused task from the command line
+vouy ask --effort high "Review the auth middleware and add regression tests"
 
-# Draft or create PRs and issues, manage Tides and Crew, or run diagnostics
-vouy pr --create
+# Check setup, background jobs, and teammates
+vouy doctor --all
 vouy tides list
 vouy crew list
-vouy doctor --all
+vouy pr --create
 ```
 
-- **JavaScript / TypeScript SDK (`sdk/`):** Embed the Vouy engine programmatically via [sdk/README.md](sdk/README.md).
-- **WASI WebAssembly & Node-API:** Build `vouy-core.wasm` (`zig build -Dwasm-surface=core`), `vouy-term.wasm` (`zig build -Dwasm-surface=term`), or the native Node-API addon `libvouy.node` (`zig build -Dnapi-surface=core`).
+Want to embed Vouy in another app? Check the [JavaScript / TypeScript SDK](sdk/README.md), WebAssembly targets (`zig build -Dwasm-surface=core`), or Node-API addon (`zig build -Dnapi-surface=core`).
 
 ---
 
-## Build from Source
+## How it works inside
 
-Prerequisites: **Zig 0.17.1**, **stable Rust**, and **Bun** (all workspace scripts use Bun).
+- **Single binary, clean boundary:** The Rust GPUI app spawns the Zig engine in `acp` mode and talks over newline-delimited JSON-RPC 2.0 (ACP) via stdio. If an engine process restarts, the UI stays open.
+- **Local-first storage:** Settings, project metadata, caches, drafts, and memories live in WAL-mode SQLite (`~/.vouy/vouy.db`). Session logs live in `~/.vouy/sessions/v2/`.
+- **Smart reasoning control:** Dial effort smoothly from `Low` to `Ultracode`, preserve prompt caches across turns, and route tasks to the right model automatically.
+
+For the full deep dive, read [docs/architecture.md](docs/architecture.md) and [VOUY_GUIDE.md](VOUY_GUIDE.md).
+
+---
+
+## Build from source
+
+Requirements: **Zig 0.17.1**, **stable Rust**, and **Bun**.
 
 | Platform | Command | Output |
 | --- | --- | --- |
-| **macOS** | `bun run build:mac` | `app/dist/Vouy.app` + `.dmg` |
-| **Windows** | `bun run build:windows` | `app/dist/Vouy.exe` + `VouySetup.exe` |
-| **Linux** | `bun run build:linux` | `app/dist/Vouy-<arch>.AppImage` |
+| macOS | `bun run build:mac` | `app/dist/Vouy.app` and `.dmg` |
+| Windows | `bun run build:windows` | `app/dist/Vouy.exe` and `VouySetup.exe` |
+| Linux | `bun run build:linux` | `app/dist/Vouy-<arch>.AppImage` |
 
-For a fast local macOS `.app` bundle without creating a `.dmg`:
-
+Quick local macOS bundle:
 ```bash
 ./app/bundle.sh
 ```
 
-Build the standalone Zig CLI or desktop binary directly:
-
-```bash
-zig build -Doptimize=ReleaseSafe
-cd app && cargo build --release
-```
-
 Run tests:
-
 ```bash
 zig build test-vouy
 cargo test --manifest-path app/Cargo.toml
@@ -156,17 +126,26 @@ cargo test --manifest-path app/Cargo.toml
 
 ---
 
-## Documentation
+## Contribute, report bugs, and open PRs
 
-- [Complete Guide](VOUY_GUIDE.md) — Full walkthrough of harness internals, tools, shortcuts, CLI, and builds
-- [Architecture](docs/architecture.md) — Single-binary Rust + Zig process model and ACP protocol flow
-- [Remote Engine](docs/remote-engine.md) — Running Vouy on a remote host
-- [Desktop Setup](app/README.md) — Native GPUI platform notes
-- [JavaScript SDK](sdk/README.md) — Embedding Vouy in JS/TS apps
-- [Changelog](CHANGELOG.md) — Release history
+Contributions of all sizes are welcome. Whether you found a bug, want a cleaner workflow, or have a great idea to share:
 
-## Licensing
+- **Report a bug or request a feature:** [Open an issue](https://github.com/mohameodo/vouy/issues/new)
+- **Browse open issues:** [github.com/mohameodo/vouy/issues](https://github.com/mohameodo/vouy/issues)
+- **Review or open a pull request:** [github.com/mohameodo/vouy/pulls](https://github.com/mohameodo/vouy/pulls)
+- **Contribution guide:** [CONTRIBUTING.md](CONTRIBUTING.md)
 
-See [LICENSE](LICENSE) for the desktop app, CLI, engine, and JavaScript SDK terms, [LICENSES](LICENSES) for full license texts, and [app/assets/licenses](app/assets/licenses) for bundled fonts and icons.
+---
 
-[Terms of Service](https://vo.uy/terms) · [Privacy](https://vo.uy/privacy) · [Licenses](https://vo.uy/licenses)
+## Docs & Licensing
+
+- [Complete Guide](VOUY_GUIDE.md)
+- [Architecture](docs/architecture.md)
+- [Remote Engine](docs/remote-engine.md)
+- [Desktop Notes](app/README.md)
+- [JavaScript SDK](sdk/README.md)
+- [Changelog](CHANGELOG.md)
+
+See [LICENSE](LICENSE), [LICENSES](LICENSES), and [app/assets/licenses](app/assets/licenses) for license details.
+
+[Terms](https://vo.uy/terms) · [Privacy](https://vo.uy/privacy) · [Licenses](https://vo.uy/licenses)
