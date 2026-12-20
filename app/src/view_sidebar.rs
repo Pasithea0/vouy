@@ -393,11 +393,14 @@ impl VouyApp {
                 }
             }
         }
-        let intel_items = [
+        let mut intel_items = vec![
             (Section::Providers, "s-providers", "s-providers", "Providers", None),
             (Section::Runtime, "s-runtime", "run-node", "Agent & Runtime", Some("Beta")),
-            (Section::Usage, "s-usage", "s-usage", "Usage", None),
         ];
+        if crate::config::computer_use_enabled() {
+            intel_items.push((Section::Glide, "s-glide", "glide", "Glide", None));
+        }
+        intel_items.push((Section::Usage, "s-usage", "s-usage", "Usage", None));
         if intel_items.iter().any(|(_, _, _, l, _)| matches(l)) {
             nav = nav.child(title("Intelligence"));
             for (sec, id, ic, label, badge) in intel_items {
@@ -593,8 +596,6 @@ impl VouyApp {
                     .items_center()
                     .px(px(10.))
                     .map(crate::ui::window_drag)
-                    .when(cfg!(windows), |d| d.child(gpui::img("icon/vouy-full.png").size(px(28.)).ml(px(4.))))
-                    .when(cfg!(target_os = "linux"), |d| d.child(div().pl(px(6.)).child(crate::ui::wordmark(13., t.text))))
                     .child(div().flex_1().h_full().map(crate::ui::titlebar_space))
                     .child(self.nav_arrows(cx))
                     .when(self.crew.open, |d| {
@@ -778,7 +779,6 @@ impl VouyApp {
                 let left_pad = if cfg!(target_os = "macos") { if rounded { 88. } else { 94. } } else { 12. };
                 d.pl(px(left_pad))
                     .gap(px(4.))
-                    .when(cfg!(windows), |d| d.child(gpui::img("icon/vouy-full.png").size(px(28.))))
                     .child(icon_button("expand", "sidebar", 18., cx, cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))))
                     .child(icon_button("new2", "compose", 18., cx, cx.listener(|this, _, _, cx| this.new_thread(cx))))
                     .child(self.nav_arrows(cx))

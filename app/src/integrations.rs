@@ -13,11 +13,14 @@ pub struct Client {
     pub hint: &'static str,
 }
 
-pub const CLIENTS: [Client; 4] = [
+pub const CLIENTS: [Client; 7] = [
     Client { name: "Claude Code", binary: "claude", command: "claude auth login", install_url: "https://docs.anthropic.com/en/docs/claude-code", hint: "Sign in with the official Claude Code CLI" },
     Client { name: "Antigravity", binary: "agy", command: "agy login", install_url: "https://antigravity.google", hint: "Install and sign in with the official Antigravity CLI" },
     Client { name: "OpenCode", binary: "opencode", command: "opencode auth login", install_url: "https://opencode.ai/docs", hint: "Sign in with the official OpenCode CLI" },
     Client { name: "Muse Code", binary: "muse", command: "muse auth set", install_url: "https://dev.meta.ai", hint: "Sign in with the official Muse Code CLI" },
+    Client { name: "Codex", binary: "codex", command: "codex login", install_url: "https://developers.openai.com/codex/cli", hint: "Sign in with the official OpenAI Codex CLI (app-server --stdio)" },
+    Client { name: "Pi", binary: "pi", command: "pi auth login", install_url: "https://github.com/badlogic/pi-mono", hint: "Install and configure the official Pi coding agent CLI" },
+    Client { name: "OpenClaw", binary: "openclaw", command: "openclaw login", install_url: "https://openclaw.ai", hint: "Sign in with the official OpenClaw CLI" },
 ];
 
 pub fn resolve_binary(binary: &str) -> Option<std::path::PathBuf> {
@@ -563,7 +566,7 @@ fn telegram_owner_only() {
 #[test]
 fn connect_clients_exclude_duplicates() {
     let names: Vec<&str> = CLIENTS.iter().map(|c| c.name).collect();
-    assert_eq!(names, vec!["Claude Code", "Antigravity", "OpenCode", "Muse Code"]);
+    assert_eq!(names, vec!["Claude Code", "Antigravity", "OpenCode", "Muse Code", "Codex", "Pi", "OpenClaw"]);
     assert!(!names.contains(&"Codex CLI"));
     assert!(!names.contains(&"Grok Build"));
 }

@@ -38,6 +38,10 @@ mod import;
 mod imessage_bridge;
 #[cfg(target_os = "linux")]
 mod linux_voice;
+#[cfg(target_os = "windows")]
+mod windows_dictation;
+#[cfg(target_os = "windows")]
+mod windows_hud;
 mod markdown;
 mod chat_media;
 mod memory;

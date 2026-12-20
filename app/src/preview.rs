@@ -27,7 +27,11 @@ pub fn supported() -> bool {
     {
         imp::supported()
     }
-    #[cfg(all(not(target_os = "linux"), not(vouy_preview)))]
+    #[cfg(all(target_os = "windows", not(vouy_preview)))]
+    {
+        true
+    }
+    #[cfg(all(not(any(target_os = "linux", target_os = "windows")), not(vouy_preview)))]
     {
         false
     }
@@ -622,13 +626,42 @@ mod imp {
 
     pub fn screen_capture_allowed() -> bool { true }
     pub fn request_screen_capture() -> bool { true }
-    pub fn voice_start() -> bool { false }
-    pub fn voice_start_in(_: &str) -> bool { false }
-    pub fn voice_stop() {}
-    pub fn voice_clear_transcript() {}
-    pub fn voice_speak(_text: &str) {}
-    pub fn voice_stop_speaking() {}
-    pub fn voice_state() -> VoiceState { VoiceState::default() }
+    pub fn voice_start() -> bool {
+        #[cfg(target_os = "windows")]
+        { crate::windows_dictation::voice_start_in(&crate::i18n::code()) }
+        #[cfg(not(target_os = "windows"))]
+        { false }
+    }
+    pub fn voice_start_in(code: &str) -> bool {
+        #[cfg(target_os = "windows")]
+        { crate::windows_dictation::voice_start_in(code) }
+        #[cfg(not(target_os = "windows"))]
+        { let _ = code; false }
+    }
+    pub fn voice_stop() {
+        #[cfg(target_os = "windows")]
+        crate::windows_dictation::voice_stop();
+    }
+    pub fn voice_clear_transcript() {
+        #[cfg(target_os = "windows")]
+        crate::windows_dictation::voice_clear_transcript();
+    }
+    pub fn voice_speak(text: &str) {
+        #[cfg(target_os = "windows")]
+        crate::windows_dictation::voice_speak(text);
+        #[cfg(not(target_os = "windows"))]
+        let _ = text;
+    }
+    pub fn voice_stop_speaking() {
+        #[cfg(target_os = "windows")]
+        crate::windows_dictation::voice_stop_speaking();
+    }
+    pub fn voice_state() -> VoiceState {
+        #[cfg(target_os = "windows")]
+        { crate::windows_dictation::voice_state() }
+        #[cfg(not(target_os = "windows"))]
+        { VoiceState::default() }
+    }
     pub fn glide_hud_show(_models_json: &str, _selected: &str) {}
     pub fn glide_hud_hide() {}
     pub fn glide_hud_is_open() -> bool { false }
@@ -663,23 +696,91 @@ mod imp {
     pub fn send_click(_id: i64, _x: f32, _y: f32) {}
     pub fn send_scroll(_id: i64, _x: f32, _y: f32, _dx: f32, _dy: f32) {}
     pub fn send_key(_id: i64, _key: &str, _text: &str) {}
-    pub fn screen_capture_allowed() -> bool { false }
-    pub fn request_screen_capture() -> bool { false }
-    pub fn voice_start() -> bool { false }
-    pub fn voice_start_in(_: &str) -> bool { false }
-    pub fn voice_stop() {}
-    pub fn voice_clear_transcript() {}
-    pub fn voice_speak(_text: &str) {}
-    pub fn voice_stop_speaking() {}
-    pub fn voice_state() -> VoiceState { VoiceState::default() }
-    pub fn glide_hud_show(_models_json: &str, _selected: &str) {}
-    pub fn glide_hud_hide() {}
-    pub fn glide_hud_is_open() -> bool { false }
-    pub fn glide_hud_set_state(_status: &str, _transcript: &str, _flags: i32, _level: f32) {}
-    pub fn glide_hud_poll_event() -> Option<String> { None }
-    pub fn glide_exec_action(_json: &str) -> bool { false }
-    pub fn glide_clear_annotations() {}
-    pub fn glide_screen_context() -> String { String::new() }
+    pub fn screen_capture_allowed() -> bool { cfg!(target_os = "windows") }
+    pub fn request_screen_capture() -> bool { cfg!(target_os = "windows") }
+    pub fn voice_start() -> bool {
+        #[cfg(target_os = "windows")]
+        { crate::windows_dictation::voice_start_in(&crate::i18n::code()) }
+        #[cfg(not(target_os = "windows"))]
+        { false }
+    }
+    pub fn voice_start_in(code: &str) -> bool {
+        #[cfg(target_os = "windows")]
+        { crate::windows_dictation::voice_start_in(code) }
+        #[cfg(not(target_os = "windows"))]
+        { let _ = code; false }
+    }
+    pub fn voice_stop() {
+        #[cfg(target_os = "windows")]
+        crate::windows_dictation::voice_stop();
+    }
+    pub fn voice_clear_transcript() {
+        #[cfg(target_os = "windows")]
+        crate::windows_dictation::voice_clear_transcript();
+    }
+    pub fn voice_speak(text: &str) {
+        #[cfg(target_os = "windows")]
+        crate::windows_dictation::voice_speak(text);
+        #[cfg(not(target_os = "windows"))]
+        let _ = text;
+    }
+    pub fn voice_stop_speaking() {
+        #[cfg(target_os = "windows")]
+        crate::windows_dictation::voice_stop_speaking();
+    }
+    pub fn voice_state() -> VoiceState {
+        #[cfg(target_os = "windows")]
+        { crate::windows_dictation::voice_state() }
+        #[cfg(not(target_os = "windows"))]
+        { VoiceState::default() }
+    }
+    pub fn glide_hud_show(models_json: &str, selected: &str) {
+        #[cfg(target_os = "windows")]
+        crate::windows_hud::show(models_json, selected);
+        #[cfg(not(target_os = "windows"))]
+        let _ = (models_json, selected);
+    }
+    pub fn glide_hud_hide() {
+        #[cfg(target_os = "windows")]
+        crate::windows_hud::hide();
+    }
+    pub fn glide_hud_is_open() -> bool {
+        #[cfg(target_os = "windows")]
+        { crate::windows_hud::is_open() }
+        #[cfg(not(target_os = "windows"))]
+        { false }
+    }
+    pub fn glide_hud_set_state(status: &str, transcript: &str, flags: i32, level: f32) {
+        #[cfg(target_os = "windows")]
+        crate::windows_hud::set_state(status, transcript, flags, level);
+        #[cfg(not(target_os = "windows"))]
+        let _ = (status, transcript, flags, level);
+    }
+    pub fn glide_hud_poll_event() -> Option<String> {
+        #[cfg(target_os = "windows")]
+        { crate::windows_hud::poll_event() }
+        #[cfg(not(target_os = "windows"))]
+        { None }
+    }
+    pub fn glide_exec_action(json: &str) -> bool {
+        #[cfg(target_os = "windows")]
+        { crate::windows_hud::exec_action(json) }
+        #[cfg(not(target_os = "windows"))]
+        { let _ = json; false }
+    }
+    pub fn glide_clear_annotations() {
+        #[cfg(target_os = "windows")]
+        {
+            crate::windows_hud::overlay_clear();
+            crate::computer::hide_overlay();
+        }
+    }
+    pub fn glide_screen_context() -> String {
+        #[cfg(target_os = "windows")]
+        { crate::windows_hud::screen_context() }
+        #[cfg(not(target_os = "windows"))]
+        { String::new() }
+    }
 }
 
 pub use imp::{

@@ -353,6 +353,13 @@ impl VouyApp {
             mood: "idle".into(),
             tags: vec![],
             thinking: false,
+            voice_id: None,
+            voice_speed: None,
+            voice_pitch: None,
+            harness: None,
+            default_space: None,
+            ghost_default: false,
+            toolkits: vec![],
         };
         if let Ok(list) = crew::upsert_bot(bot) {
             self.crew.bots = list;

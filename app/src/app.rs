@@ -574,7 +574,7 @@ impl VouyApp {
         cx.spawn(async move |this, cx| {
             let res = async {
                 let engine = startup.await?;
-                let v = engine.request("session/new", json!({"cwd": cwd, "mcpServers": []})).await?;
+                let v = engine.request("session/new", json!({"cwd": cwd, "mcpServers": [], "_meta": {"vouy": {"profileMcpServers": true}}})).await?;
                 let sid = v["sessionId"].as_str().filter(|v| !v.is_empty())
                     .ok_or_else(|| "Could not open a new task".to_string())?;
                 let mut config: Vec<_> = v["configOptions"].as_array().into_iter().flatten().map(ConfigOption::parse).collect();
@@ -876,7 +876,7 @@ impl VouyApp {
                 cx.notify();
                 Some(engine)
             }) else { return };
-            let res = engine.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": []})).await;
+            let res = engine.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": [], "_meta": {"vouy": {"profileMcpServers": true}}})).await;
             let mut recovered = if res.is_err() {
                 let session_id = id.clone();
                 cx.background_executor().spawn(async move { crate::session::recover_text(&session_id) }).await
@@ -938,9 +938,13 @@ impl VouyApp {
             return;
         }
         let mut prompt = Vec::new();
-        if text.to_lowercase().contains("tide") && ["schedule", "create", "set up", "every"].iter().any(|w|text.to_lowercase().contains(w)) {
+        let lower_text = text.to_lowercase();
+        if lower_text.contains("tide") && ["schedule", "create", "set up", "every"].iter().any(|w| lower_text.contains(w)) {
             let exe = std::env::current_exe().unwrap_or_default();
             prompt.push(json!({"type":"text","text":format!("For an explicitly requested recurring Vouy Tide use the installed executable {:?} with arguments tides add <prompt> --name <name> --folder <absolute project> --access read --every <interval>. Check tides --help for valid values first. Confirm unclear schedules or permissions. Verify with tides list.",exe)}));
+        }
+        if let Some(composio_hint) = composio_chat_hint(&lower_text) {
+            prompt.push(json!({"type":"text","text":composio_hint}));
         }
         if !text.is_empty() {
             prompt.push(json!({"type": "text", "text": text}));
@@ -2658,4 +2662,32 @@ mod composer_tests {
         assert_eq!(composer_chrome("/open file"), ComposerChrome::Text);
         assert_eq!(composer_chrome("email@example.com"), ComposerChrome::Text);
     }
+}
+
+pub(crate) fn composio_chat_hint(lower_text: &str) -> Option<String> {
+    const KEYWORDS: &[&str] = &[
+        "composio", "notion", "gmail", "email", "mail", "inbox", "slack", "discord",
+        "calendar", "drive", "dropbox", "jira", "linear", "github", "gitlab", "figma",
+        "canva", "airtable", "hubspot", "asana", "trello", "stripe", "shopify", "zoom",
+        "whatsapp", "intercom", "datadog", "supabase", "cloudflare", "sentry", "spotify",
+        "google docs", "google sheets", "google calendar", "google drive",
+    ];
+    let dir = crate::config::dir();
+    if !glide_tools::global_mcp_has_composio(&dir.join("mcp.json")) {
+        return None;
+    }
+    let cfg = glide_tools::ComposioConfig::load(&dir.join("connectors.json"));
+    let matched = KEYWORDS.iter().any(|kw| lower_text.contains(kw))
+        || cfg.connected_toolkits.iter().any(|tk| lower_text.contains(tk));
+    if !matched {
+        return None;
+    }
+    let connected = if cfg.connected_toolkits.is_empty() {
+        "none yet".to_string()
+    } else {
+        cfg.connected_toolkits.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(", ")
+    };
+    Some(format!(
+        "Composio Connect MCP server `composio` is connected and enabled in this session (gateway to 2,000+ apps including Notion, Gmail, Slack, GitHub, Linear, Google Calendar, Google Drive, Discord, Jira, Figma, and more). Verified connected in Vouy: {connected}. Before claiming an app or integration is unavailable, immediately call `tool_search` with query `\"composio\"` and use its meta-tools (`COMPOSIO_SEARCH_TOOLS`, `COMPOSIO_GET_TOOL_SCHEMAS`, `COMPOSIO_MANAGE_CONNECTIONS`, `COMPOSIO_WAIT_FOR_CONNECTIONS`, `COMPOSIO_MULTI_EXECUTE_TOOL`). Do NOT read local config files to discover Composio."
+    ))
 }

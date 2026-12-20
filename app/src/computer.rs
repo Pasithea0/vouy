@@ -629,6 +629,77 @@ fn run_linux_single(action: &str, input: &Value) -> Value {
 
 #[cfg(target_os = "windows")]
 fn run_windows_single(action: &str, input: &Value) -> Value {
+    // Animate the 60 FPS live cursor follower & short action text pill on EVERY Windows action
+    if action == "hide_overlay" {
+        crate::windows_hud::overlay_clear();
+    } else {
+        let short = match action {
+            "inspect_state" | "state" | "desktop_state" => "Inspecting desktop".to_string(),
+            "read_ui" | "read_screen" => "Reading UI tree".to_string(),
+            "click_text" => format!("Click {}", input["text"].as_str().unwrap_or("element").chars().take(18).collect::<String>()),
+            "open_app" => format!("Opening {}", input["app"].as_str().unwrap_or("app").chars().take(18).collect::<String>()),
+            "open_url" => "Opening URL".to_string(),
+            "screenshot" => "Capturing screen".to_string(),
+            "callout" | "highlight" | "point" => input["text"].as_str().unwrap_or("Look here").to_string(),
+            other => format!("Glide · {other}"),
+        };
+        crate::windows_hud::overlay_action(
+            input["x"].as_f64(),
+            input["y"].as_f64(),
+            input["w"].as_f64().or_else(|| input["width"].as_f64()),
+            input["h"].as_f64().or_else(|| input["height"].as_f64()),
+            &short,
+            action == "point",
+        );
+    }
+    // Fast native Rust paths bypass PowerShell daemon startup/IPC overhead
+    match action {
+        "callout" | "highlight" | "point" | "pill" => {
+            return json!({ "ok": true, "shown": action });
+        }
+        "hide_overlay" => {
+            return json!({ "ok": true });
+        }
+        "inspect_state" | "state" | "desktop_state" | "read_ui" | "read_screen" => {
+            let mask = glide_perception::SensitiveWindowMask::default();
+            let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+            let snap = glide_perception::snapshot_active_window(1, ts, glide_core::SpaceId::default(), glide_core::ControlMode::Live, &mask);
+            return json!({
+                "ok": true,
+                "active_window": { "app": snap.app_name, "title": snap.window_title, "active": true },
+                "sensitive_masked": snap.sensitive_masked,
+                "count": snap.nodes.len(),
+                "dom": snap.format_prompt(),
+                "elements": snap.nodes,
+            });
+        }
+        "click_text" => {
+            let needle = input["text"].as_str().unwrap_or("").trim();
+            if !needle.is_empty() {
+                let mask = glide_perception::SensitiveWindowMask::default();
+                let snap = glide_perception::snapshot_active_window(1, 0, glide_core::SpaceId::default(), glide_core::ControlMode::Live, &mask);
+                if let Some(node) = glide_perception::find_best_node(&snap, needle) {
+                    let (cx, cy) = node.bounds.center();
+                    if glide_control::windows_click_px(cx, cy, false, false).is_ok() {
+                        return json!({ "ok": true, "clicked": node, "x": cx, "y": cy, "tier": 1 });
+                    }
+                }
+            }
+        }
+        "screenshot" => {
+            let max_w = input["max_width"].as_u64().unwrap_or(1280) as u32;
+            if let Ok(frame) = glide_capture::capture_primary_windows_bmp(max_w) {
+                let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                let dir = crate::config::dir().join("cache/screen");
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join(format!("screen-{ts}.bmp"));
+                if std::fs::write(&path, &frame.bytes).is_ok() {
+                    return json!({ "ok": true, "path": path.to_string_lossy(), "dhash": frame.dhash, "width": frame.width, "height": frame.height });
+                }
+            }
+        }
+        _ => {}
+    }
     let mut req = input.clone();
     if !req.is_object() {
         req = json!({});

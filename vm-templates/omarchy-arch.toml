@@ -1,0 +1,16 @@
+id = "omarchy"
+name = "Omarchy Linux (Arch + Hyprland)"
+os = "linux"
+arch = "x86_64"
+desktop_env = "hyprland"
+hypervisors = ["kvm", "incus", "qemu_whpx", "wsl2", "virtualization_framework"]
+default_cpu_cores = 4
+default_ram_gib = 8
+default_storage_gib = 40
+min_cpu_cores = 2
+min_ram_gib = 4
+min_storage_gib = 20
+image_url = "https://images.vouy.dev/vm/omarchy-arch-x86_64.qcow2.zst"
+cloud_init_preset = "omarchy-hyprland-dev"
+daemon_bootstrap_cmd = "curl -fsSL https://vouy.dev/install-daemon.sh | sh && systemctl --user enable --now vouy-daemon"
+notes = "First-class isolated Linux workstation preset running Arch Linux with Hyprland and AT-SPI2 enabled."

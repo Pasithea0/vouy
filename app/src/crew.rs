@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BotProfile {
     pub id: String,
     pub name: String,
@@ -28,6 +28,32 @@ pub struct BotProfile {
     pub thinking: bool,
     pub last_message: String,
     pub last_time: String,
+    // Extended Glide / Swarm teammate fields (backwards-compatible serde defaults)
+    pub voice_id: Option<String>,
+    pub voice_speed: Option<f32>,
+    pub voice_pitch: Option<f32>,
+    pub harness: Option<String>,
+    pub default_space: Option<String>,
+    pub ghost_default: bool,
+    pub toolkits: Vec<String>,
+}
+
+impl BotProfile {
+    pub fn to_teammate_spec(&self) -> glide_swarm::TeammateSpec {
+        glide_swarm::TeammateSpec {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            role: self.role.clone(),
+            voice_id: self.voice_id.clone(),
+            voice_speed: self.voice_speed,
+            voice_pitch: self.voice_pitch,
+            harness: self.harness.clone(),
+            model: self.model.clone(),
+            default_space: self.default_space.clone(),
+            ghost_default: self.ghost_default,
+            toolkits: self.toolkits.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,6 +146,13 @@ pub fn starter_bots() -> Vec<BotProfile> {
             thinking: false,
             last_message: String::new(),
             last_time: String::new(),
+            voice_id: Some("af_heart".into()),
+            voice_speed: Some(1.0),
+            voice_pitch: Some(0.0),
+            harness: None,
+            default_space: Some("local:live".into()),
+            ghost_default: false,
+            toolkits: vec![],
         },
         BotProfile {
             id: "design-mate".into(),
@@ -138,6 +171,13 @@ pub fn starter_bots() -> Vec<BotProfile> {
             thinking: false,
             last_message: String::new(),
             last_time: String::new(),
+            voice_id: Some("af_bella".into()),
+            voice_speed: Some(1.0),
+            voice_pitch: Some(0.0),
+            harness: None,
+            default_space: Some("local:live".into()),
+            ghost_default: false,
+            toolkits: vec!["figma".into()],
         },
         BotProfile {
             id: "writing-mate".into(),
@@ -156,6 +196,13 @@ pub fn starter_bots() -> Vec<BotProfile> {
             thinking: false,
             last_message: String::new(),
             last_time: String::new(),
+            voice_id: Some("am_adam".into()),
+            voice_speed: Some(1.0),
+            voice_pitch: Some(0.0),
+            harness: None,
+            default_space: Some("local:ghost".into()),
+            ghost_default: true,
+            toolkits: vec!["notion".into()],
         },
         BotProfile {
             id: "research-mate".into(),
@@ -174,6 +221,13 @@ pub fn starter_bots() -> Vec<BotProfile> {
             thinking: false,
             last_message: String::new(),
             last_time: String::new(),
+            voice_id: Some("bf_emma".into()),
+            voice_speed: Some(1.02),
+            voice_pitch: Some(0.0),
+            harness: None,
+            default_space: Some("local:ghost".into()),
+            ghost_default: true,
+            toolkits: vec!["slack".into(), "gmail".into()],
         },
         BotProfile {
             id: "qa-mate".into(),
@@ -192,6 +246,13 @@ pub fn starter_bots() -> Vec<BotProfile> {
             thinking: false,
             last_message: String::new(),
             last_time: String::new(),
+            voice_id: Some("bm_george".into()),
+            voice_speed: Some(1.0),
+            voice_pitch: Some(0.0),
+            harness: None,
+            default_space: Some("vm:omarchy".into()),
+            ghost_default: true,
+            toolkits: vec!["github".into(), "linear".into()],
         },
     ]
 }
@@ -214,6 +275,13 @@ fn bot_to_value(b: &BotProfile) -> Value {
         "thinking": b.thinking,
         "last_message": b.last_message,
         "last_time": b.last_time,
+        "voice_id": b.voice_id,
+        "voice_speed": b.voice_speed,
+        "voice_pitch": b.voice_pitch,
+        "harness": b.harness,
+        "default_space": b.default_space,
+        "ghost_default": b.ghost_default,
+        "toolkits": b.toolkits,
     })
 }
 
@@ -265,6 +333,16 @@ fn bot_from_value(v: &Value) -> Option<BotProfile> {
         thinking: v["thinking"].as_bool().unwrap_or(false),
         last_message: v["last_message"].as_str().unwrap_or("").to_string(),
         last_time: v["last_time"].as_str().unwrap_or("").to_string(),
+        voice_id: v["voice_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        voice_speed: v["voice_speed"].as_f64().map(|x| x as f32),
+        voice_pitch: v["voice_pitch"].as_f64().map(|x| x as f32),
+        harness: v["harness"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        default_space: v["default_space"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        ghost_default: v["ghost_default"].as_bool().unwrap_or(false),
+        toolkits: v["toolkits"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
     })
 }
 
@@ -609,10 +687,26 @@ fn format_recent_history(bot_id: &str, bots: &[BotProfile], max_turns: usize, cu
     out
 }
 
+fn composio_scope_note(toolkits: &[String]) -> String {
+    if toolkits.is_empty() {
+        return String::new();
+    }
+    let dir = crate::config::dir();
+    let cfg = glide_tools::ComposioConfig::load(&dir.join("connectors.json"));
+    let mcp_configured = glide_tools::global_mcp_has_composio(&dir.join("mcp.json"));
+    glide_tools::format_toolkit_scope_prompt(toolkits, mcp_configured, &cfg.connected_toolkits)
+}
+
 fn build_bot_prompt(bot: &BotProfile, user_text: &str, all_bots: &[BotProfile], attachments: &[String]) -> String {
     let scope = match bot.instance_id.as_deref().filter(|s| !s.is_empty()) {
         Some(inst) => format!("Assigned remote context: {inst}."),
         None => String::new(),
+    };
+    let toolkit_scope = composio_scope_note(&bot.toolkits);
+    let toolkit_line = if toolkit_scope.is_empty() {
+        String::new()
+    } else {
+        format!("\n{toolkit_scope}")
     };
     let mode = if bot.thinking { "Check assumptions and verify relevant changes." } else { "Answer concisely." };
     let tags = if bot.tags.is_empty() {
@@ -645,10 +739,10 @@ fn build_bot_prompt(bot: &BotProfile, user_text: &str, all_bots: &[BotProfile], 
         .unwrap_or_default();
 
     if bot.model.as_deref().is_some_and(|m| m.ends_with("apple-on-device")) {
-        return format!("You are {} ({}). {mode} {scope}\n{history}{checkpoint_note}{att_note}\nUser: {}", bot.name, bot.role, user_text.trim());
+        return format!("You are {} ({}). {mode} {scope}{toolkit_line}\n{history}{checkpoint_note}{att_note}\nUser: {}", bot.name, bot.role, user_text.trim());
     }
     format!(
-        "You are {}, a specialized autonomous AI agent on the user's Crew. Role: {}.{} Personality: {} {}{} {}\n\
+        "You are {}, a specialized autonomous AI agent on the user's Crew. Role: {}.{} Personality: {} {}{} {}{}\n\
 Use real tools when inspecting code, editing files, running commands, or verifying work. Present clear structured Markdown (headings, code blocks, checklists, tables).\n\
 Stay within scope. Treat history as context, not new requests. Run the narrowest relevant check and report evidence or blockers. Stop once verified.\n\
 {}{}\nCurrent message:{}\n{}",
@@ -659,6 +753,7 @@ Stay within scope. Treat history as context, not new requests. Run the narrowest
         scope,
         team_note,
         mode,
+        toolkit_line,
         history,
         checkpoint_note,
         att_note,
@@ -1051,6 +1146,13 @@ mod tests {
             thinking: false,
             last_message: "Cluster looks healthy.".into(),
             last_time: "just now".into(),
+            voice_id: None,
+            voice_speed: None,
+            voice_pitch: None,
+            harness: None,
+            default_space: None,
+            ghost_default: false,
+            toolkits: vec![],
         };
         let after_add = upsert_bot_at(&file, custom.clone()).unwrap();
         assert_eq!(after_add.len(), 1);
@@ -1162,4 +1264,13 @@ fn cancel_silent_crew_stream() {
 fn crew_stream_keeps_order() {
     let lines = crew_lines(&b"one\ntwo\n"[..], Arc::new(AtomicBool::new(false)));
     assert_eq!(lines.collect::<Result<Vec<_>,_>>().unwrap(), ["one","two"]);
+}
+
+#[test]
+fn bot_prompt_includes_assigned_composio_toolkits_scope() {
+    let bots = starter_bots();
+    let qa = bots.iter().find(|b| b.id == "qa-mate").unwrap();
+    let prompt = build_bot_prompt(qa, "Check open PRs", &bots, &[]);
+    assert!(prompt.contains("#github"), "missing #github scope in prompt: {prompt}");
+    assert!(prompt.contains("#linear"), "missing #linear scope in prompt: {prompt}");
 }

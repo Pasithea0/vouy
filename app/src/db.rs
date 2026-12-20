@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
-const LATEST: i64 = 3;
+const LATEST: i64 = 5;
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct MemoryRow {
@@ -90,6 +90,16 @@ fn migrate(conn: &Connection, legacy: Option<&Path>) -> rusqlite::Result<()> {
                     updated_ms INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS memories_scope_project ON memories(scope, project_path);",
+            )?,
+            4 => tx.execute_batch(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(content, tags, content='memories', content_rowid='id');
+                 CREATE TABLE IF NOT EXISTS memory_embeddings(memory_id INTEGER PRIMARY KEY, model TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL);
+                 CREATE TABLE IF NOT EXISTS app_playbooks(id INTEGER PRIMARY KEY AUTOINCREMENT, app_id TEXT NOT NULL, quirk TEXT NOT NULL, confidence REAL NOT NULL DEFAULT 1.0, updated_ms INTEGER NOT NULL);
+                 CREATE TABLE IF NOT EXISTS compiled_macros(id TEXT PRIMARY KEY, trigger_phrase TEXT NOT NULL, app_scope TEXT NOT NULL DEFAULT '', steps_json TEXT NOT NULL, run_count INTEGER NOT NULL DEFAULT 0, avg_ms INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL);
+                 CREATE TABLE IF NOT EXISTS action_log(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, space TEXT NOT NULL, step_json TEXT NOT NULL, before_dom_hash TEXT NOT NULL, undo_json TEXT, ts_ms INTEGER NOT NULL);",
+            )?,
+            5 => tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS spaces(id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, config_json TEXT NOT NULL, last_used_ms INTEGER NOT NULL DEFAULT 0);",
             )?,
             _ => {}
         }
@@ -428,6 +438,47 @@ pub fn set_memory_enabled(id: i64, enabled: bool) -> Result<(), String> {
 
 pub fn delete_memory(id: i64) -> Result<(), String> {
     store().delete_memory(id)
+}
+
+pub fn list_spaces() -> Vec<(String, String, String, String)> {
+    let conn = lock(&store().conn);
+    let Ok(mut stmt) = conn.prepare("SELECT id, kind, name, config_json FROM spaces ORDER BY last_used_ms DESC") else {
+        return Vec::new();
+    };
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .ok()
+        .map(|it| it.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
+pub fn upsert_space(id: &str, kind: &str, name: &str, config_json: &str) -> rusqlite::Result<()> {
+    let conn = lock(&store().conn);
+    conn.execute(
+        "INSERT INTO spaces(id, kind, name, config_json, last_used_ms) VALUES(?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, name=excluded.name, config_json=excluded.config_json, last_used_ms=excluded.last_used_ms",
+        params![id, kind, name, config_json, now_ms()],
+    )?;
+    Ok(())
+}
+
+pub fn save_compiled_macro(id: &str, trigger: &str, app_scope: &str, steps_json: &str, avg_ms: u64) -> rusqlite::Result<()> {
+    let conn = lock(&store().conn);
+    conn.execute(
+        "INSERT INTO compiled_macros(id, trigger_phrase, app_scope, steps_json, run_count, avg_ms, created_ms)
+         VALUES(?1, ?2, ?3, ?4, 1, ?5, ?6)
+         ON CONFLICT(id) DO UPDATE SET steps_json=excluded.steps_json, run_count=run_count+1, avg_ms=excluded.avg_ms",
+        params![id, trigger, app_scope, steps_json, avg_ms, now_ms()],
+    )?;
+    Ok(())
+}
+
+pub fn log_action(session_id: &str, space: &str, step_json: &str, before_dom_hash: &str, undo_json: Option<&str>) -> rusqlite::Result<()> {
+    let conn = lock(&store().conn);
+    conn.execute(
+        "INSERT INTO action_log(session_id, space, step_json, before_dom_hash, undo_json, ts_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        params![session_id, space, step_json, before_dom_hash, undo_json, now_ms()],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

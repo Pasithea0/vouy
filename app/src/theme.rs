@@ -230,16 +230,19 @@ impl Theme {
     pub fn resolve(pref: &str, system_dark: bool) -> Self {
         let blur = blur();
         let accent_override = pref_u32("accent");
-        if pref == "custom" {
+        let base = if pref == "custom" {
             let (bg, text, accent) = colors();
-            return build(is_dark(bg), bg, text, accent, blur);
-        }
-        let key = match pref {
-            "system" | "" => if system_dark { "dark" } else { "light" },
-            k => k,
+            build(is_dark(bg), bg, text, accent, blur)
+        } else {
+            let key = match pref {
+                "system" | "" => if system_dark { "dark" } else { "light" },
+                k => k,
+            };
+            let p = PRESETS.iter().find(|p| p.key == key).unwrap_or(&PRESETS[0]);
+            build(p.dark, p.bg, p.text, accent_override.unwrap_or(p.accent), blur)
         };
-        let p = PRESETS.iter().find(|p| p.key == key).unwrap_or(&PRESETS[0]);
-        build(p.dark, p.bg, p.text, accent_override.unwrap_or(p.accent), blur)
+        let ov = glide_ui_store();
+        apply_glide_override(base, &ov.theme)
     }
 
     pub fn pref() -> String {
@@ -284,4 +287,38 @@ pub fn sidebar_palette(cx: &App) -> Theme {
         t.soft=t.text;
     }
     t
+}
+
+/// Apply typed `glide-ui-model` material finish / blur / opacity overrides cleanly
+/// over Vouy's existing `Theme` without altering any of the 11 base presets.
+pub fn apply_glide_override(mut t: Theme, ov: &glide_ui_model::ThemeOverride) -> Theme {
+    let opacity = ov.opacity.clamp(0.15, 1.0);
+    match ov.material {
+        glide_ui_model::MaterialFinish::Black => {
+            t.canvas = hex(0x000000);
+            t.composer = alpha(0x0a0a0a, opacity);
+            t.field = alpha(0x111111, opacity);
+            t.line_strong = alpha(0xffffff, 0.08);
+        }
+        glide_ui_model::MaterialFinish::LiquidGlass | glide_ui_model::MaterialFinish::FrostedGlass => {
+            t.composer = t.composer.opacity(opacity);
+            t.sidebar = t.sidebar.opacity((opacity * 0.72).clamp(0.35, 1.0));
+        }
+        glide_ui_model::MaterialFinish::Acrylic => {
+            t.composer = t.composer.opacity((opacity * 0.88).clamp(0.4, 1.0));
+        }
+        glide_ui_model::MaterialFinish::Normal => {}
+    }
+    if let Some(hex_str) = ov.accent_hex.as_deref()
+        && let Some(c) = glide_ui_model::parse_hex_color(hex_str)
+    {
+        t.accent = hex(c);
+        t.link = hex(c);
+        t.on_accent = hex(if luminance(c) > 0.45 { 0x0a0a0a } else { 0xffffff });
+    }
+    t
+}
+
+pub fn glide_ui_store() -> glide_ui_model::UiConfigStore {
+    glide_ui_model::UiConfigStore::load_from_dir(&crate::config::dir())
 }

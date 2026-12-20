@@ -1,0 +1,15 @@
+id = "windows-11"
+name = "Windows 11"
+os = "windows"
+arch = "x86_64"
+desktop_env = "fluent"
+hypervisors = ["hyper_v", "qemu_whpx", "kvm"]
+default_cpu_cores = 4
+default_ram_gib = 8
+default_storage_gib = 64
+min_cpu_cores = 2
+min_ram_gib = 4
+min_storage_gib = 40
+cloud_init_preset = "windows-11-unattend-xml"
+daemon_bootstrap_cmd = "powershell -ExecutionPolicy Bypass -Command \"irm https://vouy.dev/install-daemon.ps1 | iex; vouy-daemon --listen 127.0.0.1:7878\""
+notes = "Bring-your-own Windows 11 ISO/VHDX; uses UI Automation (UIA) inside the guest via vouy-daemon."

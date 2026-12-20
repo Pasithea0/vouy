@@ -2,8 +2,7 @@ use crate::app::VouyApp;
 #[cfg(not(any(windows, target_os = "linux")))]
 use crate::preview;
 #[cfg(windows)]
-#[path = "windows_dictation.rs"]
-mod preview;
+use crate::windows_dictation as preview;
 #[cfg(target_os = "linux")]
 mod preview {
     use crate::linux_voice as linux;

@@ -1,0 +1,15 @@
+id = "macos-arm64"
+name = "macOS (Apple Silicon)"
+os = "macos"
+arch = "aarch64"
+desktop_env = "aqua"
+hypervisors = ["virtualization_framework"]
+default_cpu_cores = 4
+default_ram_gib = 8
+default_storage_gib = 64
+min_cpu_cores = 2
+min_ram_gib = 4
+min_storage_gib = 48
+cloud_init_preset = "macos-vz-restore-ipsw"
+daemon_bootstrap_cmd = "curl -fsSL https://vouy.dev/install-daemon.sh | sh && launchctl load -w ~/Library/LaunchAgents/dev.vouy.daemon.plist"
+notes = "Apple Silicon hosts only via native Virtualization.framework; requires Apple IPSW restore image."

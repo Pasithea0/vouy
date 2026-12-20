@@ -17,6 +17,7 @@ pub enum Section {
     Import,
     Providers,
     Runtime,
+    Glide,
     Skills,
     Shortcuts,
     Usage,
@@ -2596,6 +2597,300 @@ impl VouyApp {
             .into_any_element(),
         ];
         out.push(self.group("Capabilities & limits", caps, cx));
+        if comp {
+            out.push(
+                div()
+                    .mt(px(8.))
+                    .flex()
+                    .child(
+                        button("open-glide-settings", tr("Open Glide settings"), true, cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.show_settings(Section::Glide, cx))),
+                    )
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    fn page_glide_settings(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = *Theme::get(cx);
+        let ghost_default = crate::db::pref("glide_ghost_default").and_then(|v| v.as_bool()).unwrap_or(false);
+        let auto_ghost = crate::db::pref("glide_auto_ghost").and_then(|v| v.as_bool()).unwrap_or(false);
+        let vision_fallback = crate::db::pref("glide_vision_fallback").and_then(|v| v.as_bool()).unwrap_or(false);
+        let destructive_gate = crate::db::pref("glide_confirm_destructive").and_then(|v| v.as_bool()).unwrap_or(true);
+        let air_gapped = crate::db::pref("glide_air_gapped").and_then(|v| v.as_bool()).unwrap_or(false);
+        let openui_mode = crate::db::pref("glide_openui_mode")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "auto".into());
+        let voice_tts = crate::db::pref("glide_tts_model")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "mach-boom".into());
+        let lazy_unload_min = crate::db::pref("glide_voice_unload_min").and_then(|v| v.as_u64()).unwrap_or(5);
+        let vm_cpu = crate::db::pref("glide_vm_cpu").and_then(|v| v.as_u64()).unwrap_or(4);
+        let vm_ram = crate::db::pref("glide_vm_ram_gb").and_then(|v| v.as_u64()).unwrap_or(8);
+        let vm_disk = crate::db::pref("glide_vm_disk_gb").and_then(|v| v.as_u64()).unwrap_or(20);
+        let ui_store = crate::theme::glide_ui_store();
+
+        let mut out = vec![self.heading(
+            "Glide",
+            "Control mode, vision-free perception, local voice, OpenUI responses, execution spaces, material finishes, and safety guardrails.",
+            cx,
+        )];
+
+        // 1. Control & Speed
+        let control_rows = vec![
+            self.row(
+                tr("Ghost Mode by default"),
+                Some(tr("Drive background windows via Accessibility/CDP without moving your host cursor")),
+                toggle("glide-set-ghost", ghost_default, cx)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = crate::db::set_pref("glide_ghost_default", serde_json::json!(!ghost_default));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.row(
+                tr("Auto-switch to Ghost when busy"),
+                Some(tr("Automatically switch after 2+ mouse/keyboard takeovers in 20 s instead of prompting")),
+                toggle("glide-set-auto-ghost", auto_ghost, cx)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = crate::db::set_pref("glide_auto_ghost", serde_json::json!(!auto_ghost));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.row(
+                tr("Always allow vision fallback"),
+                Some(tr("Allow opt-in GPU screen capture when semantic DOM is sparse or #screen is requested")),
+                toggle("glide-set-vision", vision_fallback, cx)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = crate::db::set_pref("glide_vision_fallback", serde_json::json!(!vision_fallback));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+        ];
+        out.push(self.group("Control & speed", control_rows, cx));
+
+        // 2. Interface, Material Finishes & OpenUI
+        let mut openui_seg = div().flex().gap(px(3.)).rounded(px(10.)).bg(t.selected).p(px(3.));
+        for (key, label) in [("auto", "Auto"), ("on", "On"), ("off", "Off")] {
+            let active = openui_mode == key;
+            let k = key.to_string();
+            openui_seg = openui_seg.child(
+                button(SharedString::from(format!("glide-openui-{key}")), tr(label), active, cx)
+                    .h(px(26.))
+                    .px(px(10.))
+                    .text_size(px(12.))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = crate::db::set_pref("glide_openui_mode", serde_json::json!(k));
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut mat_seg = div().flex().flex_wrap().gap(px(4.));
+        for mat in glide_ui_model::MaterialFinish::ALL {
+            let active = ui_store.theme.material == mat;
+            mat_seg = mat_seg.child(
+                button(SharedString::from(format!("glide-mat-{mat:?}")), mat.label(), active, cx)
+                    .h(px(26.))
+                    .px(px(10.))
+                    .text_size(px(12.))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let mut st = crate::theme::glide_ui_store();
+                        st.theme.material = mat;
+                        let _ = st.save_to_dir(&config::dir());
+                        Theme::refresh(cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        let ui_rows = vec![
+            self.row(
+                tr("Interactive OpenUI responses"),
+                Some(tr("Render streaming OpenUI Lang cards, forms, tables, and charts natively in GPUI")),
+                openui_seg.into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.row(
+                tr("Material finish"),
+                Some(tr("Glass blur & opacity apply live over Vouy's 11 theme presets")),
+                mat_seg.into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.row(
+                tr("Reset /ui overrides"),
+                Some(tr("Restore default theme.toml and layout.toml settings")),
+                button("glide-ui-reset", tr("Reset to default"), false, cx)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let mut st = crate::theme::glide_ui_store();
+                        st.reset();
+                        let _ = st.save_to_dir(&config::dir());
+                        Theme::refresh(cx);
+                        this.prefs.status = Some((true, "Glide theme & layout reset to default.".into()));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+        ];
+        out.push(self.group("Interface & OpenUI", ui_rows, cx));
+
+        // 3. Spaces (Optional Local VM Add-On & InstaBox Cloud)
+        let vm_rows = vec![
+            self.row(
+                tr("Local VM Runtime (optional add-on)"),
+                Some(tr("Zero base-app bloat · supports Omarchy Linux, Ubuntu, Windows 11, and macOS (Apple Silicon)")),
+                button("glide-vm-install", tr("Check runtime"), false, cx)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let plan = glide_spaces::plan_runtime_install(std::env::consts::OS, std::env::consts::ARCH, None);
+                        let msg = match plan {
+                            Some(p) => format!("Recommended hypervisor: {:?} — run `{}` to enable VM images.", p.hypervisor, p.commands.first().map(String::as_str).unwrap_or("vouy vm install")),
+                            None => "No native hypervisor plan found for this platform.".into(),
+                        };
+                        this.prefs.status = Some((true, msg));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.row(
+                tr("Default VM resources"),
+                Some(format!("{vm_cpu} vCPU · {vm_ram} GiB RAM · {vm_disk} GiB disk")),
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .child(
+                        button("glide-vm-cpu", format!("{vm_cpu}c"), false, cx).h(px(26.)).on_click(cx.listener(move |_, _, _, cx| {
+                            let next = match vm_cpu { 2 => 4, 4 => 6, 6 => 8, _ => 2 };
+                            let _ = crate::db::set_pref("glide_vm_cpu", serde_json::json!(next));
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button("glide-vm-ram", format!("{vm_ram}G"), false, cx).h(px(26.)).on_click(cx.listener(move |_, _, _, cx| {
+                            let next = match vm_ram { 4 => 8, 8 => 16, 16 => 32, _ => 4 };
+                            let _ = crate::db::set_pref("glide_vm_ram_gb", serde_json::json!(next));
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button("glide-vm-disk", format!("{vm_disk}G"), false, cx).h(px(26.)).on_click(cx.listener(move |_, _, _, cx| {
+                            let next = match vm_disk { 20 => 40, 40 => 80, _ => 20 };
+                            let _ = crate::db::set_pref("glide_vm_disk_gb", serde_json::json!(next));
+                            cx.notify();
+                        })),
+                    )
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.row(
+                tr("InstaBox Free Cloud VM"),
+                Some(tr("$0/mo free tier (4 vCPU / 8 GiB / 20 GiB, 5 snapshots, auto-pause 30 min idle)")),
+                button("glide-instabox-connect", tr("Configure"), true, cx)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.prefs.status = Some((true, "Add your InstaBox API key (ibk_...) or OAuth token (iboa_...) in Providers → Keys or run `instabox login`.".into()));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+        ];
+        out.push(self.group("Spaces & cloud computers", vm_rows, cx));
+
+        // 4. Local ONNX Voice Stack
+        let mut tts_seg = div().flex().flex_wrap().gap(px(4.));
+        for (id, label) in [
+            ("mach-boom", "Mach Boom"),
+            ("phonon-31m", "Phonon 31m"),
+            ("kokoro-82m", "Kokoro-82M"),
+            ("pivo-1.4m", "PiVo-1.4M"),
+        ] {
+            let active = voice_tts == id;
+            let k = id.to_string();
+            tts_seg = tts_seg.child(
+                button(SharedString::from(format!("glide-tts-{id}")), label, active, cx)
+                    .h(px(26.))
+                    .px(px(10.))
+                    .text_size(px(12.))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = crate::db::set_pref("glide_tts_model", serde_json::json!(k));
+                        cx.notify();
+                    })),
+            );
+        }
+        let voice_rows = vec![
+            self.row(
+                tr("Local TTS voice engine"),
+                Some(tr("Silero VAD v5 + Moonshine v2 STT · 0 cloud tokens burned in silence")),
+                tts_seg.into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.row(
+                tr("Lazy model unload timeout"),
+                Some(format!("Auto-unload idle voice models after {lazy_unload_min} min (~20–35 MB tray RAM)")),
+                button("glide-voice-unload", format!("{lazy_unload_min} min"), false, cx)
+                    .h(px(26.))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let next = match lazy_unload_min { 2 => 5, 5 => 10, 10 => 30, _ => 2 };
+                        let _ = crate::db::set_pref("glide_voice_unload_min", serde_json::json!(next));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+        ];
+        out.push(self.group("Local voice stack", voice_rows, cx));
+
+        // 5. Safety Guardrails
+        let safety_rows = vec![
+            self.row(
+                tr("Confirm destructive actions"),
+                Some(tr("Require confirmation before sending emails/messages, deleting files, or payments")),
+                toggle("glide-set-confirm", destructive_gate, cx)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = crate::db::set_pref("glide_confirm_destructive", serde_json::json!(!destructive_gate));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.row(
+                tr("100% Air-Gapped mode"),
+                Some(tr("Block all outbound non-localhost network calls (Ollama & local models only)")),
+                toggle("glide-set-airgap", air_gapped, cx)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = crate::db::set_pref("glide_air_gapped", serde_json::json!(!air_gapped));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+            self.row(
+                tr("Sensitive window masking"),
+                Some(tr("Automatically masks 1Password, Bitwarden, Keychain, KeePass, and OS auth prompts")),
+                div().text_size(px(12.)).text_color(t.muted).child(tr("Active")).into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+        ];
+        out.push(self.group("Safety & privacy", safety_rows, cx));
         out
     }
 
@@ -2789,6 +3084,7 @@ impl VouyApp {
             Section::Import => self.page_import(cx),
             Section::Providers => self.page_providers(cx),
             Section::Runtime => self.page_runtime(cx),
+            Section::Glide => self.page_glide_settings(cx),
             Section::Skills => self.page_skills(cx),
             Section::Shortcuts => self.page_shortcuts(cx),
             Section::Usage => self.page_usage(cx),

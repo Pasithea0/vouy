@@ -1,0 +1,11 @@
+[package]
+name = "vouy-daemon"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+glide-core = { path = "../../crates/glide-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+base64 = "0.22"

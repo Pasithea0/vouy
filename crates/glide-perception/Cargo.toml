@@ -1,0 +1,9 @@
+[package]
+name = "glide-perception"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+glide-core = { path = "../glide-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

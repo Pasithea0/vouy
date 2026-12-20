@@ -1,0 +1,16 @@
+id = "ubuntu-24-04"
+name = "Ubuntu 24.04 LTS"
+os = "linux"
+arch = "x86_64"
+desktop_env = "gnome"
+hypervisors = ["kvm", "incus", "wsl2", "qemu_whpx", "virtualization_framework"]
+default_cpu_cores = 2
+default_ram_gib = 4
+default_storage_gib = 32
+min_cpu_cores = 1
+min_ram_gib = 2
+min_storage_gib = 16
+image_url = "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
+cloud_init_preset = "ubuntu-24.04-agent"
+daemon_bootstrap_cmd = "curl -fsSL https://vouy.dev/install-daemon.sh | sh && sudo systemctl enable --now vouy-daemon"
+notes = "Standard Ubuntu 24.04 LTS cloud image with cloud-init and headless or optional desktop tooling."

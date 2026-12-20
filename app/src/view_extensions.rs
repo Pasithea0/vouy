@@ -75,6 +75,14 @@ pub struct Ext {
     tg_models: Entity<TextInput>,
     tg_proc: Option<Child>,
     tg_status: Option<(bool, String)>,
+    composio_open: bool,
+    composio_url: Entity<TextInput>,
+    composio_key: Entity<TextInput>,
+    composio_verified: bool,
+    composio_tool_count: usize,
+    composio_busy: Option<String>,
+    composio_status: Option<(bool, String)>,
+    composio_pending_oauth: HashMap<String, String>,
     pub servers: Vec<Server>,
     pub skills: Vec<config::Skill>,
     pub busy: Option<String>,
@@ -84,6 +92,42 @@ pub struct Ext {
 
 fn telegram_config_path() -> PathBuf {
     config::dir().join("telegram.json")
+}
+
+fn composio_creds_path() -> PathBuf {
+    config::dir().join("composio.json")
+}
+
+fn global_mcp_path() -> PathBuf {
+    config::dir().join("mcp.json")
+}
+
+fn load_composio_creds() -> Value {
+    std::fs::read_to_string(composio_creds_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn save_composio_creds(mcp_url: &str, api_key: &str, verified: bool, tool_count: usize) {
+    let val = serde_json::json!({
+        "mcp_url": mcp_url,
+        "api_key": api_key,
+        "verified": verified,
+        "tool_count": tool_count,
+    });
+    let _ = config::write_private(&composio_creds_path(), &val);
+}
+
+fn composio_has_credentials(url: &str, api_key: &str, verified: bool) -> bool {
+    let trimmed_url = url.trim();
+    if trimmed_url.is_empty() {
+        return false;
+    }
+    if trimmed_url.starts_with("http://") {
+        return verified || glide_tools::global_mcp_has_composio(&global_mcp_path());
+    }
+    !api_key.trim().is_empty()
 }
 
 fn load_telegram_config() -> Value {
@@ -129,6 +173,23 @@ impl Ext {
         let tg_token = cx.new(|cx| TextInput::new("Bot token from @BotFather", cx).masked());
         let tg_owner = cx.new(|cx| TextInput::new("Your numeric Telegram user ID", cx));
         let tg_models = cx.new(|cx| TextInput::new("Allowed models (optional, comma-separated)", cx));
+        let composio_url = cx.new(|cx| TextInput::new("https://connect.composio.dev/mcp", cx));
+        let composio_key = cx.new(|cx| TextInput::new("Composio API key (x-consumer-api-key)", cx).masked());
+        let comp_cfg = load_composio_creds();
+        let saved_comp_url = comp_cfg["mcp_url"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(glide_tools::COMPOSIO_MCP_URL)
+            .to_string();
+        let saved_comp_key = comp_cfg["api_key"].as_str().unwrap_or("").to_string();
+        let composio_verified = comp_cfg["verified"].as_bool().unwrap_or(false)
+            && glide_tools::global_mcp_has_composio(&global_mcp_path());
+        let composio_tool_count = comp_cfg["tool_count"].as_u64().unwrap_or(0) as usize;
+        composio_url.update(cx, |i, cx| i.set_text(saved_comp_url, cx));
+        if !saved_comp_key.is_empty() {
+            composio_key.update(cx, |i, cx| i.set_text(saved_comp_key, cx));
+        }
         let cfg = load_telegram_config();
         let saved_token = cfg["token"].as_str().unwrap_or("").to_string();
         let saved_owner = cfg["owner"].as_str().map(str::to_string)
@@ -158,7 +219,7 @@ impl Ext {
         } else {
             (None, None)
         };
-        let subs = [&search, &name, &target, &agent_name, &repo, &tg_token, &tg_owner, &tg_models]
+        let subs = [&search, &name, &target, &agent_name, &repo, &tg_token, &tg_owner, &tg_models, &composio_url, &composio_key]
             .iter()
             .map(|e| cx.subscribe(*e, |_, _, _: &InputEvent, cx| cx.notify()))
             .collect();
@@ -187,6 +248,14 @@ impl Ext {
                 tg_models,
                 tg_proc,
                 tg_status,
+                composio_open: false,
+                composio_url,
+                composio_key,
+                composio_verified,
+                composio_tool_count,
+                composio_busy: None,
+                composio_status: None,
+                composio_pending_oauth: HashMap::new(),
                 servers: vec![],
                 skills: vec![],
                 busy: None,
@@ -1067,6 +1136,252 @@ impl VouyApp {
             .into_any_element()
     }
 
+    fn verify_and_connect_composio(&mut self, cx: &mut Context<Self>) {
+        if self.ext.composio_busy.is_some() {
+            return;
+        }
+        let raw_url = self.ext.composio_url.read(cx).text().trim().to_string();
+        let url = if raw_url.is_empty() {
+            glide_tools::COMPOSIO_MCP_URL.to_string()
+        } else {
+            raw_url
+        };
+        if let Err(e) = glide_tools::validate_mcp_url(&url) {
+            self.ext.composio_verified = false;
+            self.ext.composio_status = Some((false, e));
+            cx.notify();
+            return;
+        }
+        let api_key = self.ext.composio_key.read(cx).text().trim().to_string();
+        if url.starts_with("https://") && api_key.is_empty() {
+            self.ext.composio_verified = false;
+            self.ext.composio_status = Some((false, tr("Enter your Composio API key (x-consumer-api-key).")));
+            cx.notify();
+            return;
+        }
+        self.ext.composio_busy = Some("__verify__".into());
+        self.ext.composio_status = Some((true, tr("Verifying connectivity with Composio MCP…")));
+        cx.notify();
+
+        let url_bg = url.clone();
+        let key_bg = api_key.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let tools = glide_tools::verify_composio_connection(&url_bg, &key_bg)?;
+                    glide_tools::upsert_global_mcp_composio(&global_mcp_path(), &url_bg, &key_bg, true)?;
+                    let servers = list_servers();
+                    Ok::<_, String>((tools, servers))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.ext.composio_busy = None;
+                match outcome {
+                    Ok((tools, servers)) => {
+                        let count = tools.len();
+                        let meta_hits = glide_tools::COMPOSIO_META_TOOLS
+                            .iter()
+                            .filter(|mt| tools.iter().any(|t| t == *mt))
+                            .count();
+                        save_composio_creds(&url, &api_key, true, count);
+                        let conn_path = config::dir().join("connectors.json");
+                        let mut ccfg = glide_tools::ComposioConfig::load(&conn_path);
+                        ccfg.enabled = true;
+                        ccfg.mcp_url = url.clone();
+                        let _ = ccfg.save(&conn_path);
+                        app.ext.composio_verified = true;
+                        app.ext.composio_tool_count = count;
+                        app.ext.servers = servers;
+                        let msg = if meta_hits > 0 {
+                            format!("Connected & registered globally in ~/.vouy/mcp.json ({count} tools, {meta_hits}/7 Composio meta-tools).")
+                        } else if count > 0 {
+                            format!("Connected & registered globally in ~/.vouy/mcp.json ({count} tools discovered).")
+                        } else {
+                            "Verified connectivity & registered globally in ~/.vouy/mcp.json.".to_string()
+                        };
+                        app.ext.composio_status = Some((true, msg.clone()));
+                        app.ext.status = Some((true, msg));
+                    }
+                    Err(err) => {
+                        app.ext.composio_verified = false;
+                        app.ext.composio_status = Some((false, err.clone()));
+                        app.ext.status = Some((false, err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn disconnect_composio(&mut self, cx: &mut Context<Self>) {
+        let url = self.ext.composio_url.read(cx).text().trim().to_string();
+        let _ = glide_tools::remove_global_mcp_composio(&global_mcp_path());
+        save_composio_creds(
+            if url.is_empty() { glide_tools::COMPOSIO_MCP_URL } else { &url },
+            "",
+            false,
+            0,
+        );
+        let conn_path = config::dir().join("connectors.json");
+        let mut ccfg = glide_tools::ComposioConfig::load(&conn_path);
+        ccfg.enabled = false;
+        ccfg.connected_toolkits.clear();
+        let _ = ccfg.save(&conn_path);
+        self.ext.composio_key.update(cx, |i, cx| i.clear(cx));
+        self.ext.composio_verified = false;
+        self.ext.composio_tool_count = 0;
+        self.ext.composio_pending_oauth.clear();
+        self.ext.composio_status = Some((true, tr("Composio disconnected and removed from ~/.vouy/mcp.json")));
+        let servers = list_servers();
+        self.ext.servers = servers;
+        cx.notify();
+    }
+
+    fn connect_composio_toolkit(&mut self, cid: String, cname: String, cx: &mut Context<Self>) {
+        if self.ext.composio_busy.is_some() {
+            return;
+        }
+        let creds = load_composio_creds();
+        let saved_url = creds["mcp_url"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let u = self.ext.composio_url.read(cx).text().trim().to_string();
+                if u.is_empty() { glide_tools::COMPOSIO_MCP_URL.into() } else { u }
+            });
+        let saved_key = creds["api_key"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.ext.composio_key.read(cx).text().trim().to_string());
+
+        if !composio_has_credentials(&saved_url, &saved_key, self.ext.composio_verified) {
+            self.ext.composio_open = true;
+            self.ext.composio_status = Some((
+                false,
+                tr("Enter your Composio MCP URL and API key, then click Verify & Connect first."),
+            ));
+            cx.notify();
+            return;
+        }
+
+        self.ext.composio_busy = Some(cid.clone());
+        self.ext.status = Some((true, format!("Checking {cname} (#{cid}) via COMPOSIO_MANAGE_CONNECTIONS…")));
+        cx.notify();
+
+        let cid_bg = cid.clone();
+        let url_bg = saved_url.clone();
+        let key_bg = saved_key.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { glide_tools::manage_composio_toolkit(&url_bg, &key_bg, &cid_bg) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.ext.composio_busy = None;
+                match outcome {
+                    Ok(res) if res.active => {
+                        let path = config::dir().join("connectors.json");
+                        let mut cfg = glide_tools::ComposioConfig::load(&path);
+                        cfg.enabled = true;
+                        cfg.mcp_url = saved_url.clone();
+                        cfg.set_connected(&cid, true);
+                        let _ = cfg.save(&path);
+                        app.ext.composio_pending_oauth.remove(&cid);
+                        let msg = format!("{cname} (#{cid}) verified active via Composio Connect — usable in Chat, Crew, Glide, and Tides.");
+                        app.ext.status = Some((true, msg.clone()));
+                        app.ext.composio_status = Some((true, msg));
+                    }
+                    Ok(res) => {
+                        if let Some(oauth_url) = res.oauth_url.clone() {
+                            app.ext.composio_pending_oauth.insert(cid.clone(), oauth_url.clone());
+                            cx.open_url(&oauth_url);
+                            let msg = format!("Opened OAuth sign-in for {cname} (#{cid}). Complete sign-in in your browser, then click Verify.");
+                            app.ext.status = Some((true, msg.clone()));
+                            app.ext.composio_status = Some((true, msg));
+                        } else {
+                            app.ext.status = Some((false, res.message.clone()));
+                            app.ext.composio_status = Some((false, res.message));
+                        }
+                    }
+                    Err(err) => {
+                        app.ext.status = Some((false, err.clone()));
+                        app.ext.composio_status = Some((false, err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn composio_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let busy = self.ext.composio_busy.as_deref() == Some("__verify__");
+        let registered = glide_tools::global_mcp_has_composio(&global_mcp_path());
+        let badge = if self.ext.composio_verified && registered {
+            if self.ext.composio_tool_count > 0 {
+                format!("Verified · {} tools", self.ext.composio_tool_count)
+            } else {
+                tr("Verified")
+            }
+        } else if registered {
+            tr("Registered")
+        } else {
+            tr("Not configured")
+        };
+        div()
+            .mb(px(12.))
+            .p(px(18.))
+            .rounded(px(20.))
+            .bg(t.hover)
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(14.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text).child(tr("Composio Setup")))
+                    .child(div().text_size(px(12.5)).text_color(if self.ext.composio_verified { t.good } else { t.muted }).child(badge)),
+            )
+            .child(div().text_size(px(12.5)).text_color(t.muted).child(tr("Connect your Composio MCP URL and API key (sent privately as x-consumer-api-key). Verifying registers Composio's 7 meta-tools globally in ~/.vouy/mcp.json for Chat, Glide, Tides, and Crew.")))
+            .child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.)).text_color(t.muted).child(tr("MCP URL"))).child(field(&self.ext.composio_url, cx)))
+            .child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.)).text_color(t.muted).child(tr("Composio API key (x-consumer-api-key)"))).child(field(&self.ext.composio_key, cx)))
+            .children(self.ext.composio_status.as_ref().map(|(ok, msg)| {
+                div().text_size(px(12.)).text_color(if *ok { t.good } else { t.danger }).child(msg.clone())
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "composio-verify",
+                            tr(if busy { "Verifying…" } else { "Verify & Connect" }),
+                            true,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.verify_and_connect_composio(cx))),
+                    )
+                    .when(self.ext.composio_verified || registered, |d| {
+                        d.child(button("composio-disconnect", tr("Disconnect"), false, cx).on_click(cx.listener(|this, _, _, cx| this.disconnect_composio(cx))))
+                    })
+                    .child(self.ext_text_button("composio-hide", tr("Close"), false, cx).on_click(cx.listener(|this, _, _, cx| {
+                        this.ext.composio_open = false;
+                        cx.notify();
+                    }))),
+            )
+            .into_any_element()
+    }
+
     fn telegram_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let running = self.ext.tg_proc.is_some();
@@ -1138,6 +1453,103 @@ impl VouyApp {
         let t = *Theme::get(cx);
         let q = self.ext.search.read(cx).text().trim().to_lowercase();
         let mut out = vec![self.ext_search_bar(cx)];
+        // Composio Connect (app-wide across Chat, Crew, Glide, and Tides)
+        let composio_path = config::dir().join("connectors.json");
+        let composio_cfg = glide_tools::ComposioConfig::load(&composio_path);
+        let composio_items: Vec<_> = glide_tools::starter_connectors()
+            .into_iter()
+            .filter(|c| q.is_empty() || c.name.to_lowercase().contains(&q) || c.id.contains(&q) || c.category.to_lowercase().contains(&q))
+            .collect();
+        let composio_match_hdr = q.is_empty() || "composio".contains(&q);
+        if composio_match_hdr || !composio_items.is_empty() {
+            out.push(self.ext_title("Composio Connect · 2,000+ apps (free 100k calls/mo)", cx));
+            let registered = glide_tools::global_mcp_has_composio(&global_mcp_path());
+            let sub = if self.ext.composio_verified && registered {
+                format!("Verified · {} tools registered in ~/.vouy/mcp.json", self.ext.composio_tool_count)
+            } else if registered {
+                tr("Registered in ~/.vouy/mcp.json")
+            } else {
+                tr("Configure MCP URL & API key to enable 2,000+ apps")
+            };
+            out.push(
+                self.ext_row(
+                    icon("ext-join", 18., if self.ext.composio_verified && registered { t.accent } else { t.soft }).into_any_element(),
+                    "Composio Connect".into(),
+                    Some(sub),
+                    self.ext_text_button("composio-setup", tr(if self.ext.composio_open { "Hide" } else { "Set up" }), true, cx)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ext.composio_open = !this.ext.composio_open;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    true,
+                    cx,
+                )
+                .into_any_element(),
+            );
+            if self.ext.composio_open {
+                out.push(self.composio_panel(cx));
+            }
+            if !composio_items.is_empty() {
+                let mut cgrid = div().flex().flex_wrap();
+                for c in composio_items {
+                    let connected = composio_cfg.is_connected(&c.id);
+                    let pending_url = self.ext.composio_pending_oauth.get(&c.id).cloned();
+                    let is_busy = self.ext.composio_busy.as_deref() == Some(c.id.as_str());
+                    let cid = c.id.clone();
+                    let cname = c.name.clone();
+                    let action: AnyElement = if is_busy {
+                        div().text_size(px(12.5)).text_color(t.muted).child(tr("Checking…")).into_any_element()
+                    } else if connected {
+                        self.ext_text_button(SharedString::from(format!("composio-{cid}")), tr("Connected"), false, cx)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let path = config::dir().join("connectors.json");
+                                let mut cfg = glide_tools::ComposioConfig::load(&path);
+                                cfg.set_connected(&cid, false);
+                                let _ = cfg.save(&path);
+                                this.ext.composio_pending_oauth.remove(&cid);
+                                this.ext.status = Some((true, format!("{cname} (#{cid}) disconnected.")));
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    } else if let Some(oauth_url) = pending_url {
+                        let cid_v = cid.clone();
+                        let cname_v = cname.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                self.ext_text_button(SharedString::from(format!("composio-oauth-{cid}")), tr("OAuth"), false, cx)
+                                    .on_click(move |_, _, cx| cx.open_url(&oauth_url)),
+                            )
+                            .child(
+                                self.ext_text_button(SharedString::from(format!("composio-verify-{cid}")), tr("Verify"), true, cx)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.connect_composio_toolkit(cid_v.clone(), cname_v.clone(), cx);
+                                    })),
+                            )
+                            .into_any_element()
+                    } else {
+                        self.ext_text_button(SharedString::from(format!("composio-{cid}")), tr("Connect"), true, cx)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.connect_composio_toolkit(cid.clone(), cname.clone(), cx);
+                            }))
+                            .into_any_element()
+                    };
+                    let sub = format!("#{} · {}", c.id, c.category);
+                    cgrid = cgrid.child(self.ext_row(
+                        icon("ext-join", 18., if connected { t.accent } else { t.soft }).into_any_element(),
+                        c.name,
+                        Some(sub),
+                        action,
+                        connected,
+                        cx,
+                    ));
+                }
+                out.push(cgrid.into_any_element());
+            }
+        }
         if q.is_empty() || "telegram".contains(&q) {
             let tg_running = self.ext.tg_proc.is_some();
             out.push(
@@ -1200,7 +1612,7 @@ impl VouyApp {
             }
             out.push(grid.into_any_element());
         }
-        if shown == 0 && !"telegram".contains(&q) {
+        if shown == 0 && !"telegram".contains(&q) && !composio_match_hdr {
             out.push(div().pt(px(16.)).text_size(px(13.)).text_color(t.muted).child(tr("Nothing matches")).into_any_element());
         }
         out
