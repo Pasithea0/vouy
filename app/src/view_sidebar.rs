@@ -905,7 +905,7 @@ impl VouyApp {
                                 div()
                                     .flex()
                                     .gap(px(4.))
-                                    .font_family("Geist Mono")
+                                    .font_family("Geist")
                                     .text_size(px(11.5))
                                     .child(div().text_color(t.good).child(format!("+{adds}")))
                                     .child(div().text_color(t.danger).child(format!("-{dels}"))),

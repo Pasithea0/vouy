@@ -14,10 +14,10 @@ pub struct Client {
 }
 
 pub const CLIENTS: [Client; 4] = [
-    Client { name: "Claude Code", binary: "claude", command: "claude auth login", install_url: "https://docs.anthropic.com/en/docs/claude-code", hint: "Sign in with the official Claude Code CLI" },
-    Client { name: "Antigravity", binary: "agy", command: "agy login", install_url: "https://antigravity.google", hint: "Install and sign in with the official Antigravity CLI" },
-    Client { name: "OpenCode", binary: "opencode", command: "opencode auth login", install_url: "https://opencode.ai/docs", hint: "Sign in with the official OpenCode CLI" },
-    Client { name: "Muse Code", binary: "muse", command: "muse auth set", install_url: "https://dev.meta.ai", hint: "Sign in with the official Muse Code CLI" },
+    Client { name: "Claude Code", binary: "claude", command: "claude auth login", install_url: "https://docs.anthropic.com/en/docs/claude-code", hint: "Connect with the official Claude Code CLI" },
+    Client { name: "Antigravity", binary: "agy", command: "agy login", install_url: "https://antigravity.google", hint: "Install and connect with the official Antigravity CLI" },
+    Client { name: "OpenCode", binary: "opencode", command: "opencode auth login", install_url: "https://opencode.ai/docs", hint: "Connect with the official OpenCode CLI" },
+    Client { name: "Muse Code", binary: "muse", command: "muse auth set", install_url: "https://dev.meta.ai", hint: "Connect with the official Muse Code CLI" },
 ];
 
 pub fn resolve_binary(binary: &str) -> Option<std::path::PathBuf> {

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 const MANAGED_VERSION_FILE: &str = ".vouy-managed-version";
-pub const PACK_VERSION: &str = "1.0.0";
+pub const PACK_VERSION: &str = "1.2.2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BundledSkill {
@@ -71,6 +71,38 @@ static CATALOG: &[BundledSkill] = &[
         category: "Engineering",
         version: PACK_VERSION,
         content: SKILL_DEEP_ENGINEERING,
+    },
+    BundledSkill {
+        slug: "vouy-design-motion",
+        name: "vouy-design-motion",
+        description: "Low-token flagship design, motion physics, OKLCH gradients, hairlines, typography, custom SVG icons, and anti-AI-slop rules for Vouy.",
+        category: "Design",
+        version: PACK_VERSION,
+        content: SKILL_DESIGN_MOTION,
+    },
+    BundledSkill {
+        slug: "vouy-motion-lab",
+        name: "vouy-motion-lab",
+        description: "Physics-first scroll galleries, 3D carousels, kinetic type, clip-path reveals, and WebGL/shader primitives inspired by Memorables Vault.",
+        category: "Motion",
+        version: PACK_VERSION,
+        content: SKILL_MOTION_LAB,
+    },
+    BundledSkill {
+        slug: "vouy-icon-craft",
+        name: "vouy-icon-craft",
+        description: "Build bespoke geometric SVG icons with unified stroke weight, optical padding, and zero Lucide/cliché dependency.",
+        category: "Design",
+        version: PACK_VERSION,
+        content: SKILL_ICON_CRAFT,
+    },
+    BundledSkill {
+        slug: "vouy-ui-audit",
+        name: "vouy-ui-audit",
+        description: "Run Vouy's anti-AI-slop static linter plus desktop (1440×900) and mobile (390×844) contrast, radius, overflow, and motion checks.",
+        category: "QA",
+        version: PACK_VERSION,
+        content: SKILL_UI_AUDIT,
     },
 ];
 
@@ -304,14 +336,135 @@ Use this skill for complex architecture, stubborn bugs, performance regressions,
 - Report concrete verification results honestly — never claim tests passed without running them.
 "#;
 
+const SKILL_DESIGN_MOTION: &str = r#"---
+name: vouy-design-motion
+description: Anti-slop editorial design, flat monochrome depth, borderless spatial layouts, real media, crisp typography, and Memorables-grade motion.
+version: 1.2.0
+---
+
+# Vouy Design & Motion (Zero-Slop Core)
+
+Inspired by `memorabl.es`, Rauno Freiberg, Paco Coursey, Emil Kowalski, `pbakaus/impeccable`, and `mocasus/unprompted`.
+
+## 0. Ask + Show Visual Previews First
+Before building a full site or app from a short prompt, **never guess one default layout** *(unless the user asks to make it quick — then skip questions and build immediately)*:
+1. Pull 2–3 real visual directions using `reference_search` and `font_pair_search` (and show preview images/swatches when possible).
+2. Ask short, concrete multiple-choice questions: mood/intensity (vivid, surreal collage, tactile physical, shader, or quiet archival), light vs. dark vs. chromatic, font pairing, and motion energy.
+3. Only build after locking the direction — then keep edits strictly consistent with the chosen tokens.
+
+## 1. Hard Bans (Instant AI-Slop Tells)
+- **NO** inner shadows (`box-shadow: ... inset`), card drop shadows, or bevel catchlights.
+- **NO** containers inside containers, border soup (`1px` boxes wrapping cards, images, search bars, or nested panels), or pill-button clusters.
+- **NO** outlined button boxes everywhere — default to clean typographic / ghost buttons.
+- **NO** gradient-highlighted headline words (`background-clip: text` / italic colored accent words).
+- **NO** decorative background gradients, glowing blur orbs, or glassmorphism clutter.
+- **NO** SaaS hero formula (headline + italic accent + subcopy + 2 pill buttons + floating fake SVG wireframe).
+- **NO** thin/light wide-tracked uppercase text (`letter-spacing >= 0.12em`) or eyebrow kickers above headings.
+- **NO** indicator/status dots (`rounded-full` tiny circles next to labels, headings, pills, or buttons).
+- **NO** Lucide, spark/bolt/brain/chip/wand icons, pulsing dots, or AI clichés (`delve`, `tapestry`, `seamless`, `elevate`, `leverage`, `"Get Started"`).
+
+## 2. Surfaces, Space & Color
+- **Match the brand's energy — do NOT force minimal monochrome everywhere:** Wild, vivid, surreal collage (classical art + bright sky + crisp UI overlays), tactile physical metaphors (speckled punched notebook paper over warm butter/coral/cyan mesh), ribbed-glass light refraction / liquid-chrome 3D shaders, or calm archival print. Separate elements with **space, scale, and art direction**, never generic boxed cards.
+- Let real photography, surreal collage art, video, 3D, shaders, or bold typography carry color at full saturation (`opacity: 1`, zero dimmers).
+
+## 3. Typography & Rhythm
+- Set oversized, confident display type (`clamp(...)`, tight `-0.03em` to `-0.05em` tracking, crisp leading `0.92–1.05`).
+- Pair **distinctive, less-used foundry fonts** (Fontshare / Uncut.wtf / Velvetyne / itch.io indie type: `Panchang`, `Zodiak`, `Melodrama`, `Tanker`, `Unbounded`, `Big Shoulders Display`, `Archivo`, `Switzer`) instead of default AI choices.
+- Pull unique visual textures, sprites, and 3D packs from `itch.io`, Paper Shaders, Unicorn Studio, and Awwwards Site of the Year references when a project calls for high energy.
+- Ban `Inter`, `DM Sans`, `Space Grotesk`, `Roboto`, `Poppins`. Always use `tabular-nums`, `text-wrap: balance`, and `font-display: swap`.
+- Vary pacing like a print magazine: switch between quiet void + single statement, dense edge-to-edge media wall, and full-bleed showcase.
+
+## 4. Spatial Motion (Memorables Craft)
+- GPU-safe `transform`, `opacity`, and `clip-path` only; honor `prefers-reduced-motion`.
+- **Lag Columns:** Asymmetric opposing vertical scroll velocity (`translate3d`).
+- **Strata / Difference Overlay:** Huge crisp type locked at `mix-blend-mode: difference` gliding over full-color floating frames.
+- **Cover Flow / Orbit:** Single `perspective(1200px)` carousel rotating borderless media smoothly with momentum decay (`v *= 0.92`).
+- **Weight Wave:** Smooth variable font weight wave driven by pointer X proximity or scroll.
+- Primary settle curve: `cubic-bezier(0.22, 1, 0.36, 1)`. Ban `transition: all`, `ease-in`, and `scale(0)` pops.
+
+## 5. Universal Across Apps & Frameworks
+Apply these exact rules everywhere — **zero framework excuses**:
+- **Web (HTML/CSS, Next.js, React, Vue, Svelte, Astro, Tailwind):** CSS variables, `transform`/`opacity`/`clip-path` motion, `<MotionConfig reducedMotion="user">`, semantic landmarks.
+- **Desktop (Rust/GPUI, Tauri, Electron, AppKit):** Neutral flat luminance steps, zero card/input borders or shadows, native crisp typography, instant `<180ms` state transitions.
+- **Mobile (SwiftUI, Jetpack Compose, Flutter, React Native):** Safe-area respect, spring detents, generous touch targets (`>=44pt`), flat tonal surfaces, zero nested bordered cards.
+
+## 6. Logo-Swap Test
+If you could swap the brand name and nobody would notice it belongs to a different product, throw away the layout and commit to a sharper visual archetype.
+"#;
+
+const SKILL_MOTION_LAB: &str = r#"---
+name: vouy-motion-lab
+description: Physics-first scroll galleries, 3D carousels, kinetic type, clip-path reveals, and WebGL/shader primitives inspired by Memorables Vault.
+version: 1.1.0
+---
+
+# Vouy Motion Lab
+
+Drop-in interaction archetypes distilled for crisp 60fps web interfaces:
+
+## 1. Scroll & Gallery Mechanics
+- **Lag Columns / Parallax Wall:** Offset column scroll velocity with GPU `translate3d(0, var(--lag), 0)` driven by `requestAnimationFrame` + lerp (`0.08–0.14`) or CSS `animation-timeline: scroll()`.
+- **Cover Flow / Orbit / Helix / Arc:** Map normalized item index `t` to `translate3d`, `rotateY`, `scale`, and `opacity` around a single `perspective(1200px)` stage — clamp transforms so edges never clip.
+- **Zipper / Strata / Oblique:** Stagger alternate rows with opposing `x`/`y` phase offsets + `clip-path: inset(...)` reveals on viewport entry.
+- **Fling / Momentum Rail:** Track pointer velocity on `pointerup` and decay with exponential friction (`v *= 0.92` per 16ms frame) + magnetic snap to nearest detent.
+
+## 2. Kinetic Typography
+- **Weight Wave:** Modulate variable font `font-variation-settings: "wght" calc(400 + 400 * var(--wave))` smoothly across characters on pointer proximity or scroll progress.
+- **Line Mask Reveal:** Wrap each line in `overflow: hidden`, animate inner span from `translateY(105%)` to `0%` with `cubic-bezier(0.22, 1, 0.36, 1)` and `40ms` stagger.
+- **View Transitions:** Use `document.startViewTransition` with subtle opacity/scale crossfade (`vt-page-in`, `<240ms`).
+
+## 3. 3D & Shaders
+- Real WebGL/Three.js scenes only when 3D is requested — never fake with flat SVGs.
+- Use `MeshPhysicalMaterial`, `PMREMGenerator` + `RoomEnvironment`, `ACESFilmicToneMapping`, and trig-derived camera FOV framing so objects never clip.
+- Cap shader DPR at `min(window.devicePixelRatio, 2)` and pause offscreen `requestAnimationFrame` loops via `IntersectionObserver`.
+"#;
+
+const SKILL_ICON_CRAFT: &str = r#"---
+name: vouy-icon-craft
+description: Build bespoke geometric SVG icons with unified stroke weight, optical padding, and zero Lucide/cliché dependency.
+version: 1.1.0
+---
+
+# Vouy Bespoke SVG Icon Craft
+
+Never import `lucide-react` or drop cliché spark/bolt/brain/chip/wand icons.
+
+## Rules
+- Fixed square grid: `viewBox="0 0 24 24"`, `fill="none"`, `stroke="currentColor"`, `stroke-width="1.5"` (or `1.75` for 14–16px UI icons), `stroke-linecap="round"`, `stroke-linejoin="round"`.
+- Optical safe zone: keep all geometry inside `3..21` (`3px` padding); align horizontal/vertical strokes on half-pixel or integer grid for crispness.
+- Max 3–5 geometric primitives per icon (`path`, `line`, `circle`, `rect`). Keep the visual weight consistent across the entire icon set.
+- Default buttons are typographic — add an icon only when it speeds recognition, never for decoration.
+- Mark decorative SVGs `aria-hidden="true"`.
+"#;
+
+const SKILL_UI_AUDIT: &str = r#"---
+name: vouy-ui-audit
+description: Run Vouy's anti-AI-slop static linter plus desktop (1440×900) and mobile (390×844) contrast, radius, overflow, and motion checks.
+version: 1.1.0
+---
+
+# Vouy UI Visual & Anti-Slop Audit
+
+Run before finishing any UI change:
+1. Run static lint: `bun scripts/vouy-ui-lint.ts <target-dir>`. Fix every `error` and review every `warn`.
+2. Inspect live desktop (`1440×900`) and mobile (`390×844`):
+   - Zero console errors or broken images/fonts.
+   - Zero horizontal overflow (`document.documentElement.scrollWidth <= window.innerWidth`).
+   - Hero fits cleanly above the fold without awkward voids.
+   - Concentric corner radii verified (`inner = max(0, outer - padding)`).
+   - No washed-out media, stacked filter bars, raw `<select>`/`range`, or clipped `<canvas>`/WebGL frames.
+   - Contrast verified (WCAG 4.5:1 / APCA Lc 75 body).
+3. Test primary interactions and keyboard focus rings, then report exact checks run.
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn catalog_contains_seven_cross_device_skills() {
+    fn catalog_contains_eleven_cross_device_and_design_skills() {
         let items = catalog();
-        assert_eq!(items.len(), 7);
+        assert_eq!(items.len(), 11);
         for item in items {
             assert!(item.slug.starts_with("vouy-"));
             assert!(item.content.contains(&format!("name: {}", item.name)));

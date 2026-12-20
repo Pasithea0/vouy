@@ -476,13 +476,13 @@ mod tests {
     fn imports_legacy_app_json_once() {
         let dir = temp("legacy");
         let legacy = dir.join("app.json");
-        std::fs::write(&legacy, r#"{"onboarded":true,"notifications":false,"language":"es","projects":{"/a":{"icon":"bolt","color":16730412},"/b":{"color":5}}}"#).unwrap();
+        std::fs::write(&legacy, r#"{"onboarded":true,"notifications":false,"language":"es","projects":{"/a":{"icon":"sliders","color":16730412},"/b":{"color":5}}}"#).unwrap();
         let path = dir.join("v.db");
         {
             let s = Store::open(&path, Some(&legacy)).unwrap();
             assert_eq!(s.pref("notifications"), Some(json!(false)));
             assert_eq!(s.pref("language"), Some(json!("es")));
-            assert_eq!(s.project_style("/a"), (Some("bolt".to_string()), 16730412));
+            assert_eq!(s.project_style("/a"), (Some("sliders".to_string()), 16730412));
             assert_eq!(s.project_style("/b"), (None, 5));
             s.set_pref("notifications", json!(true)).unwrap();
         }

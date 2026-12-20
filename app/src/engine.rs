@@ -256,6 +256,10 @@ impl Engine {
             bg_task_tool(),
             browser_inspect_tool(),
             browser_screenshot_tool(),
+            font_pair_search_tool(),
+            motion_preset_tool(),
+            generate_icon_svg_tool(),
+            reference_search_tool(),
             folio_tool(),
             memory_manage_tool(),
             media_generate_tool(),
@@ -361,6 +365,62 @@ fn browser_screenshot_tool() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {}
+        }
+    })
+}
+
+fn font_pair_search_tool() -> Value {
+    json!({
+        "name": "font_pair_search",
+        "description": "Return distinctive non-AI foundry font pairings (Fontshare / Uncut / rare Google gems) by mood.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mood": { "type": "string", "description": "Optional mood keyword (editorial, minimal, luxury, poster, experimental, warm)." }
+            }
+        }
+    })
+}
+
+fn motion_preset_tool() -> Value {
+    json!({
+        "name": "motion_preset",
+        "description": "Return verified 60fps GPU-safe motion primitives inspired by Memorables Vault.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "Preset name or omit to list all." }
+            }
+        }
+    })
+}
+
+fn generate_icon_svg_tool() -> Value {
+    json!({
+        "name": "generate_icon_svg",
+        "description": "Generate a bespoke geometric SVG icon with unified 1.5 stroke and zero Lucide dependency.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "size": { "type": "integer" }
+            },
+            "required": ["name"]
+        }
+    })
+}
+
+fn reference_search_tool() -> Value {
+    json!({
+        "name": "reference_search",
+        "description": "Search the local 1,053-work Memorables design catalog by keyword for real visual inspiration.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": { "type": "string" },
+                "limit": { "type": "integer" }
+            },
+            "required": ["query"]
         }
     })
 }

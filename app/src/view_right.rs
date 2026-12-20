@@ -1114,7 +1114,7 @@ impl VouyApp {
                         .when(console_on, |s| s.bg(t.selected))
                         .hover(|s| s.bg(t.hover))
                         .child(icon("terminal", 13., if errs > 0 { t.danger } else if console_on { t.text } else { t.muted }))
-                        .when(errs > 0, |s| s.child(div().font_family("Geist Mono").text_size(px(11.)).text_color(t.danger).child(errs.to_string())))
+                        .when(errs > 0, |s| s.child(div().font_family("Geist").text_size(px(11.)).text_color(t.danger).child(errs.to_string())))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.preview_console_open = !this.preview_console_open;
                             if this.preview_console_open
@@ -1859,7 +1859,7 @@ impl VouyApp {
                                                 .justify_between()
                                                 .text_size(px(12.))
                                                 .child(div().text_color(t.soft).child(label))
-                                                .child(div().font_family("Geist Mono").text_color(t.text).child(format!("{val:.1}"))),
+                                                .child(div().font_family("Geist").text_color(t.text).child(format!("{val:.1}"))),
                                         )
                                         .child(
                                             div()
@@ -1900,7 +1900,7 @@ impl VouyApp {
                                         this.folio_slide = this.folio_slide.saturating_sub(1);
                                         cx.notify();
                                     })))
-                                    .child(div().text_size(px(12.)).font_family("Geist Mono").text_color(t.muted).child(format!("{} / {}", idx + 1, total)))
+                                    .child(div().text_size(px(12.)).font_family("Geist").text_color(t.muted).child(format!("{} / {}", idx + 1, total)))
                                     .child(crate::ui::button("fl-slide-next", tr("Next"), false, cx).on_click(cx.listener(move |this, _, _, cx| {
                                         this.folio_slide = (this.folio_slide + 1).min(total.saturating_sub(1));
                                         cx.notify();

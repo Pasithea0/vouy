@@ -836,7 +836,7 @@ pub fn reveal(path: &Path) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
 }
 
-pub const PROJECT_ICONS: [&str; 12] = ["folder", "terminal", "cube", "globe", "code", "bolt", "file", "laptop", "chat", "book", "puzzle", "user"];
+pub const PROJECT_ICONS: [&str; 12] = ["folder", "terminal", "cube", "globe", "code", "sliders", "file", "laptop", "chat", "book", "puzzle", "user"];
 pub const PROJECT_COLORS: [u32; 7] = [0, 0xe8e8e8, 0xf9452c, 0xf2a93b, 0x5aa9e6, 0xb38cf0, 0xf07ab8];
 
 pub fn project_style(path: &str) -> (Option<String>, u32) {

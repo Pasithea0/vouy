@@ -144,7 +144,7 @@ pub fn show_task_title() -> bool {
 }
 
 pub fn blur() -> bool {
-    crate::db::pref("blur").and_then(|v| v.as_bool()).unwrap_or(true)
+    crate::db::pref("blur").and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
 pub fn rounded_canvas() -> bool {
@@ -160,7 +160,7 @@ pub fn idle_pixel() -> bool {
 }
 
 pub fn dither_backdrop() -> bool {
-    crate::db::pref("dither_backdrop").and_then(|v| v.as_bool()).unwrap_or(true)
+    crate::db::pref("dither_backdrop").and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
 fn hsl(h: f32, s: f32, l: f32) -> u32 {

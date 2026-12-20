@@ -130,7 +130,7 @@ pub fn print_token() -> i32 {
             0
         }
         _ => {
-            eprintln!("Kimi Code sign-in expired. Sign in again in Settings.");
+            eprintln!("Kimi Code connection expired. Connect again in Settings.");
             1
         }
     }

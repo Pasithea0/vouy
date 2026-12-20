@@ -616,7 +616,7 @@ impl VouyApp {
                             None => d,
                         }
                     })
-                    .when(adds + dels > 0, |d| d.child(div().flex().gap(px(5.)).font_family("Geist Mono").text_size(px(12.)).child(div().text_color(t.good).child(format!("+{adds}"))).child(div().text_color(t.danger).child(format!("-{dels}")))))
+                    .when(adds + dels > 0, |d| d.child(div().flex().gap(px(5.)).font_family("Geist").text_size(px(12.)).child(div().text_color(t.good).child(format!("+{adds}"))).child(div().text_color(t.danger).child(format!("-{dels}")))))
                     .when(has_body, |d| d.child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint)))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(&id, cx))),
             )
@@ -1773,7 +1773,7 @@ impl VouyApp {
             let rows = entries.into_iter().enumerate().map(|(i, (name, desc, kind))| {
                 let active = i == sel_idx;
                 let pick = name.clone();
-                let ic = if kind == "MCP" { "plug" } else { "bolt" };
+                let ic = if kind == "MCP" { "plug" } else { "ext-skills" };
                 div()
                     .id(SharedString::from(format!("dollar-{i}")))
                     .h(px(34.))
@@ -1786,7 +1786,7 @@ impl VouyApp {
                     .when(active, |d| d.bg(t.selected))
                     .hover(|s| s.bg(t.hover))
                     .child(icon(ic, 13.5, if active { t.accent } else { t.muted }))
-                    .child(div().flex_none().max_w(px(155.)).truncate().font_family("Geist Mono").text_size(px(12.5)).text_color(t.text).child(format!("${name}")))
+                    .child(div().flex_none().max_w(px(155.)).truncate().font_family("Geist").text_size(px(12.5)).text_color(t.text).child(format!("${name}")))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.muted).child(desc))
                     .child(
                         div()
@@ -1863,7 +1863,7 @@ impl VouyApp {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .child(div().truncate().font_family("Geist Mono").text_size(px(12.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(format!("/{name}")))
+                            .child(div().truncate().font_family("Geist").text_size(px(12.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(format!("/{name}")))
                             .when(beta, |d| {
                                 d.child(
                                     div()
@@ -2886,7 +2886,7 @@ impl VouyApp {
                             .flex()
                             .items_center()
                             .child(div().flex_1().text_size(px(13.)).text_color(t.soft).child(tr(label)))
-                            .child(div().font_family("Geist Mono").text_size(px(12.5)).text_color(t.muted).child(k))
+                            .child(div().font_family("Geist").text_size(px(12.5)).text_color(t.muted).child(k))
                     })),
                 8.,
             ))

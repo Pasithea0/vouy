@@ -35,6 +35,7 @@ mod config;
 mod core_engine;
 mod crew;
 mod db;
+mod design_tools;
 mod engine;
 mod i18n;
 mod import;

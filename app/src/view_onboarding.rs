@@ -261,7 +261,7 @@ impl VouyApp {
                     } else if p.name == "apple" {
                         tr("On-device")
                     } else if p.builtin {
-                        tr("Sign in")
+                        tr("Connect")
                     } else {
                         tr("Configure in Settings")
                     });

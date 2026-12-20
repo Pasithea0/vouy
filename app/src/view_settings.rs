@@ -2213,7 +2213,7 @@ impl VouyApp {
             ("Commands", "/".into()),
             ("Quit", format!("{m}Q")),
         ];
-        let rows = list.iter().map(|(a, k)| self.row(tr(a), None, div().font_family("Geist Mono").text_size(px(12.5)).text_color(t.muted).child(k.clone()).into_any_element(), cx).into_any_element()).collect();
+        let rows = list.iter().map(|(a, k)| self.row(tr(a), None, div().font_family("Geist").text_size(px(12.5)).text_color(t.muted).child(k.clone()).into_any_element(), cx).into_any_element()).collect();
         vec![self.heading("Shortcuts", "Everything you can do without the mouse.", cx), self.group("Keyboard", rows, cx)]
     }
 
@@ -2516,7 +2516,7 @@ impl VouyApp {
 
         let caps = vec![
             self.icon_row(
-                "bolt",
+                "engine",
                 tr("Prompt caching"),
                 Some(tr("Reuse system prompt, skills, and conversation prefixes across turns to cut latency and input token cost")),
                 None,
@@ -2544,7 +2544,7 @@ impl VouyApp {
             )
             .into_any_element(),
             self.icon_row(
-                "bolt",
+                "sliders",
                 tr("Compact greeting context"),
                 Some(tr("Trim heavy workspace dumps on simple greetings like 'hi' while keeping full skills, thinking, and tools active for real tasks")),
                 None,

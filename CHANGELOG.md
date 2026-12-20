@@ -4,9 +4,14 @@ All notable changes to Vouy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.1.29] - Unreleased (Local Build)
+## [0.1.30] - 2026-12-19
 
 ### Added
+- **Built-in Native Design & Anti-Slop Engine** (`app/src/design_tools.rs`, `app/src/engine.rs`, `app/src/app.rs`): Registered `font_pair_search`, `motion_preset`, `generate_icon_svg`, and `reference_search` natively inside `libvouy.tools` with zero external MCP setup required.
+- **Built-in Design, Motion & Audit Skills** (`app/src/bundled_skills.rs`, `PACK_VERSION = "1.2.1"`): Added `vouy-design-motion`, `vouy-motion-lab`, `vouy-icon-craft`, and `vouy-ui-audit` — enforcing adaptive brand intensity (vivid, surreal collage, 3D, experimental, or editorial), rare foundry fonts (`Clash Display`, `Cabinet Grotesk`, `Switzer`, `Satoshi`, `Bricolage Grotesque`, `Big Shoulders Display`, `Fraunces`, `Instrument Serif`), bespoke geometric SVG icons, non-linear GPU-safe motion, and hard anti-AI-slop bans (no inner shadows, nested card borders, pill clusters, gradient-highlighted headline text, wide-tracked thin uppercase kickers, indicator dots, or Lucide icons).
+- **Low-Token Design Rules in Core System Prompt** (`src/builtins/system_prompt.md`): Added a concise `# Design, motion, and anti-slop (UI work)` contract applied across all languages and frameworks (Web, Desktop, Mobile).
+- **Universal Anti-AI-Slop Linter & MCP Wrapper** (`scripts/vouy-ui-lint.ts`, `scripts/vouy-design-mcp.ts`): Zero-dependency Bun linter scanning `html`, `css`, `scss`, `ts`, `tsx`, `js`, `jsx`, `vue`, `svelte`, `astro`, `swift`, `rs`, `dart`, and `kt`, plus a standalone stdio MCP wrapper for external agents.
+- **Built-in Visual Self-Review Blueprint** (`docs/builtin-design-engine.md`): Documented the offscreen `preview_audit` pipeline using existing `libvouy.tools` + `contentType: "rich"` inline desktop/mobile PNG vision responses.
 - **Built-in Cross-Device Skills Pack** (`app/src/bundled_skills.rs`): Bundled 7 version-managed skills installed non-destructively into `~/.vouy/skills/vouy-*` on startup and exposed through `bundled_skills::catalog()`:
   - `vouy-cross-device` — Native workflows across macOS, Windows, Linux, iOS Simulator, and remote hosts.
   - `vouy-office-suite` — Creating `.xlsx` spreadsheets (with formulas and charts), `.docx` reports, `.pptx` slide decks, and `.pdf` briefs for native preview and Folios.

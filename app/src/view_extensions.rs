@@ -1161,7 +1161,7 @@ impl VouyApp {
             let _ = this.update(cx, |app, cx| {
                 app.ext.busy = None;
                 app.ext.status = Some(match res {
-                    Ok((name, true)) => (true, crate::tf!("{name} installed — click Sign in if authentication is required", name = name)),
+                    Ok((name, true)) => (true, crate::tf!("{name} installed — click Connect if authentication is required", name = name)),
                     Ok((name, false)) => (true, crate::tf!("{name} installed", name = name)),
                     Err(e) => (false, e),
                 });
@@ -1688,7 +1688,7 @@ impl VouyApp {
                 let busy = self.ext.busy.as_deref() == Some(c.name);
                 let action: AnyElement = if connected {
                     let s2 = sl.clone();
-                    self.ext_text_button(SharedString::from(format!("conn-login-{sl}")), tr("Sign in"), true, cx)
+                    self.ext_text_button(SharedString::from(format!("conn-login-{sl}")), tr("Connect"), true, cx)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.start_mcp_login(s2.clone(), cx);
                         }))
@@ -1699,7 +1699,7 @@ impl VouyApp {
                     let (name, url) = (c.name, c.url);
                     self.ext_text_button(SharedString::from(format!("conn-{sl}")), tr("Connect"), true, cx)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ext_run(name.to_string(), vec!["mcp".into(), "add".into(), "--global".into(), "--no-login".into(), slug(name), url.into()], "Server added — click Sign in to authenticate", cx);
+                            this.ext_run(name.to_string(), vec!["mcp".into(), "add".into(), "--global".into(), "--no-login".into(), slug(name), url.into()], "Server added — click Connect to authenticate", cx);
                         }))
                         .into_any_element()
                 };
@@ -2232,7 +2232,7 @@ impl VouyApp {
                         .items_center()
                         .gap(px(4.))
                         .when(is_http, |d| {
-                            d.child(self.ext_text_button(("srv-login", i), tr("Sign in"), true, cx).on_click(cx.listener(move |this, _, _, cx| {
+                            d.child(self.ext_text_button(("srv-login", i), tr("Connect"), true, cx).on_click(cx.listener(move |this, _, _, cx| {
                                 this.start_mcp_login(n_login.clone(), cx);
                             })))
                         })

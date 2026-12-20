@@ -2428,6 +2428,24 @@ impl VouyApp {
                         engine.respond(id, json!({"content": "No built-in browser preview is open to screenshot."}));
                     }
                     cx.notify();
+                } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("font_pair_search") {
+                    let mood = params["input"]["mood"].as_str();
+                    let reply = crate::design_tools::font_pair_search(mood);
+                    s.engine.respond(id, json!({"content": reply}));
+                } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("motion_preset") {
+                    let name = params["input"]["name"].as_str();
+                    let reply = crate::design_tools::motion_preset(name);
+                    s.engine.respond(id, json!({"content": reply}));
+                } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("generate_icon_svg") {
+                    let name = params["input"]["name"].as_str().unwrap_or("");
+                    let size = params["input"]["size"].as_u64().map(|v| v as u32);
+                    let reply = crate::design_tools::generate_icon_svg(name, size);
+                    s.engine.respond(id, json!({"content": reply}));
+                } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("reference_search") {
+                    let query = params["input"]["query"].as_str().unwrap_or("");
+                    let limit = params["input"]["limit"].as_u64().map(|v| v as usize);
+                    let reply = crate::design_tools::reference_search(std::path::Path::new(&s.cwd), query, limit);
+                    s.engine.respond(id, json!({"content": reply}));
                 } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("folio") {
                     let engine = s.engine.clone();
                     let scope = s.id.clone();
