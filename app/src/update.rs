@@ -76,7 +76,14 @@ pub fn auto() -> bool {
 }
 
 pub fn check() -> Result<Option<Release>, String> {
-    let out = crate::engine::silent_cmd("curl").args(["-fsSL", "--max-time", "20", &format!("{}/latest.json", site())]).stdin(Stdio::null()).stderr(Stdio::null()).output().map_err(|_| "Could not check for updates".to_string())?;
+    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let url = format!("{}/latest.json?t={ts}", site());
+    let out = crate::engine::silent_cmd("curl")
+        .args(["-fsSL", "--max-time", "20", "-H", "Cache-Control: no-cache", &url])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| "Could not check for updates".to_string())?;
     if !out.status.success() {
         return Err("Could not check for updates".into());
     }
@@ -122,26 +129,63 @@ pub fn install(r: &Release) -> Result<(), String> {
         "macos" => {
             let target = bundle().ok_or("Install the update from vo.uy/agents, this copy is not an app bundle")?;
             let dir = file.parent().unwrap_or(Path::new(".")).join("unpacked");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let ok = Command::new("ditto").args(["-x", "-k"]).arg(&file).arg(&dir).status().map(|s| s.success()).unwrap_or(false);
             let fresh = dir.join("Vouy.app");
             if !ok || !fresh.is_dir() {
                 return Err("Could not unpack the update".into());
             }
+            let log = crate::config::dir().join("update.log");
+            let script = r#"
+pid="$1"; target="$2"; fresh="$3"; log="$4"
+exec >>"$log" 2>&1
+echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) macOS update pid=$pid target=$target ==="
+i=0
+while kill -0 "$pid" 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done
+rm -rf "$target.old" 2>/dev/null || true
+if mv "$target" "$target.old" && ditto "$fresh" "$target"; then
+    rm -rf "$target.old" 2>/dev/null || true
+else
+    echo "Direct replace failed; trying rsync/ditto fallback"
+    ditto "$fresh" "$target" || { echo "Update failed"; exit 1; }
+fi
+xattr -cr "$target" 2>/dev/null || true
+echo "Relaunching $target"
+open -n "$target"
+"#;
             Command::new("sh")
-                .args(["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; rm -rf \"$2.old\" && mv \"$2\" \"$2.old\" && ditto \"$3\" \"$2\" && rm -rf \"$2.old\"; open \"$2\"", "sh", &pid])
+                .args(["-c", script, "sh", &pid])
                 .arg(&target)
                 .arg(&fresh)
+                .arg(&log)
                 .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .spawn()
                 .map_err(|e| e.to_string())?;
         }
         "linux" => {
             let target = std::env::var_os("APPIMAGE").map(PathBuf::from).ok_or("Run the install command from vo.uy/agents again to update")?;
+            let log = crate::config::dir().join("update.log");
+            let script = r#"
+pid="$1"; target="$2"; file="$3"; log="$4"
+exec >>"$log" 2>&1
+echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) Linux update pid=$pid target=$target ==="
+i=0
+while kill -0 "$pid" 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done
+chmod +x "$file"
+cp -f "$file" "$target.new" && mv -f "$target.new" "$target"
+nohup "$target" >/dev/null 2>&1 &
+"#;
             Command::new("sh")
-                .args(["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; chmod +x \"$3\" && mv -f \"$3\" \"$2\"; setsid \"$2\" >/dev/null 2>&1 &", "sh", &pid])
+                .args(["-c", script, "sh", &pid])
                 .arg(&target)
                 .arg(&file)
+                .arg(&log)
                 .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .spawn()
                 .map_err(|e| e.to_string())?;
         }
