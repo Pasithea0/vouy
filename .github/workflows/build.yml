@@ -49,11 +49,17 @@ jobs:
           curl -fsSL --retry 3 -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
           APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 ./appimagetool $D Vouy-x86_64.AppImage
+      - name: Build CLI
+        run: |
+          zig build -Doptimize=ReleaseFast
+          tar -czf vouy-linux-x86_64.tar.gz -C zig-out/bin vouy
       - uses: actions/upload-artifact@v4
         with:
           if-no-files-found: error
           name: Vouy-linux
-          path: Vouy-x86_64.AppImage
+          path: |
+            Vouy-x86_64.AppImage
+            vouy-linux-x86_64.tar.gz
 
   windows:
     if: inputs.platform == 'all' || inputs.platform == 'windows'
@@ -132,6 +138,11 @@ jobs:
           } finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $certPath
           }
+      - name: Build CLI
+        shell: pwsh
+        run: |
+          zig build -Doptimize=ReleaseFast
+          Compress-Archive -Path zig-out\bin\vouy.exe -DestinationPath vouy-windows-x86_64.zip -Force
       - uses: actions/upload-artifact@v4
         with:
           if-no-files-found: error
@@ -139,6 +150,7 @@ jobs:
           path: |
             app/target/release/vouy-app.exe
             app/dist/VouySetup.exe
+            vouy-windows-x86_64.zip
 
   macos:
     if: inputs.platform == 'all' || inputs.platform == 'macos'
@@ -158,9 +170,14 @@ jobs:
         run: |
           set -e
           hdiutil create -quiet -volname "Vouy" -srcfolder app/dist/Vouy.app -ov -format UDZO app/dist/Vouy-macos-arm64.dmg
+      - name: Build CLI
+        run: |
+          zig build -Doptimize=ReleaseFast
+          tar -czf app/dist/vouy-macos-aarch64.tar.gz -C zig-out/bin vouy
       - uses: actions/upload-artifact@v4
         with:
           if-no-files-found: error
           name: Vouy-macos
           path: |
             app/dist/Vouy-macos-arm64.dmg
+            app/dist/vouy-macos-aarch64.tar.gz

@@ -46,21 +46,19 @@ Vouy brings all of it into one fast desktop workspace on **macOS, Windows, and L
 
 ## Download & Install
 
-Grab the latest installer from [GitHub Releases](https://github.com/mohameodo/vouy/releases/latest), or install in one line:
+**Desktop app:** Grab the latest macOS, Windows, or Linux installer from [vo.uy/download](https://vo.uy/download) or [GitHub Releases](https://github.com/mohameodo/vouy/releases/latest).
 
-**macOS & Linux:**
+**Standalone CLI (no desktop app):**
+
+macOS & Linux:
 ```bash
-curl -fsSL https://agents.vo.uy/install | sh
+curl -fsSL https://vo.uy/install | sh
 ```
+*(Pass `-s -- --app` to also install the desktop app.)*
 
-**Windows (PowerShell):**
+Windows (PowerShell):
 ```powershell
-irm https://agents.vo.uy/install.ps1 | iex
-```
-
-**Linux headless server:**
-```bash
-curl -fsSL https://agents.vo.uy/install-server | sh
+irm https://vo.uy/install.ps1 | iex
 ```
 
 ---
