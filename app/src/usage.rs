@@ -39,7 +39,7 @@ pub struct Summary {
 pub fn rate_per_m(provider: &str, model: &str) -> (f64, f64) {
     let p = provider.to_ascii_lowercase();
     let m = model.to_ascii_lowercase();
-    if matches!(p.as_str(), "ollama" | "ollama-local" | "lmstudio" | "lm-studio" | "apple" | "apple-intelligence" | "local")
+    if matches!(p.as_str(), "ollama" | "ollama-local" | "lmstudio" | "lm-studio" | "llama-cpp" | "vllm" | "jan" | "apple" | "apple-intelligence" | "local")
         || p.starts_with("ollama")
         || m.ends_with(":free")
         || m.contains("apple")

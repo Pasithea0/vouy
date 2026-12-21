@@ -831,7 +831,12 @@ pub const Reducer = struct {
         defer parsed.deinit();
         const root = try object(parsed.value);
         if (non_null(root, "error") != null) return error.ProviderError;
-        try self.accept_identity(&self.generation_id, non_null(root, "id"), self.limits.identity_bytes);
+        // A chunk without a choice holds no part of the reply, so its empty id
+        // names none.
+        const holds_choice = if (root.get("choices")) |value| value != .array or value.array.items.len > 0 else true;
+        if (non_null(root, "id")) |id| {
+            if (holds_choice or (try string(id)).len != 0) try self.accept_identity(&self.generation_id, id, self.limits.identity_bytes);
+        }
         // An empty model carries no identity, like an omitted or null model.
         if (non_null(root, "model")) |model| {
             if ((try string(model)).len != 0) try self.accept_identity(&self.response_model, model, configured_provider.max_model_bytes);
@@ -841,8 +846,10 @@ pub const Reducer = struct {
         const choices = choices_value.array.items;
         if (choices.len > 1) return error.InvalidChunk;
         if (choices.len == 0) {
-            if (self.phase != .finished) return error.InvalidChunk;
-            try self.accept_usage(non_null(root, "usage") orelse return error.InvalidChunk, true);
+            // Some servers open with a chunk that holds no choice, such as a
+            // prompt filter's verdict, or send one to keep the line open.
+            const usage = non_null(root, "usage") orelse return .{};
+            try self.accept_usage(usage, self.phase == .finished);
             return .{};
         }
         const choice = try object(choices[0]);
@@ -2757,6 +2764,16 @@ test "chat completions terminal evidence and finish reasons are strict" {
         defer reducer.deinit();
         try std.testing.expectError(error.InconsistentFinishReason, test_finish(&reducer, test_tools_finish));
     }
+}
+
+test "chat completions reads on past a chunk with no choices" {
+    var reducer = try Reducer.init(std.testing.allocator, test_request(), .{});
+    defer reducer.deinit();
+    try test_accept(&reducer, "{\"id\":\"\",\"model\":\"\",\"choices\":[],\"prompt_filter_results\":[{\"prompt_index\":0}]}");
+    try test_accept(&reducer, test_text);
+    try test_accept(&reducer, "{\"choices\":[]}");
+    try test_accept(&reducer, test_stop);
+    try test_accept(&reducer, "[DONE]");
 }
 
 test "chat completions rejects malformed chunks contradictory identities and extra choices" {

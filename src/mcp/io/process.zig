@@ -87,6 +87,28 @@ fn needsWindowsCmdShim(program: []const u8) bool {
     return false;
 }
 
+/// Whether cmd.exe passes every argument on unchanged. With `/s /c` it strips the first and last quote of
+/// the line and runs `&`, `|` and `%NAME%` itself, so a path with spaces or a URL with `&` would break. Such
+/// a command starts without the wrapper: std finds the .cmd by PATHEXT and escapes each argument for it.
+fn plainForCmd(argv: []const []const u8) bool {
+    for (argv) |arg| {
+        if (arg.len == 0) return false;
+        for (arg) |byte| switch (byte) {
+            'a'...'z', 'A'...'Z', '0'...'9', '-', '_', '.', '/', '\\', ':', '@', '+', '~' => {},
+            else => return false,
+        };
+    }
+    return true;
+}
+
+test "cmd.exe wraps an MCP server only when it cannot misread an argument" {
+    try std.testing.expect(plainForCmd(&.{ "npx", "-y", "@scope/server@1.2.3", "C:\\repo" }));
+    try std.testing.expect(!plainForCmd(&.{ "C:\\Program Files\\nodejs\\npx.cmd", "-y", "server" }));
+    try std.testing.expect(!plainForCmd(&.{ "npx", "mcp-remote", "https://example.com/sse?a=1&b=2" }));
+    try std.testing.expect(!plainForCmd(&.{ "npx", "server", "%PATH%" }));
+    try std.testing.expect(!plainForCmd(&.{ "npx", "server", "" }));
+}
+
 fn directSpawn(_: ?*anyopaque, io: std.Io, options: std.process.SpawnOptions) std.process.SpawnError!Spawned {
     var opts = options;
     if (comptime @import("builtin").target.os.tag == .windows) opts.create_no_window = true;
@@ -644,7 +666,7 @@ pub const Process = struct {
         var wrapped_argv: ?[]const []const u8 = null;
         defer if (wrapped_argv) |w| p.gpa.free(w);
         const spawn_argv: []const []const u8 = if (comptime is_windows) blk: {
-            if (p.options.argv.len > 0 and needsWindowsCmdShim(p.options.argv[0])) {
+            if (p.options.argv.len > 0 and needsWindowsCmdShim(p.options.argv[0]) and plainForCmd(p.options.argv)) {
                 const buf = try p.gpa.alloc([]const u8, p.options.argv.len + 4);
                 buf[0] = "cmd.exe";
                 buf[1] = "/d";

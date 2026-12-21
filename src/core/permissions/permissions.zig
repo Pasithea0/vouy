@@ -360,10 +360,7 @@ pub fn unresolvedPathTargetForCallInScope(
     {
         return error.InvalidPath;
     }
-    const resolved = if (std.Io.Dir.path.isAbsolute(raw))
-        try std.Io.Dir.path.resolveAlloc(arena, &.{raw})
-    else
-        try std.Io.Dir.path.resolveAlloc(arena, &.{ scope.primary_directory, raw });
+    const resolved = try pathing.absoluteFrom(arena, scope.primary_directory, raw);
     if (!scope.contains(resolved)) return error.PathOutsideWorkspace;
     return resolved;
 }
@@ -2083,7 +2080,16 @@ fn containsWildcard(pattern: []const u8) bool {
 }
 
 fn isStaticCommand(command: []const u8, allow_wildcards: bool) bool {
+    return isStaticCommandFor(command, allow_wildcards, builtin.target.os.tag == .windows);
+}
+
+fn isStaticCommandFor(command: []const u8, allow_wildcards: bool, powershell: bool) bool {
     if (command.len == 0) return false;
+    // PowerShell also ends a quoted literal at a typographic quote, so what
+    // follows one could be another command.
+    if (powershell) for (command) |char| {
+        if (char >= 0x80) return false;
+    };
     if (firstWordIsAssignment(command)) return false;
 
     var index: usize = 0;
@@ -3082,6 +3088,9 @@ test "static command grammar is an explicit allowlist" {
     }
 
     try std.testing.expect(isStaticCommand("git * --?", true));
+    try std.testing.expect(isStaticCommandFor("git log 'a b'", false, true));
+    try std.testing.expect(isStaticCommandFor("git 'x\u{2019}; rm y; \u{2018}'", false, false));
+    try std.testing.expect(!isStaticCommandFor("git 'x\u{2019}; rm y; \u{2018}'", false, true));
     try std.testing.expect(!isStaticCommand("git * --?", false));
     try std.testing.expect(isStaticCommand("printf '*'", false));
 }

@@ -54,7 +54,7 @@ pub const replaced = [_][]const u8{ "capability_search", "mcp_select_tool", "ski
 
 /// Built-in tools vouy lists in the menu and runs through toolbox instead of
 /// sending them, unless settings say otherwise.
-pub const default_behind = [_][]const u8{ "install_skill", "monitor" };
+pub const default_behind = [_][]const u8{ "install_skill", "monitor", "json_query", "diff_files", "git_history", "folder_tree" };
 
 /// What a search that names no server looks through, as its row says it.
 pub const all_searched = "skills and tools";
@@ -566,7 +566,7 @@ pub const Limits = struct {
 /// The menu's opening, the same in every workspace.
 pub const intro =
     "Skills, MCP servers, and tools you can use through the toolbox tool are listed below; they are not in your tool list.\n" ++
-    "Use toolbox with open to read a skill's instructions, see a tool's arguments, or list an MCP server's tools; with search to find skills and tools by what you need, each tool with its arguments; with run to run a tool by its name with its arguments. To use an MCP server, search it with its name as server, then run what you find. To open a name listed under two headings, add kind.\n" ++
+    "With toolbox, open a name to read a skill or see a tool's arguments, search for what you need, or run a tool. To use an MCP server, search it with its name as server, then run what you find.\n" ++
     "Use named skills and clearly matching skills before substantive work, and read a selected skill completely, including its required references. A listed server is not a reason to use MCP.\n";
 
 const sections = [_]struct { kind: Kind, title: []const u8, noun: []const u8 }{

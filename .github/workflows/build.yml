@@ -51,8 +51,10 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 ./appimagetool $D Vouy-x86_64.AppImage
       - name: Build CLI
         run: |
-          zig build -Doptimize=ReleaseFast
-          tar -czf vouy-linux-x86_64.tar.gz -C zig-out/bin vouy
+          for arch in x86_64 aarch64; do
+            zig build -Dtarget=$arch-linux-musl -Doptimize=ReleaseFast --prefix "cli/$arch"
+            tar -czf "vouy-linux-$arch.tar.gz" -C "cli/$arch/bin" vouy
+          done
       - uses: actions/upload-artifact@v4
         with:
           if-no-files-found: error
@@ -60,6 +62,7 @@ jobs:
           path: |
             Vouy-x86_64.AppImage
             vouy-linux-x86_64.tar.gz
+            vouy-linux-aarch64.tar.gz
 
   windows:
     if: inputs.platform == 'all' || inputs.platform == 'windows'
@@ -172,8 +175,10 @@ jobs:
           hdiutil create -quiet -volname "Vouy" -srcfolder app/dist/Vouy.app -ov -format UDZO app/dist/Vouy-macos-arm64.dmg
       - name: Build CLI
         run: |
-          zig build -Doptimize=ReleaseFast
-          tar -czf app/dist/vouy-macos-aarch64.tar.gz -C zig-out/bin vouy
+          for arch in aarch64 x86_64; do
+            zig build -Dtarget=$arch-macos -Doptimize=ReleaseFast --prefix "cli/$arch"
+            tar -czf "app/dist/vouy-macos-$arch.tar.gz" -C "cli/$arch/bin" vouy
+          done
       - uses: actions/upload-artifact@v4
         with:
           if-no-files-found: error
@@ -181,3 +186,4 @@ jobs:
           path: |
             app/dist/Vouy-macos-arm64.dmg
             app/dist/vouy-macos-aarch64.tar.gz
+            app/dist/vouy-macos-x86_64.tar.gz

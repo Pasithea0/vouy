@@ -1,0 +1,47 @@
+name: Provider or model request
+description: Ask for a model provider, a new model or a local server.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: Issues are public. Do not paste an API key here.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What do you need?
+      options:
+        - A new provider
+        - A new model on a provider Vouy already supports
+        - A local model server
+    validations:
+      required: true
+  - type: input
+    id: name
+    attributes:
+      label: Provider and model name
+      description: Use the exact model ID if you know it.
+    validations:
+      required: true
+  - type: input
+    id: docs
+    attributes:
+      label: Link to the API docs
+      placeholder: https://
+    validations:
+      required: true
+  - type: dropdown
+    id: api
+    attributes:
+      label: API format
+      options:
+        - OpenAI compatible
+        - Anthropic compatible
+        - Its own format
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Anything else
+      description: Sign-in method, tool calling, image input or limits worth knowing.

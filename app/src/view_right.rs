@@ -375,6 +375,9 @@ fn code_text(text: &SharedString, runs: &[TextRun]) -> StyledText {
 
 impl VouyApp {
     pub fn show_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.open_in_studio(std::path::Path::new(&path), cx) {
+            return;
+        }
         let p = path.clone();
         let is_office = crate::office_preview::is_office_file(std::path::Path::new(&p));
         cx.spawn(async move |this, cx| {
@@ -495,15 +498,21 @@ impl VouyApp {
             .unwrap_or_default();
         let task_count = subagents.iter().filter(|c| c.running()).count() + plan.iter().filter(|p| p.status != "completed").count();
 
-        let tab_meta = |tb: RightTab| -> (&'static str, &'static str, Option<usize>) {
-            match tb {
+        let tab_meta = |tb: RightTab| -> (String, &'static str, Option<usize>) {
+            let (label, ic, badge) = match tb {
                 RightTab::Review => ("Review", "tab-review", (file_count > 0).then_some(file_count)),
                 RightTab::Files => ("Files", "tab-files", None),
                 RightTab::Browser => ("Browser", "tab-browser", (self.preview_errors > 0).then_some(self.preview_errors)),
                 RightTab::Simulator => ("iOS", "tab-ios", None),
                 RightTab::Folios => ("Folios", "tab-folios", (!self.folios.is_empty()).then_some(self.folios.len())),
+                RightTab::Memory => ("Memory", "mem-leaf", None),
                 RightTab::Tasks => ("Tasks", "tab-tasks", (task_count > 0).then_some(task_count)),
-            }
+                RightTab::Studio(id) => {
+                    let (name, ic) = self.studio.tab(id);
+                    return (name, ic, None);
+                }
+            };
+            (tr(label), ic, badge)
         };
         let open_tabs = if self.open_tabs.is_empty() { vec![self.right_tab] } else { self.open_tabs.clone() };
         let add_menu_open = self.menu.as_deref() == Some("rt-add");
@@ -513,6 +522,7 @@ impl VouyApp {
         }
         all_tabs.push(RightTab::Folios);
         all_tabs.push(RightTab::Tasks);
+        all_tabs.push(RightTab::Memory);
 
         let header = div()
             .h(px(44.))
@@ -545,7 +555,7 @@ impl VouyApp {
                     .when(active, |d| d.bg(t.selected))
                     .when(!active, |d| d.hover(|s| s.bg(t.hover).text_color(t.text)))
                     .child(icon(ic, 13., if active { t.text } else { t.muted }))
-                    .child(tr(label))
+                    .child(div().max_w(px(if self.right_width < 340. { 60. } else if self.right_width < 400. { 84. } else { 140. })).truncate().child(label))
                     .children(badge.map(|n| div().text_size(px(11.)).text_color(t.muted).child(n.to_string())))
                     .child(
                         div()
@@ -575,12 +585,14 @@ impl VouyApp {
                     .child(
                         icon_button("rt-plus", "plus", 13.5, cx, cx.listener(|this, _, _, cx| {
                             this.menu = if this.menu.as_deref() == Some("rt-add") { None } else { Some("rt-add".into()) };
+                            this.studio_look(cx);
                             cx.notify();
                         }))
                         .size(px(26.))
                         .rounded_full(),
                     )
                     .when(add_menu_open, |d| {
+                        let studio_rows = self.studio_menu(cx);
                         let rows = all_tabs.into_iter().enumerate().map(|(i, tb)| {
                             let (label, ic, _) = tab_meta(tb);
                             let on = self.right_tab == tb;
@@ -598,7 +610,7 @@ impl VouyApp {
                                 .text_size(px(12.5))
                                 .text_color(if on { t.text } else { t.soft })
                                 .child(icon(ic, 13., t.muted))
-                                .child(tr(label))
+                                .child(label)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.menu = None;
                                     this.open_right_tab(tb, cx);
@@ -611,7 +623,9 @@ impl VouyApp {
                                     div()
                                         .id("rt-add-menu")
                                         .mt(px(30.))
-                                        .w(px(176.))
+                                        .w(px(196.))
+                                        .max_h(window.viewport_size().height - px(70.))
+                                        .overflow_y_scroll()
                                         .p(px(5.))
                                         .rounded(px(12.))
                                         .bg(t.menu)
@@ -620,7 +634,8 @@ impl VouyApp {
                                             this.menu = None;
                                             cx.notify();
                                         }))
-                                        .children(rows),
+                                        .children(rows)
+                                        .children(studio_rows),
                                     -4.,
                                 )),
                             )
@@ -657,7 +672,7 @@ impl VouyApp {
                         this.folio_scope.clear();
                         this.refresh_folios();
                     }
-                    RightTab::Tasks => {}
+                    RightTab::Tasks | RightTab::Memory | RightTab::Studio(_) => {}
                 }
                 cx.notify();
             })))
@@ -673,6 +688,8 @@ impl VouyApp {
             RightTab::Simulator => self.render_simulator_tab(window, cx),
             RightTab::Folios => self.render_folios_tab(&cwd, cx),
             RightTab::Tasks => self.render_tasks_tab(subagents, plan, cx),
+            RightTab::Memory => self.render_memory_tab(cx),
+            RightTab::Studio(id) => self.studio.render(id),
         };
 
         div().size_full().flex().flex_col().child(header).child(body)

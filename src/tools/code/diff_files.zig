@@ -143,6 +143,22 @@ fn splitLines(arena: Allocator, text: []const u8) Allocator.Error![]const []cons
     return lines.items;
 }
 
+pub const Counts = struct { added: usize = 0, removed: usize = 0 };
+
+/// How many lines differ between two texts.
+pub fn countChanges(alloc: Allocator, old: []const u8, new: []const u8) Allocator.Error!Counts {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var counts: Counts = .{};
+    for (try diffLines(arena, try splitLines(arena, old), try splitLines(arena, new))) |op| switch (op.kind) {
+        .equal => {},
+        .insert => counts.added += 1,
+        .delete => counts.removed += 1,
+    };
+    return counts;
+}
+
 /// The edit script from `a` to `b`, with every line of both: equal lines,
 /// then deletions before insertions within each change.
 pub fn diffLines(arena: Allocator, a: []const []const u8, b: []const []const u8) Allocator.Error![]Op {

@@ -358,6 +358,17 @@ impl Store {
         Ok(())
     }
 
+    /// Puts a deleted memory back as it was, with its id and dates.
+    pub fn restore_memory(&self, m: &MemoryRow) -> Result<(), String> {
+        lock(&self.conn)
+            .execute(
+                "INSERT OR REPLACE INTO memories(id, scope, project_path, category, content, tags, enabled, created_ms, updated_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![m.id, m.scope, m.project_path, m.category, m.content, m.tags, m.enabled as i64, m.created_ms as i64, m.updated_ms as i64],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn delete_memory(&self, id: i64) -> Result<(), String> {
         lock(&self.conn)
             .execute("DELETE FROM memories WHERE id=?1", params![id])
@@ -437,6 +448,10 @@ pub fn update_memory(id: i64, content: &str, category: Option<&str>, tags: Optio
 
 pub fn set_memory_enabled(id: i64, enabled: bool) -> Result<(), String> {
     store().set_memory_enabled(id, enabled)
+}
+
+pub fn restore_memory(m: &MemoryRow) -> Result<(), String> {
+    store().restore_memory(m)
 }
 
 pub fn delete_memory(id: i64) -> Result<(), String> {

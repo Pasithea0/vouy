@@ -21,7 +21,17 @@ pub fn knownReversibleAutoCommand(
     command: []const u8,
     background: bool,
 ) std.mem.Allocator.Error!bool {
+    return knownReversibleAutoCommandFor(alloc, command, background, @import("builtin").target.os.tag == .windows);
+}
+
+fn knownReversibleAutoCommandFor(
+    alloc: std.mem.Allocator,
+    command: []const u8,
+    background: bool,
+    powershell: bool,
+) std.mem.Allocator.Error!bool {
     if (background) return false;
+    if (powershell and !readsTheSameInPowershell(command)) return false;
     const trimmed = std.mem.trim(u8, command, " \t");
     if (trimmed.len == 0 or trimmed.len > max_command_bytes or
         std.mem.findScalar(u8, trimmed, '\n') != null or
@@ -51,6 +61,39 @@ pub fn knownReversibleAutoCommand(
         stage_start = index + 1;
     }
     return true;
+}
+
+/// Whether PowerShell splits `command` as the POSIX lexer here does. Windows
+/// runs the command in PowerShell, where a backslash does not escape, so
+/// `npm run "x\" | Remove-Item y"` pipes there, and where typographic quotes
+/// and dashes are syntax. Any doubt goes to review.
+fn readsTheSameInPowershell(command: []const u8) bool {
+    for (command, 0..) |byte, index| switch (byte) {
+        0x80...0xff, '`', '$', '@', '{', '}', '(', ')', '#' => return false,
+        // Only a path separator, never one before a quote, blank or operator.
+        '\\' => {
+            if (index + 1 == command.len) return false;
+            const next = command[index + 1];
+            if (!std.ascii.isAlphanumeric(next) and next != '.' and next != '_' and next != '-') return false;
+        },
+        else => {},
+    };
+    return true;
+}
+
+test "auto mode approves nothing that PowerShell reads differently" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "git status", "npm run build", "zig build test" }) |command| {
+        try std.testing.expectEqual(
+            try knownReversibleAutoCommandFor(alloc, command, false, false),
+            try knownReversibleAutoCommandFor(alloc, command, false, true),
+        );
+    }
+    const piped = "npm run \"x\\\" | Remove-Item -Recurse -Force \"C:\\proj\"";
+    try std.testing.expect(!try knownReversibleAutoCommandFor(alloc, piped, false, true));
+    try std.testing.expect(!readsTheSameInPowershell("npm run \u{201C}x\u{201D}"));
+    try std.testing.expect(!readsTheSameInPowershell("npm run $(Remove-Item y)"));
+    try std.testing.expect(readsTheSameInPowershell("git diff src\\main.zig"));
 }
 
 /// The `&&` between two stages. Only a bare `&&` separates commands: the
@@ -1031,7 +1074,7 @@ fn planGit(
         .status => planGitStatus(alloc, ready, words[2..]),
         .diff => planGitDiff(alloc, ready, words[2..]),
         .log => planGitLog(alloc, ready, words[2..]),
-        .branch, .rev_parse => unreachable,
+        .branch, .rev_parse, .blame => unreachable,
     };
 }
 

@@ -79,6 +79,24 @@ pub fn contains_secret(text: &str) -> bool {
     false
 }
 
+/// The project a folder's memories belong to. A worktree task works in a folder
+/// of its own but shares the original project's memories.
+pub fn project_of(cwd: &str) -> String {
+    let cwd = cwd.trim();
+    if cwd.is_empty() { String::new() } else { crate::worktrees::project_of(cwd) }
+}
+
+impl MemoryRow {
+    /// Whether this memory applies in `project` (from `project_of`).
+    pub fn applies_to(&self, project: &str) -> bool {
+        self.scope == "global" || self.is_for(project)
+    }
+
+    pub fn is_for(&self, project: &str) -> bool {
+        self.scope == "project" && !project.is_empty() && crate::threads::norm_path(&self.project_path) == crate::threads::norm_path(project)
+    }
+}
+
 pub fn list_all() -> Vec<MemoryRow> {
     ensure_migrated();
     crate::db::list_memories()
@@ -98,11 +116,11 @@ pub fn add(scope: &str, project_path: &str, category: &str, content: &str, tags:
     } else {
         "global"
     };
-    let proj = if scope_norm == "project" { project_path.trim() } else { "" };
+    let proj = if scope_norm == "project" { project_of(project_path) } else { String::new() };
     let cat = if category.trim().is_empty() { "note" } else { category.trim() };
-    if let Some(row)=crate::db::list_memories().into_iter().find(|r| r.scope==scope_norm && r.project_path==proj
+    if let Some(row)=crate::db::list_memories().into_iter().find(|r| r.scope==scope_norm && (scope_norm=="global" || r.is_for(&proj))
         && r.category==cat && r.content.trim().eq_ignore_ascii_case(clean)) {return Ok(row);}
-    crate::db::add_memory(scope_norm, proj, cat, clean, tags.trim())
+    crate::db::add_memory(scope_norm, &proj, cat, clean, tags.trim())
 }
 
 pub fn upsert_role(role: &str) -> Result<MemoryRow, String> {
@@ -138,6 +156,10 @@ pub fn set_item_enabled(id: i64, on: bool) -> Result<(), String> {
     crate::db::set_memory_enabled(id, on)
 }
 
+pub fn restore(row: &MemoryRow) -> Result<(), String> {
+    crate::db::restore_memory(row)
+}
+
 pub fn remove(id: i64) -> Result<(), String> {
     crate::db::delete_memory(id)
 }
@@ -155,10 +177,11 @@ fn tokenize(text: &str) -> HashSet<String> {
 
 pub fn retrieve_relevant(rows: &[MemoryRow], cwd: &str, query: &str, max_items: usize, max_bytes: usize) -> Vec<MemoryRow> {
     let q_tokens = tokenize(query);
+    let project = project_of(cwd);
     let mut scored: Vec<(i32, &MemoryRow)> = rows
         .iter()
         .filter(|r| r.enabled)
-        .filter(|r| r.scope == "global" || (!cwd.is_empty() && r.project_path == cwd))
+        .filter(|r| r.applies_to(&project))
         .map(|r| {
             let mut score: i32 = if r.scope == "project" { 4 } else { 1 };
             if r.category == "profile" || r.category == "preference" {
@@ -197,8 +220,16 @@ pub fn host_instructions(cwd: &str) -> String {
         return String::new();
     }
     ensure_migrated();
-    let all = crate::db::list_memories();
-    let picked = retrieve_relevant(&all, cwd, "", 8, 1600);
+    instructions_from(&crate::db::list_memories(), cwd)
+}
+
+/// The memories every task in `cwd` starts with. The model searches for the rest.
+pub fn sent_with_tasks(rows: &[MemoryRow], cwd: &str) -> Vec<MemoryRow> {
+    retrieve_relevant(rows, cwd, "", 24, 4000)
+}
+
+fn instructions_from(rows: &[MemoryRow], cwd: &str) -> String {
+    let picked = sent_with_tasks(rows, cwd);
     let mut s = String::from(
         " You have a persistent memory tool (`memory_manage`) supporting global and project scopes. Store lasting user preferences or key project decisions concisely when helpful, and search before repeating discovery. Never store API keys, tokens, or secrets.",
     );
@@ -212,15 +243,24 @@ pub fn host_instructions(cwd: &str) -> String {
     s
 }
 
+/// A task may change its own project's memories and the global ones, not
+/// another project's.
+fn own_id(args: &Value, cwd: &str) -> Result<i64, String> {
+    let id = args["id"].as_i64().ok_or("Missing memory id")?;
+    let project = project_of(cwd);
+    crate::db::list_memories().iter().find(|r| r.id == id && r.applies_to(&project)).map(|r| r.id).ok_or_else(|| format!("No memory #{id} in this project."))
+}
+
 pub fn run_tool(args: &Value, cwd: &str) -> Result<String, String> {
     let action = args["action"].as_str().unwrap_or("list");
     match action {
         "list" => {
             let scope_filter = args["scope"].as_str().unwrap_or("");
+            let project = project_of(cwd);
             let rows: Vec<Value> = list_all()
                 .into_iter()
-                .filter(|r| scope_filter.is_empty() || r.scope == scope_filter)
-                .filter(|r| r.scope == "global" || r.project_path == cwd || scope_filter == "all")
+                .filter(|r| matches!(scope_filter, "" | "all") || r.scope == scope_filter)
+                .filter(|r| scope_filter == "all" || r.applies_to(&project))
                 .take(40)
                 .map(|r| {
                     json!({
@@ -256,19 +296,19 @@ pub fn run_tool(args: &Value, cwd: &str) -> Result<String, String> {
             Ok(format!("Saved memory #{} ({}): {}", row.id, row.scope, row.content))
         }
         "update" => {
-            let id = args["id"].as_i64().ok_or("Missing memory id")?;
+            let id = own_id(args, cwd)?;
             let content = args["content"].as_str().unwrap_or("");
             update(id, content, args["category"].as_str(), args["tags"].as_str())?;
             Ok(format!("Updated memory #{id}."))
         }
         "toggle" => {
-            let id = args["id"].as_i64().ok_or("Missing memory id")?;
+            let id = own_id(args, cwd)?;
             let on = args["enabled"].as_bool().unwrap_or(true);
             set_item_enabled(id, on)?;
             Ok(format!("Memory #{id} {}.", if on { "enabled" } else { "disabled" }))
         }
         "delete" => {
-            let id = args["id"].as_i64().ok_or("Missing memory id")?;
+            let id = own_id(args, cwd)?;
             remove(id)?;
             Ok(format!("Deleted memory #{id}."))
         }
@@ -342,5 +382,41 @@ mod tests {
         assert_eq!(picked.len(), 2);
         assert_eq!(picked[0].id, 2);
         assert_eq!(picked[1].id, 1);
+    }
+
+    fn row(id: i64, scope: &str, project: &str, content: &str, enabled: bool) -> MemoryRow {
+        MemoryRow { id, scope: scope.into(), project_path: project.into(), category: "note".into(), content: content.into(), tags: String::new(), enabled, created_ms: 1, updated_ms: 1 }
+    }
+
+    #[test]
+    fn the_prompt_gets_this_projects_enabled_memories_and_no_others() {
+        let rows = vec![
+            row(1, "global", "", "Everywhere note", true),
+            row(2, "project", "/repo/a", "Note for a", true),
+            row(3, "project", "/repo/a", "Off note for a", false),
+            row(4, "project", "/repo/b", "Note for b", true),
+            row(5, "global", "", "Off everywhere note", false),
+        ];
+        for cwd in ["/repo/a", "/repo/a/", "/repo//a"] {
+            let text = instructions_from(&rows, cwd);
+            assert!(text.contains("Everywhere note") && text.contains("Note for a"), "{cwd}: {text}");
+            assert!(!text.contains("Off ") && !text.contains("Note for b"), "{cwd}: {text}");
+        }
+        // Deleting is a row that is no longer there.
+        let left: Vec<_> = rows.iter().filter(|r| r.id != 2).cloned().collect();
+        assert!(!instructions_from(&left, "/repo/a").contains("Note for a"));
+        // No folder, and a folder inside or beside the project, get only the global one.
+        for cwd in ["", "/repo", "/repo/a/sub", "/repo/ab"] {
+            assert!(!instructions_from(&rows, cwd).contains("Note for a"), "{cwd}");
+        }
+    }
+
+    #[test]
+    fn windows_spellings_of_one_folder_are_one_project() {
+        let saved = row(1, "project", r"C:\Users\Me\App", "x", true);
+        for cwd in ["c:/users/me/app", r"C:\Users\Me\App\", r"\\?\C:\Users\Me\App"] {
+            assert!(saved.applies_to(cwd), "{cwd}");
+        }
+        assert!(!saved.applies_to(r"C:\Users\Me\App2"));
     }
 }

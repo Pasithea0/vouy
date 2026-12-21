@@ -108,6 +108,9 @@ pub const Tool = enum {
     json_query,
     diff_files,
     update_plan,
+    find_symbol,
+    git_history,
+    folder_tree,
 
     pub fn parse(name: []const u8) ?Tool {
         return std.meta.stringToEnum(Tool, name);
@@ -295,11 +298,12 @@ pub fn behindToolbox(settings: Overrides, command_line: []const Override) Behind
     return behind;
 }
 
-test "the defaults offer monitor and install_skill on demand and the rest always" {
+test "the defaults offer the rarer tools on demand and the rest always" {
     const behind = behindToolbox(.{}, &.{});
-    try std.testing.expectEqual(@as(usize, 2), behind.len);
-    try std.testing.expectEqualStrings("monitor", behind.slice()[0]);
-    try std.testing.expectEqualStrings("install_skill", behind.slice()[1]);
+    try std.testing.expectEqual(@as(usize, 6), behind.len);
+    for ([_][]const u8{ "monitor", "install_skill", "json_query", "diff_files", "git_history", "folder_tree" }, behind.slice()) |expected, name| {
+        try std.testing.expectEqualStrings(expected, name);
+    }
     try std.testing.expectEqual(Placement.on_demand, placementOf(.{}, .monitor));
     var always: Overrides = .{};
     always.set(.monitor, .always);
@@ -311,6 +315,10 @@ test "settings move tools either way, and the command line wins over them" {
     settings.set(.web_search, .on_demand);
     settings.set(.monitor, .always);
     settings.set(.install_skill, .always);
+    settings.set(.json_query, .always);
+    settings.set(.diff_files, .always);
+    settings.set(.git_history, .always);
+    settings.set(.folder_tree, .always);
     var behind = behindToolbox(settings, &.{});
     try std.testing.expectEqual(@as(usize, 1), behind.len);
     try std.testing.expectEqualStrings("web_search", behind.slice()[0]);

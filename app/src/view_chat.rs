@@ -17,7 +17,7 @@ pub(crate) struct GlyphCache {
     rows: Vec<(SharedString, f32)>,
 }
 
-fn greeting_type(line: String, color: gpui::Hsla) -> gpui::StyledText {
+pub(crate) fn greeting_type(line: String, color: gpui::Hsla) -> gpui::StyledText {
     let mut runs = Vec::new();
     let mut push = |len:usize, face:&'static str| {
         if len == 0 { return; }
@@ -40,10 +40,10 @@ fn greeting_type(line: String, color: gpui::Hsla) -> gpui::StyledText {
         for word in line.split_whitespace() {
             let key = word.trim_end_matches([',','?']);
             let (split, first, last) = match key {
-                "next" | "make" => (2, "Lobster", "Syne"),
+                "next" | "make" | "look" => (2, "Lobster", "Syne"),
                 "build" | "design" | "ship" => (1, "Syne", "Lobster"),
                 "explore" | "start" | "closer" => (2, "Syne", "Lobster"),
-                "Back" | "mind" => (1, "Instrument Serif", "Lobster"),
+                "Back" | "mind" | "model" => (1, "Instrument Serif", "Lobster"),
                 _ => continue,
             };
             let start = line.find(word).unwrap();
@@ -56,6 +56,26 @@ fn greeting_type(line: String, color: gpui::Hsla) -> gpui::StyledText {
     }
     push(line.len()-offset, "Geist");
     gpui::StyledText::new(line).with_runs(runs)
+}
+
+fn idea_icon(label: &str) -> &'static str {
+    let l = label.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| l.contains(w));
+    if has(&["test", "check", "regression", "evidence"]) {
+        "check-circle"
+    } else if has(&["screen", "window", "layout", "polish", "accessib", "tap"]) {
+        "s-appearance"
+    } else if has(&["release", "deploy", "commit", "ios"]) {
+        "branch"
+    } else if has(&["readme", "explain", "map", "note"]) {
+        "book"
+    } else if has(&["error", "offline", "fix", "bug"]) {
+        "alert"
+    } else if has(&["delay", "expensive", "cost", "idle", "smooth"]) {
+        "usage"
+    } else {
+        "search"
+    }
 }
 
 fn smooth(v: f32) -> f32 {
@@ -400,7 +420,7 @@ impl VouyApp {
             .flex()
             .flex_col()
             .id(group.clone())
-            .child(markdown::render_reply(text, &t, 14., std::path::Path::new(&self.cwd)))
+            .child(markdown::render_reply(text, &t, 14., std::path::Path::new(&self.active_cwd())))
             .when(show_followups, |d| {
                 d.child(div().pt(px(10.)).flex().flex_wrap().gap(px(6.)).children(followups.into_iter().enumerate().map(|(i, f)| {
                     let send = f.clone();
@@ -828,12 +848,12 @@ impl VouyApp {
                     match &s.items[i] {
                         Item::User { text, .. } => {
                             *last_user = Some(text.clone());
-                            ("user", self.render_user(i, text, cx))
+                            ("user", self.find_mark(i, self.render_user(i, text, cx), cx))
                         }
                         Item::Agent { text, .. } => {
                             let next_user = blocks.get(bi + 1).is_none_or(|nb| matches!(nb, Block::One(j) if matches!(s.items[*j], Item::User { .. })));
                             let end = next_user && !(running && bi + 1 == blocks.len());
-                            ("agent", self.render_agent(i, text, end, last_user.clone().filter(|_| bi + 1 == blocks.len()), cx))
+                            ("agent", self.find_mark(i, self.render_agent(i, text, end, last_user.clone().filter(|_| bi + 1 == blocks.len()), cx), cx))
                         }
                         Item::Thought { text, done, secs, .. } => ("tool", self.render_thought(&s.id, i, text, *done, *secs, cx)),
                         Item::Tool(c) => ("tool", self.render_tool(c, cx)),
@@ -892,6 +912,8 @@ impl VouyApp {
             blocks.push(Block::One(i));
         }
         let mut durations = std::collections::HashMap::new();
+        // Turns by the block that follows them, for the undo row.
+        let mut turn_ends: std::collections::HashMap<usize, usize> = Default::default();
         let mut groups: std::collections::HashMap<usize, (usize, usize, u64, usize)> = Default::default();
         {
             let mut seg_start: Option<usize> = None;
@@ -906,6 +928,7 @@ impl VouyApp {
                 if bi == n || is_user {
                     if let Some(st) = seg_start {
                         let live = running && bi == n;
+                        if !live { turn_ends.insert(bi, ord); }
                         let last_agent = (st..bi).rev().find(|k| matches!(&blocks[*k], Block::One(j) if matches!(s.items[*j], Item::Agent { .. })));
                         if !live && let Some(last) = last_agent {
                             let duration = s.turn_secs.get(&user_idx).copied().or_else(|| {
@@ -978,7 +1001,13 @@ impl VouyApp {
                 Block::Explore(v) | Block::Runs(v) => v.first().copied().unwrap_or(0),
             }
         };
-        while bi < blocks.len() {
+        while bi <= blocks.len() {
+            if let Some(row) = turn_ends.remove(&bi).and_then(|ord| self.render_undo(&s.id, ord, cx)) {
+                out.push(div().pt(px(6.)).child(row).into_any_element());
+            }
+            if bi == blocks.len() {
+                break;
+            }
             if let Some(&(st, end, secs, turn_user_idx)) = groups.get(&bi) {
                 let key = format!("wk-{}-{turn_user_idx}", s.id);
                 let open = self.open_tools.contains(&key);
@@ -1094,7 +1123,7 @@ impl VouyApp {
                             } else {
                                 tr("Vouy is cooking...")
                             };
-                            d.child(div().pt(px(12.)).child(crate::ui::working_indicator("work-live", status, cx)))
+                            d.child(div().pt(px(8.)).ml(px(-7.)).flex().items_center().gap(px(5.)).child(crate::sprite::sprite("work-vouy", "vouy-work", 46.)).child(shimmer("work-live", status, 13., cx)))
                         })
                         .when_some(s.recovery.clone().filter(|_| running), |d, msg| d.child(crate::ui::appear("recovery", div().pt(px(8.)).flex().items_center().gap(px(8.)).child(icon("alert", 13., t.danger)).child(div().text_size(px(12.5)).text_color(t.danger).child(msg)).child(div().text_size(px(12.5)).text_color(t.faint).child(tr("Press stop to cancel"))), 4.)))
                         .children(perm.map(|p| div().pt(px(16.)).child(p))),
@@ -1274,7 +1303,7 @@ impl VouyApp {
                         }),
                     )
             });
-            let below = self.is_empty_thread() && !self.crew.open && !self.glide.open && !self.settings_open && !crate::theme::show_task_title();
+            let below = self.crew.open || self.is_empty_thread() && !self.glide.open && !self.settings_open && !crate::theme::show_task_title();
             let panel = div()
                 .w(px(256.))
                 .flex()
@@ -1562,8 +1591,7 @@ impl VouyApp {
             .child(hint)
     }
 
-    fn handle_composer_popup_key(&mut self, ev: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let key = ev.keystroke.key.as_str();
+    fn handle_composer_popup_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !matches!(key, "up" | "down" | "left" | "right" | "enter" | "tab" | "escape") {
             return false;
         }
@@ -2491,8 +2519,14 @@ impl VouyApp {
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
                         window.focus(&this.input.focus_handle(cx), cx);
                     }))
+                    .key_context("Picker")
+                    .on_action(cx.listener(|this, _: &crate::ui::text_input::PickUp, window, cx| if !this.handle_composer_popup_key("up", window, cx) { cx.propagate() }))
+                    .on_action(cx.listener(|this, _: &crate::ui::text_input::PickDown, window, cx| if !this.handle_composer_popup_key("down", window, cx) { cx.propagate() }))
+                    .on_action(cx.listener(|this, _: &crate::ui::text_input::PickLeft, window, cx| if !this.handle_composer_popup_key("left", window, cx) { cx.propagate() }))
+                    .on_action(cx.listener(|this, _: &crate::ui::text_input::PickRight, window, cx| if !this.handle_composer_popup_key("right", window, cx) { cx.propagate() }))
+                    .on_action(cx.listener(|this, _: &crate::ui::text_input::PickEnter, window, cx| if !this.handle_composer_popup_key("enter", window, cx) { cx.propagate() }))
                     .capture_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
-                        if this.handle_composer_popup_key(ev, window, cx) {
+                        if this.handle_composer_popup_key(&ev.keystroke.key, window, cx) || this.focus_undo(ev, window, cx) {
                             cx.stop_propagation();
                         }
                     }))
@@ -2581,16 +2615,19 @@ impl VouyApp {
             .when(self.is_empty_thread(), |d| {
                 let open_inst = self.menu.as_deref() == Some("instance");
                 let active_inst = crate::remote_server::active_instance();
-                let inst_label = active_inst.as_ref().map(|i| i.name.clone()).unwrap_or_else(|| tr("Local"));
+                let in_worktree = active_inst.is_none() && self.worktree.on(&self.cwd);
+                let inst_label = active_inst.as_ref().map(|i| i.name.clone()).unwrap_or_else(|| tr(if in_worktree { "New worktree" } else { "Local" }));
                 let inst_menu = if open_inst {
                     let mut items: Vec<AnyElement> = vec![
-                        menu_item("inst-local", tr("Local"), active_inst.is_none(), cx)
+                        menu_item("inst-local", tr("Local"), active_inst.is_none() && !in_worktree, cx)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let _ = crate::remote_server::set_active_instance(None);
+                                this.worktree.picked = false;
                                 this.menu = None;
                                 cx.notify();
                             }))
                             .into_any_element(),
+                        self.worktree_menu_item(cx),
                     ];
                     for inst in crate::remote_server::instances() {
                         let id = inst.id.clone();
@@ -2599,6 +2636,7 @@ impl VouyApp {
                             menu_item(SharedString::from(format!("inst-{}", inst.id)), inst.name.clone(), on, cx)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let _ = crate::remote_server::set_active_instance(Some(&id));
+                                    this.worktree.picked = false;
                                     this.menu = None;
                                     cx.notify();
                                 }))
@@ -2637,13 +2675,14 @@ impl VouyApp {
                                         .children(inst_menu),
                                 ),
                         )
+                        .children(self.worktree_hint(cx))
                         .child(spacer())
                         .children(self.branch_chip(cx)),
                 )
             })
     }
 
-    fn render_dither_backdrop(&mut self, width:f32, height:f32, radii:(gpui::Pixels,gpui::Pixels), cx: &Context<Self>) -> AnyElement {
+    pub(crate) fn render_dither_backdrop(&mut self, width:f32, height:f32, radii:(gpui::Pixels,gpui::Pixels), cx: &Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let dark = t.canvas.l < 0.5;
         let origin=self.sky_origin.clone();
@@ -2763,16 +2802,30 @@ impl VouyApp {
                         .flex_col()
                         .items_center()
                         .gap(px(10.))
-                        .child(div().text_center().text_size(px(36.)).line_height(px(48.)).child(greeting_type(tr("What shall we make?"), t.text)))
-                        .child(div().max_w(px(340.)).text_center().text_size(px(14.)).line_height(px(21.)).text_color(t.muted)
-                            .child(tr("Open a folder to work on something you love, or start fresh with a new project.")))
+                        .when(!short, |d| d.child(crate::sprite::sprite("home-vouy", "vouy-wave", 250.).once_then("vouy-idle")))
+                        .child(div().text_center().text_size(px(44.)).line_height(px(56.)).child(greeting_type(tr("What shall we make?"), t.text)))
                         .child(
-                            div()
-                                .pt(px(14.))
-                                .flex()
-                                .gap(px(8.))
-                                .child(crate::ui::button("np-open", tr("Open project"), false, cx).on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))))
-                                .child(crate::ui::button("np-new", tr("New project"), true, cx).on_click(cx.listener(|this, _, _, cx| this.create_project(cx)))),
+                            div().pt(px(18.)).w_full().flex().gap(px(10.)).children([
+                                ("np-open", "folder-open", "Open project", "Work on code you have"),
+                                ("np-new", "folder-add", "New project", "Start from an empty folder"),
+                            ].map(|(id, glyph, title, sub)| {
+                                div()
+                                    .id(id)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p(px(16.))
+                                    .flex()
+                                    .flex_col()
+                                    .rounded(px(20.))
+                                    .bg(t.composer)
+                                    .shadow_lg()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.menu))
+                                    .child(icon(glyph, 24., t.text))
+                                    .child(div().pt(px(14.)).truncate().text_size(px(14.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text).child(tr(title)))
+                                    .child(div().pt(px(2.)).truncate().text_size(px(12.5)).text_color(t.muted).child(tr(sub)))
+                                    .on_click(cx.listener(move |this, _, _, cx| if id == "np-open" { this.pick_folder(cx) } else { this.create_project(cx) }))
+                            })),
                         ),
                 )
             })
@@ -2812,7 +2865,7 @@ impl VouyApp {
                 let suggestions = self.project_suggestions();
                 let hero_color = if t.canvas.l < 0.5 { gpui::white() } else { gpui::black() };
                 let size = if short || available < 500. { 29. } else if line.chars().count() > 29 { 33. } else { 38. };
-                let hero = div().max_w(gpui::relative(1.)).text_center().text_size(px(size)).line_height(px(size + 12.))
+                let hero = div().flex_1().min_w_0().pb(px(if short {0.} else {10.})).when(short, |d| d.text_center()).text_size(px(size)).line_height(px(size + 12.))
                     .child(greeting_type(line.clone(), hero_color));
                 div()
                     .w_full()
@@ -2821,7 +2874,11 @@ impl VouyApp {
                     .flex()
                     .flex_col()
                     .gap(px(if short {7.} else {13.}))
-                    .when(show_title, |d| d.child(hero))
+                    // Vouy sits on the edge of the message box, beside the question.
+                    .child(div().flex().items_end().px(px(if short {0.} else {12.})).gap(px(12.))
+                        .when(show_title, |d| d.child(hero))
+                        .when(!show_title, |d| d.child(spacer()))
+                        .when(!short, |d| d.child(crate::sprite::sprite("home-vouy", "vouy-wave", 150.).once_then("vouy-idle").mb(px(-38.)))))
                     .child(self.render_composer(cx))
                     .when(!suggestions.is_empty(), |d| {
                         d.child(div().flex().flex_col().gap(px(2.)).px(px(4.))
@@ -2840,6 +2897,7 @@ impl VouyApp {
                                 .text_color(t.muted)
                                 .hover(|st| st.bg(t.hover).text_color(t.text))
                                 .flex().items_center().gap(px(12.))
+                                .child(icon(idea_icon(&s),16.,t.soft))
                                 .child(div().flex_1().min_w_0().truncate().child(s))
                                 .child(icon("suggest-up",14.,t.faint))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2861,9 +2919,24 @@ impl Render for VouyApp {
             self.finish_dictation(false, cx);
         }
         self.pixel_active = window.is_window_active() && !cx.reduce_motion() && !crate::config::reduced_motion_enabled()
-            && self.onboarding.is_none() && !self.settings_open && !self.attention_open && !self.tides.open && !self.crew.open && !self.glide.open
-            && self.menu.is_none() && self.media_viewer.is_none() && self.is_empty_thread() && crate::theme::dither_backdrop() && crate::theme::idle_pixel();
-        if self.pixel_active { window.request_animation_frame(); }
+            && (self.onboarding.is_some()
+                || (!self.settings_open && !self.attention_open && !self.tides.open && !self.crew.open && !self.glide.open
+                    && self.menu.is_none() && self.media_viewer.is_none() && crate::theme::dither_backdrop() && crate::theme::idle_pixel()
+                    // In a chat the sky moves only while Vouy works, so an idle chat costs nothing.
+                    && (self.is_empty_thread() || self.session().is_some_and(|s| s.running))));
+        if !self.pixel_active {
+            self.sky_tick = None;
+        } else if self.sky_tick.is_none() {
+            let touched = self.sky_hover.is_some_and(|p| p.2.elapsed().as_secs_f32() < 0.7) || self.sky_wave.is_some_and(|p| p.2.elapsed().as_secs_f32() < 1.2);
+            let gap = std::time::Duration::from_millis(if touched { 50 } else { 90 });
+            self.sky_tick = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(gap).await;
+                let _ = this.update(cx, |app, cx| {
+                    app.sky_tick = None;
+                    cx.notify();
+                });
+            }));
+        }
         let preview_visible = self.onboarding.is_none()
             && !self.settings_open
             && !self.attention_open
@@ -2874,14 +2947,18 @@ impl Render for VouyApp {
             && !self.tides.open
             && !self.crew.open
             && !self.glide.open
-            && self.media_viewer.is_none();
+            && self.media_viewer.is_none()
+            && !self.extras.covers();
         if !preview_visible {
             self.sync_preview(window, None, false);
         }
         if self.onboarding.is_some() {
-            return self.render_onboarding(cx).into_any_element();
+            return self.render_onboarding(window, cx).into_any_element();
         }
         let secondary_input_active = self.searching
+            || self.extras.focused(window, cx)
+            || self.memory_ui.focused(window, cx)
+            || (self.right_panel && self.studio.focused(window, cx))
             || self.renaming.is_some()
             || (self.session().is_some_and(|s| s.permission.is_some())
                 && self.answer_input.focus_handle(cx).is_focused(window))
@@ -2889,6 +2966,14 @@ impl Render for VouyApp {
                 && (self.file_search.focus_handle(cx).is_focused(window)
                     || self.preview_url.focus_handle(cx).is_focused(window)
                     || self.folio_edit_input.focus_handle(cx).is_focused(window)));
+        // A page that hides the composer also hides what had the keyboard, and
+        // with it every shortcut.
+        let page = self.settings_open || self.attention_open || self.tides.open || self.crew.open || self.glide.open;
+        if page && !self.extras.covers() && (self.input.focus_handle(cx).is_focused(window) || self.extras.had_focus(window, cx)) {
+            window.focus(&self.root_focus, cx);
+        } else if !page && self.root_focus.is_focused(window) {
+            self.pending_composer_focus = true;
+        }
         if self.pending_composer_focus
             && !self.settings_open
             && !self.attention_open
@@ -2915,7 +3000,7 @@ impl Render for VouyApp {
         } else if self.tides.open {
             self.render_tides(cx)
         } else if self.crew.open {
-            self.render_crew(cx)
+            self.render_crew(f32::from(window.viewport_size().width) - width.unwrap_or_default() - right_width.unwrap_or_default(), f32::from(window.viewport_size().height) - 52., window, cx)
         } else if self.glide.open {
             self.render_glide(cx)
         } else if empty {
@@ -2933,7 +3018,7 @@ impl Render for VouyApp {
             let fade = |angle| gpui::linear_gradient(angle, gpui::linear_color_stop(t.canvas, 0.), gpui::linear_color_stop(clear, 1.));
             div().relative().flex_1().min_h_0().flex().flex_col()
                 .child(self.render_transcript(cx))
-                .child(div().absolute().top_0().left_0().right_0().h(px(22.)).bg(fade(180.)))
+                .when(!crate::theme::dither_backdrop(), |d| d.child(div().absolute().top_0().left_0().right_0().h(px(22.)).bg(fade(180.))))
                 .child(div().absolute().bottom_0().left_0().right_0().h(px(32.)).bg(fade(0.)))
                 .when(above_latest(self.scroll.max_offset().y, self.scroll.offset().y), |d| {
                     d.child(div().absolute().bottom(px(2.)).left_0().right_0().flex().justify_center()
@@ -2989,6 +3074,7 @@ impl Render for VouyApp {
             window.set_client_corner_radii(gpui::Corners::all(outer));
         }
         div()
+            .track_focus(&self.root_focus)
             .size_full()
             .flex()
             .when(round_window, |d| d.rounded(outer).overflow_hidden())
@@ -3016,6 +3102,7 @@ impl Render for VouyApp {
                     cx.notify();
                 }))
             })
+            .map(|d| self.extras_actions(d, cx))
             .on_action(cx.listener(|this, _: &NewThread, _, cx| this.new_thread(cx)))
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go_back(cx)))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_forward(cx)))
@@ -3063,10 +3150,17 @@ impl Render for VouyApp {
                         d.child(gpui::img(path).absolute().top_0().left_0().size_full().object_fit(gpui::ObjectFit::Cover).when(framed, |img| img.rounded_l(left).rounded_r(right)))
                             .child(div().absolute().top_0().left_0().size_full().bg(veil).when(framed, |d| d.rounded_l(left).rounded_r(right)))
                     })
-                    .when(empty && !self.settings_open && !self.attention_open && !self.tides.open && !self.crew.open && !self.glide.open && crate::theme::dither_backdrop(), |d| {
-                        d.child(self.render_dither_backdrop(win_w - width.unwrap_or_default() - right_width.unwrap_or_default(), window.viewport_size().height.into(), (left,right), cx))
+                    .when(!self.settings_open && !self.attention_open && !self.tides.open && !self.glide.open && crate::theme::dither_backdrop(), |d| {
+                        let sky = self.render_dither_backdrop(win_w - width.unwrap_or_default() - right_width.unwrap_or_default(), window.viewport_size().height.into(), (left,right), cx);
+                        if empty && !self.crew.open {
+                            return d.child(sky);
+                        }
+                        // Quieter behind a conversation, and gone where the text is densest.
+                        let veil = gpui::linear_gradient(180., gpui::linear_color_stop(t.canvas.opacity(if self.crew.open { 0.30 } else { 0.52 }), 0.), gpui::linear_color_stop(t.canvas.opacity(0.97), 0.62));
+                        d.child(sky).child(div().absolute().top_0().left_0().size_full().bg(veil).when(framed, |d| d.rounded_l(left).rounded_r(right)))
                     })
                     .child(self.render_topbar(cx))
+                    .children(self.render_find(cx))
                     .child(main)
                     .when(!empty && !self.settings_open && !self.attention_open && !self.tides.open && !self.crew.open && !self.glide.open, |d| {
                         d.child(
@@ -3121,6 +3215,7 @@ impl Render for VouyApp {
             .children(right_sidebar)
             .children(self.shortcuts_open.then(|| self.render_shortcuts(cx)))
             .when(!cfg!(target_os = "macos") && self.media_viewer.is_none(), |d| d.child(div().absolute().top(px(13.)).right(px(12.)).child(self.window_controls(window, cx))))
+            .children(self.render_extras(cx))
             .children(media_viewer)
             .into_any_element()
     }

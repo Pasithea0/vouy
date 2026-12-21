@@ -437,7 +437,10 @@ fn formatReadOutput(
     if (records.len > 0) {
         writeRecords(&out.writer, records) catch return error.OutOfMemory;
     } else if (scan.total_lines > 0 and input.start_line > scan.total_lines) {
-        fmt_rt.print(&out.writer, "... [start_line {d} is beyond end of file; total lines {d}]\n", .{ input.start_line, scan.total_lines }) catch return error.OutOfMemory;
+        if (snapshot_covers_full_file)
+            fmt_rt.print(&out.writer, "... [start_line {d} is beyond end of file; total lines {d}]\n", .{ input.start_line, scan.total_lines }) catch return error.OutOfMemory
+        else
+            fmt_rt.print(&out.writer, "... [read_file reads only the first {d} MiB of this file, up to line {d}; for line {d}, use shell, such as sed -n]\n", .{ max_snapshot_file_bytes / (1024 * 1024), scan.total_lines, input.start_line }) catch return error.OutOfMemory;
     }
 
     const include_sentinel = !modelViewCoversFullFile(input, scan, records.len) or !snapshot_covers_full_file;
@@ -1154,6 +1157,14 @@ test "read_file reports capped snapshots for oversized text files" {
 
     try std.testing.expectEqual(.success, result.status);
     try std.testing.expect(std.mem.find(u8, result.body, "file snapshot was capped before EOF") != null);
+
+    // Past the cap, the answer is not that the file ends there.
+    const later_args = try std.testing.allocator.print("{{\"path\":\"{s}\",\"start_line\":5}}", .{path});
+    defer std.testing.allocator.free(later_args);
+    const later = try dispatchReadFile(std.testing.allocator, later_args);
+    defer later.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, later.body, "reads only the first 10 MiB") != null);
+    try std.testing.expect(std.mem.find(u8, later.body, "beyond end of file") == null);
 }
 
 test "read_file sparse oversized files use active byte cap" {

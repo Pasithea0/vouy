@@ -22,6 +22,9 @@ pub enum RightTab {
     Simulator,
     Folios,
     Tasks,
+    Memory,
+    /// A project file open in its own page.
+    Studio(u32),
 }
 
 #[derive(Clone)]
@@ -116,6 +119,7 @@ pub struct VouyApp {
     pub expanded_dirs: HashSet<String>,
     pub dir_cache: HashMap<String, Vec<(String, bool)>>,
     pub viewing_file: Option<(String, String)>,
+    pub(crate) studio: crate::studio::Studio,
     pub(crate) viewing_office: Option<crate::office_preview::OfficeDoc>,
     pub preview_id: Option<i64>,
     pub preview_url: Entity<TextInput>,
@@ -177,6 +181,8 @@ pub struct VouyApp {
     pub attachments: Vec<String>,
     pub media_viewer: Option<crate::media_viewer::MediaViewer>,
     pub media_focus: gpui::FocusHandle,
+    /// Holds the keyboard on pages without a composer, so shortcuts still work there.
+    pub(crate) root_focus: gpui::FocusHandle,
     recent: Vec<String>,
     pub sidebar_anim: Option<(Instant, bool)>,
     pub hover_model: Option<String>,
@@ -196,13 +202,19 @@ pub struct VouyApp {
     pub mention_files: Option<(String, std::sync::Arc<Vec<String>>)>,
     pub onboarding: Option<usize>,
     pub onboarding_at: Instant,
-    restoring: bool,
+    /// Next redraw of the moving sky.
+    pub sky_tick: Option<gpui::Task<()>>,
+    pub(crate) restoring: bool,
     composer_chrome: ComposerChrome,
-    drafts: HashMap<String, String>,
+    pub(crate) drafts: HashMap<String, String>,
     draft_writer: std::sync::mpsc::Sender<(String, String)>,
-    inputs: HashMap<String, String>,
+    pub(crate) inputs: HashMap<String, String>,
     tx: mpsc::UnboundedSender<(u64, Incoming)>,
-    owners: HashMap<u64, String>,
+    pub(crate) owners: HashMap<u64, String>,
+    pub(crate) worktree: crate::view_worktrees::WorktreeUi,
+    pub(crate) memory_ui: crate::view_memory::MemoryUi,
+    pub(crate) extras: crate::extras::Extras,
+    pub(crate) undo: crate::view_checkpoints::Undo,
     starting: Option<Arc<String>>,
     pub(crate) needs_provider: bool,
     _subs: Vec<Subscription>,
@@ -386,6 +398,10 @@ impl VouyApp {
         prefs_subs.extend(crew_subs);
         let (glide, glide_subs) = crate::view_glide::GlideState::new(cx);
         prefs_subs.extend(glide_subs);
+        let (memory_ui, memory_subs) = crate::view_memory::MemoryUi::new(cx);
+        prefs_subs.extend(memory_subs);
+        let (extras, extras_subs) = crate::extras::Extras::new(cx);
+        prefs_subs.extend(extras_subs);
         let (tx, mut rx) = mpsc::unbounded::<(u64, Incoming)>();
         cx.spawn(async move |this, cx| {
             while let Some((key, msg)) = rx.next().await {
@@ -478,6 +494,7 @@ impl VouyApp {
             expanded_dirs: HashSet::new(),
             dir_cache: HashMap::new(),
             viewing_file: None,
+            studio: Default::default(),
             viewing_office: None,
             preview_id: None,
             preview_url,
@@ -513,6 +530,7 @@ impl VouyApp {
             open_tools: HashSet::new(),
             media_viewer: None,
             media_focus: cx.focus_handle(),
+            root_focus: cx.focus_handle(),
             update: Default::default(),
             nav_back: vec![],
             nav_fwd: vec![],
@@ -559,6 +577,7 @@ impl VouyApp {
             unseen: Default::default(),
             mention_files: None,
             onboarding_at: Instant::now(),
+            sky_tick: None,
             restoring: false,
             composer_chrome: ComposerChrome::default(),
             drafts: HashMap::new(),
@@ -567,6 +586,10 @@ impl VouyApp {
             onboarding: (!crate::config::onboarded()).then_some(0),
             tx,
             owners: HashMap::new(),
+            worktree: Default::default(),
+            memory_ui,
+            extras,
+            undo: Default::default(),
             starting: None,
             needs_provider: false,
             _subs: {
@@ -663,10 +686,14 @@ impl VouyApp {
     }
 
     fn spawn_engine(&self, cx: &mut Context<Self>) -> gpui::Task<Result<Arc<Engine>, String>> {
+        self.spawn_engine_in(self.cwd.clone(), cx)
+    }
+
+    pub(crate) fn spawn_engine_in(&self, cwd: String, cx: &mut Context<Self>) -> gpui::Task<Result<Arc<Engine>, String>> {
         let tx = self.tx.clone();
         cx.background_executor().spawn(async move {
             let engine = Engine::spawn(tx)?;
-            engine.initialize().await?;
+            engine.initialize(&cwd).await?;
             Ok(engine)
         })
     }
@@ -986,7 +1013,7 @@ impl VouyApp {
         self.tides.open = false;
         self.crew.open = false;
         self.glide.open = false;
-        self.cwd = t.workspace.clone();
+        self.cwd = crate::worktrees::project_of(&t.workspace);
         self.active = Some(t.id.clone());
         self.scroll = ScrollHandle::new();
         self.smooth_scroll = crate::ui::smooth_scroll::SmoothScroll::new(self.scroll.clone());
@@ -1004,7 +1031,7 @@ impl VouyApp {
         }
         self.refresh_git(cx);
         let startup = self.spawn_engine(cx);
-        let (id, cwd, title) = (t.id.clone(), t.workspace.clone(), t.title.clone());
+        let (id, cwd, title) = (t.id.clone(), crate::worktrees::live_cwd(&t.workspace), t.title.clone());
         cx.spawn(async move |this, cx| {
             let result = startup.await;
             let Ok(Some(engine)) = this.update(cx, |app, cx| {
@@ -1023,6 +1050,7 @@ impl VouyApp {
                 app.owners.insert(engine.key, id.clone());
                 app.sessions.insert(id.clone(), Session::new(id.clone(), cwd.clone(), Some(title), engine.clone()));
                 app.touch(&id);
+                app.refresh_git(cx);
                 cx.notify();
                 Some(engine)
             }) else { return };
@@ -1048,6 +1076,7 @@ impl VouyApp {
                         }
                     }
                 }
+                app.checkpoint_load(&id, cx);
                 if app.active.as_ref() == Some(&id) {
                     app.scroll.scroll_to_bottom();
                 }
@@ -1080,6 +1109,12 @@ impl VouyApp {
             return;
         };
         if !text.is_empty() && self.typed_setting(&text, cx) {
+            return;
+        }
+        if self.send_to_worktree(&id, &text, cx) {
+            return;
+        }
+        if self.send_with_new_memory(&id, &text, cx) {
             return;
         }
         // The engine behind this task exited. Start a fresh one and keep the
@@ -1221,7 +1256,8 @@ impl VouyApp {
                 thread.title.clone_from(&title);
             }
         }
-        if was_draft {
+        // A worktree task leaves the project's own draft in place.
+        if was_draft && crate::worktrees::at(&cwd).is_none() {
             self.start_draft(cx);
         }
         self.touch(&touch_id);
@@ -1239,8 +1275,14 @@ impl VouyApp {
 
     fn start_turn(&mut self, sid: String, prompt: serde_json::Value, cx: &mut Context<Self>) {
         let Some(engine) = self.sessions.get(&sid).map(|s| s.engine.clone()) else { return };
+        let saved = self.checkpoint_begin(&sid, &prompt, cx);
         cx.spawn(async move |this, cx| {
-            let res = engine.request("session/prompt", json!({"sessionId": sid, "prompt": prompt.clone()})).await;
+            saved.await;
+            let noted = this.update(cx, |app, _| (!app.checkpoint_stopped(&sid)).then(|| app.checkpoint_prompt(&sid, &prompt))).ok().flatten();
+            let res = match noted {
+                Some(noted) => engine.request("session/prompt", json!({"sessionId": sid, "prompt": noted})).await,
+                None => Ok(json!({"stopReason": "cancelled"})),
+            };
             let _ = this.update(cx, |app, cx| {
                 // The task may have been reloaded on another engine meanwhile.
                 if !app.sessions.get(&sid).is_some_and(|s| s.engine.key == engine.key) {
@@ -1251,6 +1293,8 @@ impl VouyApp {
                 {
                     return;
                 }
+                app.checkpoint_heard(&sid, res.is_ok());
+                app.checkpoint_end(&sid, cx);
                 if let Some(s) = app.sessions.get_mut(&sid) {
                     s.running = false;
                     s.recovery = None;
@@ -1382,6 +1426,7 @@ impl VouyApp {
                     s.config = list.iter().map(ConfigOption::parse).collect();
                 }
                 if let Err(error) = switched {
+                    app.checkpoint_end(&sid, cx);
                     if let Some(s) = app.sessions.get_mut(&sid) {
                         s.running = false;
                         s.items.push(Item::Error(error));
@@ -1653,7 +1698,7 @@ impl VouyApp {
     pub fn open_link(&mut self, url: String, cx: &mut Context<Self>) {
         if let Some(rel) = url.strip_prefix("vouy-file:") {
             let p = std::path::Path::new(rel);
-            let full = if p.is_absolute() { p.to_path_buf() } else { std::path::Path::new(&self.cwd).join(p) };
+            let full = if p.is_absolute() { p.to_path_buf() } else { std::path::Path::new(&self.active_cwd()).join(p) };
             if full.is_file() && let Some(kind) = crate::media_viewer::kind_of(&full) {
                 self.open_media(vec![crate::media_viewer::Attachment { path: full, kind }], 0, cx);
                 return;
@@ -1894,6 +1939,9 @@ impl VouyApp {
     }
 
     pub fn close_right_tab(&mut self, tab: RightTab, cx: &mut Context<Self>) {
+        if !self.studio_close(tab, cx) {
+            return;
+        }
         if self.open_tabs.len() <= 1 {
             self.toggle_right_panel(cx);
             return;
@@ -2031,6 +2079,8 @@ impl VouyApp {
             self.project_hints.clear();
             self.idea_offset = 0;
         }
+        self.probe_worktree(cx);
+        self.checkpoint_warm(&cwd);
         let same_workspace = self.git_cwd == cwd;
         self.git_cwd = cwd.clone();
         self.git_revision = self.git_revision.wrapping_add(1);
@@ -2088,6 +2138,7 @@ impl VouyApp {
                     if let Ok(ref o) = out
                         && !o.status.success()
                         && String::from_utf8_lossy(&o.stderr).contains("already used by worktree")
+                        && !crate::worktrees::owns_branch(&target_branch)
                     {
                         return crate::engine::silent_cmd("git")
                             .args(["-C", &target_cwd, "checkout", "--ignore-other-worktrees", &target_branch])
@@ -2292,15 +2343,16 @@ impl VouyApp {
     }
 
     fn insert_thread(&mut self, id: &str, cwd: &str, title: String) {
-        crate::threads::remember(cwd);
+        let project = crate::worktrees::project_of(cwd);
+        crate::threads::remember(&project);
         let title = if threads::placeholder(&title) { crate::i18n::tr("New task") } else { title };
         let t = Thread { id: id.into(), title, workspace: cwd.into(), updated: threads::now_ms(), ..Default::default() };
-        let norm_cwd = crate::threads::norm_path(cwd);
+        let norm_cwd = crate::threads::norm_path(&project);
         if let Some(p) = self.projects.iter_mut().find(|p| crate::threads::norm_path(&p.path) == norm_cwd) {
             p.threads.insert(0, t);
         } else {
-            let name = threads::display_name(cwd);
-            self.projects.insert(0, Project { path: cwd.into(), name, threads: vec![t] });
+            let name = threads::display_name(&project);
+            self.projects.insert(0, Project { path: project, name, threads: vec![t] });
         }
     }
 
@@ -2336,7 +2388,7 @@ impl VouyApp {
 
     pub fn fork_thread(&mut self, id: String, cx: &mut Context<Self>) {
         let before: std::collections::HashSet<String> = self.projects.iter().flat_map(|p| p.threads.iter().map(|t| t.id.clone())).collect();
-        let cwd = self.projects.iter().find(|p| p.threads.iter().any(|t| t.id == id)).map(|p| p.path.clone()).unwrap_or_else(|| self.cwd.clone());
+        let cwd = self.projects.iter().flat_map(|p| p.threads.iter()).find(|t| t.id == id).map(|t| crate::worktrees::live_cwd(&t.workspace)).unwrap_or_else(|| self.cwd.clone());
         cx.spawn(async move |this, cx| {
             let dir = cwd.clone();
             let res = cx
@@ -2395,8 +2447,12 @@ impl VouyApp {
         if self.hover_thread.as_deref() == Some(id.as_str()) {
             self.hover_thread = None;
         }
+        if self.worktree_blocks_delete(&id, cx) {
+            return;
+        }
         crate::threads::delete_thread_row(&id);
         crate::db::delete_thread(&id);
+        self.checkpoint_forget(&id);
         if let Err(e) = crate::threads::delete(&id) {
             self.engine_error = Some(e);
         }
@@ -2483,6 +2539,7 @@ impl VouyApp {
         crate::computer::hide_overlay();
         if let Some(s) = self.active.as_ref().and_then(|id| self.sessions.get_mut(id)) {
             s.queue.clear();
+            self.undo.cancel(&s.id);
             s.engine.notify("session/cancel", json!({"sessionId": s.id}));
             if let Some(p) = s.permission.take() {
                 p.engine.respond(p.rpc_id, json!({"outcome": {"outcome": "cancelled"}}));
@@ -2589,13 +2646,8 @@ impl VouyApp {
     pub fn set_model_effort(&mut self, model: String, effort: Option<String>, cx: &mut Context<Self>) {
         self.menu = None;
         self.hover_model = None;
-        if self.crew.open
-            && let Some(sel) = self.crew.selected.clone()
-            && let Some(bot) = self.crew.bots.iter_mut().find(|b| b.id == sel)
-        {
-            bot.model = Some(model.clone());
-            let _ = crate::crew::save_bots(&self.crew.bots);
-            cx.notify();
+        if self.crew.open {
+            self.set_crew_model(Some(model), cx);
             return;
         }
         if self.glide.open {
@@ -3133,6 +3185,9 @@ impl VouyApp {
             }
             Incoming::Exited(tail) => {
                 self.owners.remove(&key);
+                if let Some(id) = owner.clone().filter(|id| self.sessions.get(id).is_some_and(|s| s.engine.key == key)) {
+                    self.checkpoint_end(&id, cx);
+                }
                 let mut exited_active = false;
                 if let Some(s) = owner.and_then(|id| self.sessions.get_mut(&id)).filter(|s| s.engine.key == key) {
                     s.permission = None;

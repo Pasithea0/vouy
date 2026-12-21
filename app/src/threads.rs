@@ -93,6 +93,7 @@ pub fn known() -> Vec<String> {
 }
 
 pub fn remember(path: &str) {
+    let path = &crate::worktrees::project_of(path);
     let key = norm_path(path);
     if key.is_empty() || key == "/" {
         return;
@@ -374,10 +375,12 @@ fn build(threads: Vec<Thread>) -> Vec<Project> {
             t.children.extend(kids);
             t.children.sort_by(|a, b| b.updated.cmp(&a.updated));
         }
-        let key = norm_path(&t.workspace);
-        let entry = by.entry(key).or_insert_with(|| (t.workspace.clone(), Vec::new()));
-        if entry.1.first().is_none_or(|first| t.updated > first.updated) && !t.workspace.is_empty() {
-            entry.0 = t.workspace.clone();
+        // A task in a worktree belongs to the project it branched from.
+        let home = crate::worktrees::project_of(&t.workspace);
+        let key = norm_path(&home);
+        let entry = by.entry(key).or_insert_with(|| (home.clone(), Vec::new()));
+        if entry.1.first().is_none_or(|first| t.updated > first.updated) && !home.is_empty() {
+            entry.0 = home;
         }
         entry.1.push(t);
     }
@@ -563,6 +566,27 @@ mod tests {
         assert!(is_internal_thread("/repo", "You are Vouy, an assistant"));
         assert!(is_internal_thread("/repo", "INSTANT summary"));
         assert!(!is_internal_thread("/repo", "You are helping me refactor auth"));
+    }
+
+    #[test]
+    fn build_groups_worktree_tasks_under_the_original_project() {
+        let w = crate::worktrees::Worktree {
+            project: "/tmp/wt-home".into(),
+            repo: "/tmp/wt-home".into(),
+            root: "/tmp/wt-trees/zz9".into(),
+            cwd: "/tmp/wt-trees/zz9".into(),
+            branch: "vouy/a-zz9".into(),
+            base: "main".into(),
+            ..Default::default()
+        };
+        crate::worktrees::register(&w);
+        let thread = |id: &str, cwd: &str, updated| Thread { id: id.into(), title: "Fix the parser".into(), workspace: cwd.into(), updated, ..Default::default() };
+        let projects = build(vec![thread("main", "/tmp/wt-home", 2_000_000_000_000), thread("side", &w.cwd, 2_000_000_001_000)]);
+        crate::worktrees::unregister(&w.root);
+        let home = projects.iter().find(|p| p.path == "/tmp/wt-home").expect("project");
+        assert_eq!(home.threads.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["side", "main"]);
+        assert_eq!(home.threads[0].workspace, w.cwd);
+        assert!(!projects.iter().any(|p| p.path == w.cwd));
     }
 
     #[test]

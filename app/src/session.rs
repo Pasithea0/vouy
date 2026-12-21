@@ -74,21 +74,60 @@ pub struct EditedFile {
     pub diffs: Vec<Diff>,
 }
 
+/// The changed lines, in order. Moved and repeated lines count as changes.
 pub fn diff_lines(d: &Diff) -> Vec<(char, String)> {
     let old: Vec<&str> = d.old.as_deref().unwrap_or("").lines().collect();
     let new: Vec<&str> = d.new.lines().collect();
-    let mut out = vec![];
-    for l in &old {
-        if !new.contains(l) {
-            out.push(('-', (*l).to_string()));
+    let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let (old, new) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
+    let (n, m) = (old.len(), new.len());
+    let mut out = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (0, 0);
+    // Longest common subsequence of what is left. A rewrite too large for the
+    // table is shown as all removed, then all added.
+    if n.saturating_mul(m) <= 1_000_000 {
+        let w = m + 1;
+        let mut best = vec![0u32; (n + 1) * w];
+        for a in (0..n).rev() {
+            for b in (0..m).rev() {
+                best[a * w + b] = if old[a] == new[b] { best[(a + 1) * w + b + 1] + 1 } else { best[(a + 1) * w + b].max(best[a * w + b + 1]) };
+            }
+        }
+        while i < n && j < m {
+            if old[i] == new[j] {
+                i += 1;
+                j += 1;
+            } else if best[(i + 1) * w + j] >= best[i * w + j + 1] {
+                out.push(('-', old[i].to_string()));
+                i += 1;
+            } else {
+                out.push(('+', new[j].to_string()));
+                j += 1;
+            }
         }
     }
-    for l in &new {
-        if !old.contains(l) {
-            out.push(('+', (*l).to_string()));
-        }
-    }
+    out.extend(old[i..].iter().map(|l| ('-', l.to_string())));
+    out.extend(new[j..].iter().map(|l| ('+', l.to_string())));
     out
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::{Diff, diff_lines};
+
+    fn shown(old: &str, new: &str) -> String {
+        diff_lines(&Diff { path: String::new(), old: Some(old.into()), new: new.into() }).into_iter().map(|(s, l)| format!("{s}{l} ")).collect()
+    }
+
+    #[test]
+    fn shows_repeated_and_moved_lines() {
+        assert_eq!(shown("a\nb\n", "a\nb\n"), "");
+        assert_eq!(shown("a\nb\nc", "a\nx\nc"), "-b +x ");
+        assert_eq!(shown("}\n", "}\n}\n"), "+} ");
+        assert_eq!(shown("a\nb\nc\n", "b\nc\na\n"), "-a +a ");
+        assert_eq!(shown("", "a\nb"), "+a +b ");
+    }
 }
 
 #[derive(Clone)]
@@ -236,8 +275,9 @@ impl Session {
             let mut dels = 0usize;
             if !c.diffs.is_empty() {
                 for d in &c.diffs {
-                    for (sign, _) in diff_lines(d) {
-                        if sign == '+' { adds += 1; } else { dels += 1; }
+                    if let Some((a, r)) = crate::engine_ffi::diff_counts(d.old.as_deref().unwrap_or(""), &d.new) {
+                        adds += a;
+                        dels += r;
                     }
                 }
             } else if let Some(content) = c.input["content"].as_str() {
@@ -348,7 +388,7 @@ impl Session {
             }
             "agent_thought_chunk" => self.append("thought", text_of(&u["content"]), None),
             "user_message_chunk" => {
-                let text = text_of(&u["content"]);
+                let text = crate::checkpoints::without_note(&text_of(&u["content"])).to_string();
                 if self.running
                     && u["_meta"]["vouy"]["steering"].is_null()
                     && self.items.iter().rev().find_map(|i| if let Item::User { text, .. } = i { Some(text) } else { None }) == Some(&text)

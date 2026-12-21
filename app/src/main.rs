@@ -37,6 +37,8 @@ mod crew;
 mod db;
 mod design_tools;
 mod engine;
+mod engine_ffi;
+mod extras;
 mod i18n;
 mod import;
 mod imessage_bridge;
@@ -44,13 +46,17 @@ mod imessage_bridge;
 mod linux_voice;
 mod markdown;
 mod chat_media;
+mod checkpoints;
 mod media_viewer;
+mod lifeline;
 mod memory;
 mod multimodal;
 mod oauth;
 mod preview;
 mod remote_server;
 mod session;
+mod sprite;
+mod studio;
 mod syntax;
 mod theme;
 mod threads;
@@ -63,8 +69,10 @@ mod ui;
 mod dictation;
 mod view_attention;
 mod view_chat;
+mod view_checkpoints;
 mod view_crew;
 mod view_media;
+mod view_memory;
 mod view_extensions;
 mod view_glide;
 mod view_onboarding;
@@ -72,6 +80,8 @@ mod view_right;
 mod view_settings;
 mod view_sidebar;
 mod view_tides;
+mod view_worktrees;
+mod worktrees;
 
 use gpui::{App, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, point, prelude::*, px, size};
 use gpui_platform::application;
@@ -79,6 +89,7 @@ use gpui_platform::application;
 actions!(vouy, [Quit, Hide, HideOthers, ShowAll, Minimize, Zoom, OpenHelp, OpenWebsite, NewThread, ToggleSidebar, ToggleRightPanel, OpenSettings, SearchThreads, OpenFolder, StopTask, FocusComposer, ShowShortcuts, GoBack, GoForward]);
 
 fn main() {
+    lifeline::obey();
     crash::install();
     let args = core_engine::normalize_args(std::env::args().collect());
     match args.get(1).map(String::as_str) {
@@ -286,7 +297,14 @@ fn main() {
             KeyBinding::new(key!("l"), FocusComposer, None),
             KeyBinding::new(key!("/"), ShowShortcuts, None),
         ]);
+        extras::bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
+        // Every way of quitting ends here: menu, shortcut, tray, last window, update.
+        cx.on_app_quit(|_| {
+            lifeline::shutdown();
+            async {}
+        })
+        .detach();
         cx.on_action(|_: &Hide, cx| cx.hide());
         cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());

@@ -23,9 +23,24 @@ pub fn wait(handle: windows.HANDLE, block: bool) Wait {
 pub fn exitCode(handle: windows.HANDLE) ?u8 {
     var info: windows.PROCESS.BASIC_INFORMATION = undefined;
     return switch (windows.ntdll.NtQueryInformationProcess(handle, .BasicInformation, &info, @sizeOf(windows.PROCESS.BASIC_INFORMATION), null)) {
-        .SUCCESS => @truncate(@backingInt(info.ExitStatus)),
+        .SUCCESS => narrowCode(@bitCast(@backingInt(info.ExitStatus))),
         else => null,
     };
+}
+
+/// A 32-bit exit code in the 8 bits the engine keeps. A failure whose low byte is zero, such as 256
+/// or 0x80008000, must not read as success.
+pub fn narrowCode(code: u32) u8 {
+    const low: u8 = @truncate(code);
+    return if (low == 0 and code != 0) 1 else low;
+}
+
+test "a nonzero exit code never narrows to success" {
+    try std.testing.expectEqual(@as(u8, 0), narrowCode(0));
+    try std.testing.expectEqual(@as(u8, 3), narrowCode(3));
+    try std.testing.expectEqual(@as(u8, 5), narrowCode(0xC0000005));
+    try std.testing.expectEqual(@as(u8, 1), narrowCode(256));
+    try std.testing.expectEqual(@as(u8, 1), narrowCode(0x80008000));
 }
 
 /// Stops `handle` at once, as SIGKILL does. A process that already ended is left as it is.
@@ -67,6 +82,29 @@ const job_object_limit_kill_on_job_close: u32 = 0x2000;
 extern "kernel32" fn CreateJobObjectW(attributes: ?*anyopaque, name: ?[*:0]const u16) callconv(.winapi) ?windows.HANDLE;
 extern "kernel32" fn SetInformationJobObject(job: windows.HANDLE, class: u32, info: *anyopaque, len: u32) callconv(.winapi) windows.BOOL;
 extern "kernel32" fn AssignProcessToJobObject(job: windows.HANDLE, process: windows.HANDLE) callconv(.winapi) windows.BOOL;
+
+extern "kernel32" fn TerminateJobObject(job: windows.HANDLE, exit_code: u32) callconv(.winapi) windows.BOOL;
+
+/// A job holding `process` and every process it starts from here on, so a stop reaches the whole
+/// tree. Null when Windows refuses; a stop then reaches only `process`. Close it with `closeTree`:
+/// that leaves what still runs alone.
+pub fn openTree(process: windows.HANDLE) ?windows.HANDLE {
+    const job = CreateJobObjectW(null, null) orelse return null;
+    if (AssignProcessToJobObject(job, process) == .FALSE) {
+        windows.CloseHandle(job);
+        return null;
+    }
+    return job;
+}
+
+pub fn terminateTree(tree: ?windows.HANDLE, process: windows.HANDLE) void {
+    if (tree) |job| _ = TerminateJobObject(job, 1);
+    terminate(process);
+}
+
+pub fn closeTree(tree: ?windows.HANDLE) void {
+    if (tree) |job| windows.CloseHandle(job);
+}
 
 /// Puts this process in a job that ends every process in it when the last handle closes, which is
 /// when vouy exits. Children join the job when they start, so none outlives vouy: on Windows this

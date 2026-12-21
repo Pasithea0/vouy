@@ -2964,6 +2964,7 @@ const App = struct {
             .permission_mode = permission_mode,
             .permission_rules = permission_rules,
             .subagent_available = subagent_available,
+            .provider_tools = provider_runtime.providerOf(self, agent) == .gateway,
             .monitor_available = self.runsMonitors(agent),
             .subagent_profiles = subagent_profiles,
             .behind_toolbox = self.toolbox_behind.slice(),

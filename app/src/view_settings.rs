@@ -14,6 +14,7 @@ pub enum Section {
     General,
     Appearance,
     Memory,
+    Extras,
     Import,
     Providers,
     Runtime,
@@ -47,7 +48,6 @@ pub struct Prefs {
     pub imessage: Entity<TextInput>,
     pub email_to: Entity<TextInput>,
     pub email_from: Entity<TextInput>,
-    pub memory_note: Entity<TextInput>,
     pub remote_pw: Entity<TextInput>,
     pub inst_name: Entity<TextInput>,
     pub inst_url: Entity<TextInput>,
@@ -84,7 +84,6 @@ impl Prefs {
             i.set_text(crate::config::email_from().unwrap_or_default(), cx);
             i
         });
-        let memory_note = cx.new(|cx| TextInput::new("Add something Vouy should remember about you...", cx).translated());
         let remote_pw = cx.new(|cx| TextInput::new("Set server password", cx).translated().masked());
         let inst_name = cx.new(|cx| TextInput::new("Home server", cx).translated());
         let inst_url = cx.new(|cx| TextInput::new("https://vouy.example.com", cx));
@@ -95,10 +94,6 @@ impl Prefs {
         let mut subs = vec![
             cx.subscribe(&key, |this, _, ev: &InputEvent, cx| match ev {
                 InputEvent::Submit(_) => this.save_key(cx),
-                _ => cx.notify(),
-            }),
-            cx.subscribe(&memory_note, |this, _, ev: &InputEvent, cx| match ev {
-                InputEvent::Submit(_) => this.add_memory_note("global", cx),
                 _ => cx.notify(),
             }),
         ];
@@ -131,7 +126,6 @@ impl Prefs {
                 imessage,
                 email_to,
                 email_from,
-                memory_note,
                 remote_pw,
                 inst_name,
                 inst_url,
@@ -194,7 +188,7 @@ impl VouyApp {
         self.prefs.no_proxy.update(cx, |i, cx| i.set_text(np, cx));
         if self.prefs.engine_version.is_none() {
             cx.spawn(async move |this, cx| {
-                let v = cx.background_executor().spawn(async { engine::version() }).await;
+                let v = cx.background_executor().spawn(async { Some(crate::engine_ffi::version().to_string()) }).await;
                 let _ = this.update(cx, |app, cx| {
                     app.prefs.engine_version = v;
                     cx.notify();
@@ -211,19 +205,6 @@ impl VouyApp {
         self.prefs.providers = providers;
     }
 
-    fn add_memory_note(&mut self, scope: &str, cx: &mut Context<Self>) {
-        let text = self.prefs.memory_note.read(cx).text().trim().to_string();
-        if text.is_empty() {
-            return;
-        }
-        let cwd = self.active_cwd();
-        let res = crate::memory::add(scope, &cwd, "note", &text, "").map(|_| ());
-        if res.is_ok() {
-            self.prefs.memory_note.update(cx, |i, cx| i.set_text(String::new(), cx));
-        }
-        self.done(res, "Memory saved", false, cx);
-    }
-
     fn done(&mut self, res: Result<(), String>, ok: &str, restart: bool, cx: &mut Context<Self>) {
         let succeeded = res.is_ok();
         self.prefs.status = match res {
@@ -238,7 +219,7 @@ impl VouyApp {
         cx.notify();
     }
 
-    fn save_key(&mut self, cx: &mut Context<Self>) {
+    pub fn save_key(&mut self, cx: &mut Context<Self>) {
         let Some(name) = self.prefs.key_for.clone() else { return };
         let key = self.prefs.key.read(cx).text().to_string();
         let res = config::save_key(&name, &key);
@@ -472,7 +453,7 @@ impl VouyApp {
             .into_any_element()
     }
 
-    fn heading(&self, title: &str, sub: &str, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn heading(&self, title: &str, sub: &str, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         div()
             .flex()
@@ -484,7 +465,7 @@ impl VouyApp {
             .into_any_element()
     }
 
-    fn group(&self, label: &str, rows: Vec<AnyElement>, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn group(&self, label: &str, rows: Vec<AnyElement>, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         div()
             .flex()
@@ -504,7 +485,7 @@ impl VouyApp {
             .into_any_element()
     }
 
-    fn row(&self, title: impl Into<SharedString>, sub: Option<String>, right: AnyElement, cx: &mut Context<Self>) -> gpui::Div {
+    pub(crate) fn row(&self, title: impl Into<SharedString>, sub: Option<String>, right: AnyElement, cx: &mut Context<Self>) -> gpui::Div {
         let t = *Theme::get(cx);
         div()
             .min_h(px(46.))
@@ -765,12 +746,12 @@ impl VouyApp {
         .detach();
     }
 
-    fn connect_cli_provider(&mut self, binary: &'static str, cx: &mut Context<Self>) {
+    pub fn connect_cli_provider(&mut self, binary: &'static str, cx: &mut Context<Self>) {
         let (name, default_model) = if binary == "agy" {
-            let first = crate::cli_bridge::agy_models().into_iter().next().map(|(id, _)| format!("antigravity/{id}")).unwrap_or_default();
+            let first = crate::cli_bridge::agy_models().into_iter().next().map(|(id, _)| id).unwrap_or_default();
             (crate::cli_bridge::AGY_PROVIDER, first)
         } else {
-            (crate::cli_bridge::CLAUDE_PROVIDER, "claude-code/claude-sonnet-4-6".into())
+            (crate::cli_bridge::CLAUDE_PROVIDER, crate::cli_bridge::CLAUDE_DEFAULT_MODEL.to_string())
         };
         let Some(url) = crate::cli_bridge::base_url_for(name) else {
             self.engine_error = Some(tr("Local model bridge is unavailable"));
@@ -916,12 +897,20 @@ impl VouyApp {
             out.push(self.group("Connect", rows, cx));
         }
         let mut rows: Vec<AnyElement> = custom.iter().filter(|p| hits(&p.name, &p.label)).map(|p| self.provider_row(p, cx)).collect();
+        if !rows.is_empty() {
+            out.push(self.group("Your providers", std::mem::take(&mut rows), cx));
+        }
+        let mut local: Vec<AnyElement> = vec![];
         for i in 0..config::PRESETS.len() {
             let p = &config::PRESETS[i];
             let dup_ollama = p.name == "ollama-local" && custom.iter().any(|c| c.name == "ollama");
             if !dup_ollama && !custom.iter().any(|c| c.name == p.name) && !oauth::supports(p.name) && hits(p.name, p.label) {
-                rows.push(self.preset_row(i, cx));
+                let to = if p.url.starts_with("http://localhost") { &mut local } else { &mut rows };
+                to.push(self.preset_row(i, cx));
             }
+        }
+        if !local.is_empty() {
+            out.push(self.group("On this computer", local, cx));
         }
         if !rows.is_empty() {
             out.push(self.group("API keys", rows, cx));
@@ -959,7 +948,7 @@ impl VouyApp {
             .when(on, |d| d.child(icon("check", size * 0.55, mark)))
     }
 
-    fn theme_tile(&self, key: &'static str, label: String, colors: (bool, u32, u32, u32), on: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn theme_tile(&self, key: &'static str, label: String, colors: (bool, u32, u32, u32), on: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let t = *Theme::get(cx);
         let (dark, bg, text, accent) = colors;
         let th = crate::theme::build(dark, bg, text, accent, false);
@@ -1005,7 +994,6 @@ impl VouyApp {
                     .child(div().text_size(px(12.5)).font_weight(if on { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL }).text_color(if on { t.text } else { t.muted }).child(label))
                     .when(on, |d| d.child(icon("check", 13., t.text))),
             )
-            .into_any_element()
     }
 
     pub fn apply_color(&mut self, target: &str, c: u32, cx: &mut Context<Self>) {
@@ -2127,7 +2115,7 @@ impl VouyApp {
                 .flex_col()
                 .items_center()
                 .gap(px(18.))
-                .child(gpui::img("icon/vouy-full.png").size(px(112.)))
+                .child(crate::ui::mark(112., t.text))
                 .child(crate::ui::wordmark(34., t.text))
                 .child(div().text_size(px(13.5)).text_color(t.muted).child(crate::tf!("by {company}", company = "Woozlit")))
                 .child(div().text_size(px(12.)).text_color(t.faint).child(crate::tf!("Version {version}", version = env!("CARGO_PKG_VERSION"))))
@@ -2233,7 +2221,7 @@ impl VouyApp {
             ("Commands", "/".into()),
             ("Quit", format!("{m}Q")),
         ];
-        let rows = list.iter().map(|(a, k)| self.row(tr(a), None, div().font_family("Geist").text_size(px(12.5)).text_color(t.muted).child(k.clone()).into_any_element(), cx).into_any_element()).collect();
+        let rows = list.into_iter().chain(crate::extras::shortcuts()).map(|(a, k)| self.row(tr(a), None, div().font_family("Geist").text_size(px(12.5)).text_color(t.muted).child(k).into_any_element(), cx).into_any_element()).collect();
         vec![self.heading("Shortcuts", "Everything you can do without the mouse.", cx), self.group("Keyboard", rows, cx)]
     }
 
@@ -2620,18 +2608,17 @@ impl VouyApp {
     }
 
     fn page_memory(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let t = *Theme::get(cx);
         let mem_on = crate::memory::enabled();
-        let rows_data = crate::memory::list_all();
-        let mut out = vec![self.heading("Memory", "Persistent global and project-scoped memory stored in local SQLite. API keys and secrets are automatically blocked.", cx)];
+        let mut out = vec![self.heading("Memory", "What Vouy has learned, kept on this device. Keys and tokens are never saved.", cx)];
         out.push(self.group(
             "Memory settings",
             vec![self.row(
                 tr("Enable persistent memory"),
                 Some(tr("Retrieve relevant preferences and project decisions across sessions without bloating every prompt")),
                 toggle("mem-master", mem_on, cx)
-                    .on_click(cx.listener(move |_, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         crate::memory::set_enabled(!mem_on);
+                        this.memory_changed(cx);
                         cx.notify();
                     }))
                     .into_any_element(),
@@ -2640,82 +2627,7 @@ impl VouyApp {
             .into_any_element()],
             cx,
         ));
-        let add_row = div()
-            .py(px(10.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(div().flex_1().child(field(&self.prefs.memory_note, cx)))
-            .child(button("mem-add-global", tr("Add Global"), true, cx).on_click(cx.listener(|this, _, _, cx| this.add_memory_note("global", cx))))
-            .child(button("mem-add-proj", tr("Add Project"), false, cx).on_click(cx.listener(|this, _, _, cx| this.add_memory_note("project", cx))));
-        out.push(self.group("Add a memory", vec![add_row.into_any_element()], cx));
-        if rows_data.is_empty() {
-            out.push(div().pt(px(12.)).text_size(px(13.)).text_color(t.muted).child(tr("Nothing saved yet. Add a note above or tell Vouy to remember something in chat.")).into_any_element());
-        } else {
-            let rows: Vec<AnyElement> = rows_data
-                .into_iter()
-                .map(|row| {
-                    let id = row.id;
-                    let enabled = row.enabled;
-                    let scope_label = if row.scope == "project" {
-                        let folder = std::path::Path::new(&row.project_path)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "Project".into());
-                        format!("Project · {folder}")
-                    } else {
-                        "Global".into()
-                    };
-                    div()
-                        .py(px(10.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .child(
-                                    div()
-                                        .text_size(px(13.5))
-                                        .text_color(if enabled { t.text } else { t.faint })
-                                        .child(row.content),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .text_size(px(11.5))
-                                        .text_color(t.faint)
-                                        .child(scope_label)
-                                        .child("·")
-                                        .child(row.category),
-                                ),
-                        )
-                        .child(
-                            toggle(SharedString::from(format!("mem-en-{id}")), enabled, cx).on_click(cx.listener(move |_, _, _, cx| {
-                                let _ = crate::memory::set_item_enabled(id, !enabled);
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            icon_button(SharedString::from(format!("mem-del-{id}")), "close", 13., cx, cx.listener(move |this, _, _, cx| {
-                                let res = crate::memory::remove(id);
-                                this.done(res, "Memory deleted", false, cx);
-                            }))
-                            .size(px(24.))
-                            .rounded_full(),
-                        )
-                        .into_any_element()
-                })
-                .collect();
-            out.push(self.group("Saved memories", rows, cx));
-        }
+        out.push(div().pt(px(4.)).child(self.render_memories(true, cx)).into_any_element());
         out
     }
 
@@ -2806,6 +2718,7 @@ impl VouyApp {
             Section::General => self.page_general(cx),
             Section::Appearance => self.page_appearance(cx),
             Section::Memory => self.page_memory(cx),
+            Section::Extras => self.page_extras(cx),
             Section::Import => self.page_import(cx),
             Section::Providers => self.page_providers(cx),
             Section::Runtime => self.page_runtime(cx),

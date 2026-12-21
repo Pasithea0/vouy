@@ -63,6 +63,11 @@ pub enum InputEvent {
 
 impl EventEmitter<InputEvent> for TextInput {}
 
+// A field's own bindings run before any key listener around it. A list that is
+// steered from a field sits in a "Picker" context and handles these instead;
+// `cx.propagate()` hands the key back to the field.
+actions!(picker, [PickUp, PickDown, PickLeft, PickRight, PickEnter]);
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, Some("TextInput")),
@@ -103,6 +108,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-backspace", DeleteWordLeft, Some("TextInput")),
         KeyBinding::new("cmd-backspace", DeleteToStart, Some("TextInput")),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, Some("TextInput")),
+        KeyBinding::new("up", PickUp, Some("Picker > TextInput")),
+        KeyBinding::new("down", PickDown, Some("Picker > TextInput")),
+        KeyBinding::new("left", PickLeft, Some("Picker > TextInput")),
+        KeyBinding::new("right", PickRight, Some("Picker > TextInput")),
+        KeyBinding::new("enter", PickEnter, Some("Picker > TextInput")),
     ]);
 }
 

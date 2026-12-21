@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
+use std::sync::Mutex;
 
 use gpui::{AnyElement, Context, Entity, IntoElement, ParentElement, SharedString, Styled, Subscription, div, prelude::*, px, relative};
 use serde_json::Value;
@@ -94,7 +95,6 @@ pub struct Ext {
     tg_token: Entity<TextInput>,
     tg_owner: Entity<TextInput>,
     tg_models: Entity<TextInput>,
-    tg_proc: Option<Child>,
     tg_status: Option<(bool, String)>,
     pub servers: Vec<Server>,
     pub skills: Vec<config::Skill>,
@@ -126,7 +126,23 @@ fn save_telegram_config(token: &str, owner: &str, models: &str, allow_all: bool,
     let _ = config::write_private(&telegram_config_path(), &val);
 }
 
-fn spawn_telegram_process(token: &str, owner: &str, models: &str, allow_all: bool) -> Result<Child, String> {
+/// The one bot this app runs. It outlives the window on purpose, so it can't
+/// live in the view: closing and reopening the window started a second bot.
+static TELEGRAM: Mutex<Option<Child>> = Mutex::new(None);
+
+fn telegram_running() -> bool {
+    TELEGRAM.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+}
+
+/// Returns whether a bot was there to stop.
+pub fn stop_telegram_process() -> bool {
+    let Some(mut child) = TELEGRAM.lock().unwrap_or_else(|e| e.into_inner()).take() else { return false };
+    crate::lifeline::stop_child(&mut child, true, std::time::Duration::from_millis(800));
+    true
+}
+
+fn spawn_telegram_process(token: &str, owner: &str, models: &str, allow_all: bool) -> Result<(), String> {
+    stop_telegram_process();
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = crate::engine::silent_cmd(exe);
     cmd.arg("telegram")
@@ -137,7 +153,13 @@ fn spawn_telegram_process(token: &str, owner: &str, models: &str, allow_all: boo
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    cmd.spawn().map_err(|e| e.to_string())
+    crate::lifeline::tie(&mut cmd);
+    // Its own group, so stopping it also ends the request or reply in progress.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    *TELEGRAM.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+    Ok(())
 }
 
 impl Ext {
@@ -171,14 +193,16 @@ impl Ext {
         if !saved_models.is_empty() {
             tg_models.update(cx, |i, cx| i.set_text(saved_models.clone(), cx));
         }
-        let (tg_proc, tg_status) = if tg_enabled && saved_token.contains(':') && saved_owner.parse::<i64>().unwrap_or(0) > 0 {
+        let tg_status = if telegram_running() {
+            Some((true, tr("Telegram bot is running in the background")))
+        } else if tg_enabled && saved_token.contains(':') && saved_owner.parse::<i64>().unwrap_or(0) > 0 {
             let eff_models = if tg_all_models { "" } else { saved_models.as_str() };
             match spawn_telegram_process(&saved_token, &saved_owner, eff_models, tg_allow_all) {
-                Ok(child) => (Some(child), Some((true, tr("Telegram bot is running in the background")))),
-                Err(e) => (None, Some((false, e))),
+                Ok(()) => Some((true, tr("Telegram bot is running in the background"))),
+                Err(e) => Some((false, e)),
             }
         } else {
-            (None, None)
+            None
         };
         let subs = [&search, &quick_install, &name, &target, &agent_name, &repo, &tg_token, &tg_owner, &tg_models]
             .iter()
@@ -212,7 +236,6 @@ impl Ext {
                 tg_token,
                 tg_owner,
                 tg_models,
-                tg_proc,
                 tg_status,
                 servers: vec![],
                 skills: vec![],
@@ -1510,13 +1533,8 @@ impl VouyApp {
         let _ = crate::db::set_pref("telegram_models", serde_json::json!(models));
         let _ = crate::db::set_pref("telegram_allow_all", serde_json::json!(self.ext.tg_allow_all));
         save_telegram_config(&token, &owner, &models, self.ext.tg_allow_all, self.ext.tg_all_models, true);
-        if let Some(mut child) = self.ext.tg_proc.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
         match spawn_telegram_process(&token, &owner, &models, self.ext.tg_allow_all) {
-            Ok(child) => {
-                self.ext.tg_proc = Some(child);
+            Ok(()) => {
                 self.ext.tg_status = Some((true, tr("Telegram bot is running in the background")));
             }
             Err(e) => {
@@ -1531,9 +1549,7 @@ impl VouyApp {
         let owner = self.ext.tg_owner.read(cx).text().trim().to_string();
         let models = self.ext.tg_models.read(cx).text().trim().to_string();
         save_telegram_config(&token, &owner, &models, self.ext.tg_allow_all, self.ext.tg_all_models, false);
-        if let Some(mut child) = self.ext.tg_proc.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if stop_telegram_process() {
             self.ext.tg_status = Some((true, tr("Telegram bot stopped")));
             cx.notify();
         }
@@ -1626,7 +1642,7 @@ impl VouyApp {
 
     fn telegram_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
-        let running = self.ext.tg_proc.is_some();
+        let running = telegram_running();
         div()
             .mb(px(12.))
             .p(px(18.))
@@ -1696,7 +1712,7 @@ impl VouyApp {
         let q = self.ext.search.read(cx).text().trim().to_lowercase();
         let mut out = vec![self.ext_search_bar(cx)];
         if q.is_empty() || "telegram".contains(&q) {
-            let tg_running = self.ext.tg_proc.is_some();
+            let tg_running = telegram_running();
             let tg_action: AnyElement = if tg_running {
                 div()
                     .flex()

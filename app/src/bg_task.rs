@@ -11,6 +11,7 @@ struct BgJob {
     command: String,
     started: Instant,
     child: Mutex<Child>,
+    guard: Mutex<Option<crate::lifeline::Guard>>,
     output: Arc<Mutex<String>>,
     done: Arc<AtomicBool>,
     exit_code: Arc<Mutex<Option<i32>>>,
@@ -61,6 +62,20 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+fn stop(job: &BgJob) {
+    if let Ok(mut ch) = job.child.lock() {
+        kill_tree(&mut ch);
+    }
+    job.done.store(true, Ordering::Release);
+    job.guard.lock().unwrap().take();
+}
+
+/// Stops every running job. The app calls this when it quits.
+pub fn stop_all() {
+    let running: Vec<_> = jobs().lock().unwrap().values().filter(|job| !poll_job(job).0).cloned().collect();
+    running.iter().for_each(|job| stop(job));
+}
+
 fn poll_job(job: &BgJob) -> (bool, Option<i32>) {
     if job.done.load(Ordering::Acquire) {
         return (true, *job.exit_code.lock().unwrap());
@@ -71,6 +86,7 @@ fn poll_job(job: &BgJob) -> (bool, Option<i32>) {
         let code = st.code();
         *job.exit_code.lock().unwrap() = code;
         job.done.store(true, Ordering::Release);
+        job.guard.lock().unwrap().take();
         return (true, code);
     }
     (false, None)
@@ -119,12 +135,14 @@ pub fn run_tool(action: &str, input: &Value, default_cwd: &str) -> String {
             if let Some(se) = child.stderr.take() {
                 spawn_reader(se, out.clone());
             }
+            let guard = crate::lifeline::guard(&child);
             let id = format!("bg-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
             let job = Arc::new(BgJob {
                 id: id.clone(),
                 command: command.to_string(),
                 started: Instant::now(),
                 child: Mutex::new(child),
+                guard: Mutex::new(guard),
                 output: out,
                 done: Arc::new(AtomicBool::new(false)),
                 exit_code: Arc::new(Mutex::new(None)),
@@ -186,10 +204,7 @@ pub fn run_tool(action: &str, input: &Value, default_cwd: &str) -> String {
             let Some(job) = jobs().lock().unwrap().get(id).cloned() else {
                 return format!("Unknown background task: {id}");
             };
-            if let Ok(mut ch) = job.child.lock() {
-                kill_tree(&mut ch);
-            }
-            job.done.store(true, Ordering::Release);
+            stop(&job);
             json!({"task_id": job.id, "status": "stopped"}).to_string()
         }
         _ => {

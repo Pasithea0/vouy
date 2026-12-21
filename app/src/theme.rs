@@ -160,7 +160,7 @@ pub fn idle_pixel() -> bool {
 }
 
 pub fn dither_backdrop() -> bool {
-    crate::db::pref("dither_backdrop").and_then(|v| v.as_bool()).unwrap_or(false)
+    crate::db::pref("dither_backdrop").and_then(|v| v.as_bool()).unwrap_or(true)
 }
 
 fn hsl(h: f32, s: f32, l: f32) -> u32 {

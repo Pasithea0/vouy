@@ -18,6 +18,7 @@ const ResolvedInput = struct {
 
 const ExternalPathInput = union(enum) {
     absolute: []const u8,
+    msys: MsysPath,
     home_relative: []const u8,
     workspace_relative: []const u8,
 };
@@ -151,6 +152,42 @@ fn stripDriveSlash(comptime style: PathStyle, path: []const u8) []const u8 {
     if (!style.isSep(path[0]) or !std.ascii.isAlphabetic(path[1]) or path[2] != ':') return path;
     if (path.len > 3 and !style.isSep(path[3])) return path;
     return path[1..];
+}
+
+/// A drive path as Git Bash (`/c/x`), Cygwin (`/cygdrive/c/x`) and WSL
+/// (`/mnt/c/x`) write it.
+const MsysPath = struct {
+    /// The drive's root, such as `C:\`.
+    root: [3]u8,
+    /// What follows the drive letter: empty, or it starts with '/'.
+    rest: []const u8,
+};
+
+/// Reads `path` as an MSYS drive path. Only Windows has them: elsewhere `/c`
+/// is a real folder. Only '/' counts, since `\c\x` is a native rooted path. The
+/// caller joins and normalizes the result, so `..` stops at the drive's root
+/// and every check sees the path that is opened.
+fn msysPath(comptime style: PathStyle, path: []const u8) ?MsysPath {
+    if (style != .windows) return null;
+    const after = for ([_][]const u8{ "/cygdrive/", "/mnt/", "/" }) |prefix| {
+        if (std.mem.startsWith(u8, path, prefix)) break path[prefix.len..];
+    } else return null;
+    if (after.len == 0 or !std.ascii.isAlphabetic(after[0])) return null;
+    if (after.len > 1 and after[1] != '/') return null;
+    return .{ .root = .{ std.ascii.toUpper(after[0]), ':', '\\' }, .rest = after[1..] };
+}
+
+/// The normalized absolute path that `input` names, a relative one from
+/// `base`. It does not touch the file system. The caller owns the result.
+pub fn absoluteFrom(alloc: std.mem.Allocator, base: []const u8, input: []const u8) std.mem.Allocator.Error![]u8 {
+    const cleaned = stripDriveSlash(native_path_style, input);
+    if (msysPath(native_path_style, cleaned)) |msys| {
+        const joined = try std.mem.concat(alloc, u8, &.{ &msys.root, msys.rest });
+        defer alloc.free(joined);
+        return std.Io.Dir.path.resolveAlloc(alloc, &.{joined});
+    }
+    if (std.Io.Dir.path.isAbsolute(cleaned)) return std.Io.Dir.path.resolveAlloc(alloc, &.{cleaned});
+    return std.Io.Dir.path.resolveAlloc(alloc, &.{ base, cleaned });
 }
 
 /// Byte equality of two paths, ASCII case-insensitive with either separator on
@@ -432,10 +469,7 @@ fn resolveInput(
 ) !ResolvedInput {
     if (scope == .workspace_only) {
         return .{
-            .absolute = if (std.Io.Dir.path.isAbsolute(cleaned))
-                try std.Io.Dir.path.resolveAlloc(arena, &.{cleaned})
-            else
-                try std.Io.Dir.path.resolveAlloc(arena, &.{ workspace_root, cleaned }),
+            .absolute = try absoluteFrom(arena, workspace_root, cleaned),
             .external_intent = false,
         };
     }
@@ -443,6 +477,10 @@ fn resolveInput(
     return switch (try classifyExternalPathInput(cleaned)) {
         .absolute => |absolute| .{
             .absolute = try std.Io.Dir.path.resolveAlloc(arena, &.{absolute}),
+            .external_intent = true,
+        },
+        .msys => .{
+            .absolute = try absoluteFrom(arena, workspace_root, cleaned),
             .external_intent = true,
         },
         .home_relative => |relative| blk: {
@@ -471,6 +509,7 @@ fn resolveInput(
 fn classifyExternalPathInput(raw: []const u8) error{InvalidPath}!ExternalPathInput {
     if (raw.len == 0) return error.InvalidPath;
     const cleaned = stripDriveSlash(native_path_style, raw);
+    if (msysPath(native_path_style, cleaned)) |msys| return .{ .msys = msys };
     if (std.Io.Dir.path.isAbsolute(cleaned)) return .{ .absolute = cleaned };
     if (std.mem.eql(u8, cleaned, "~")) return .{ .home_relative = "" };
     if (cleaned.len >= 2 and cleaned[0] == '~' and native_path_style.isSep(cleaned[1])) {
@@ -488,6 +527,10 @@ fn resolveBoundedFileTargetInput(
     return switch (try classifyExternalPathInput(cleaned)) {
         .absolute => |absolute| .{
             .absolute = try normalizeAbsolutePathInto(scratch, absolute),
+            .external_intent = true,
+        },
+        .msys => |msys| .{
+            .absolute = try normalizeBaseRelativePathInto(scratch, &msys.root, msys.rest),
             .external_intent = true,
         },
         .home_relative => |relative| blk: {
@@ -1264,10 +1307,7 @@ fn resolveWorkspacePathEntryParts(
 
     if (invalidPathEntryBasename(std.Io.Dir.path.basename(cleaned))) return error.InvalidPath;
 
-    const absolute = if (std.Io.Dir.path.isAbsolute(cleaned))
-        try std.Io.Dir.path.resolveAlloc(arena, &.{cleaned})
-    else
-        try std.Io.Dir.path.resolveAlloc(arena, &.{ workspace_root, cleaned });
+    const absolute = try absoluteFrom(arena, workspace_root, cleaned);
 
     const parent = std.Io.Dir.path.dirname(absolute) orelse return error.PathOutsideWorkspace;
     const basename = std.Io.Dir.path.basename(absolute);
@@ -1389,6 +1429,30 @@ test "bounded normalization keeps a Windows drive root and accepts either separa
     try std.testing.expectEqualStrings("/a/c", try normalizeAbsolutePathIntoStyle(.posix, &scratch, "/a/b/../c"));
     try std.testing.expectEqualStrings("/", try normalizeAbsolutePathIntoStyle(.posix, &scratch, "/a/../.."));
     try std.testing.expectEqualStrings("/a\\b", try normalizeAbsolutePathIntoStyle(.posix, &scratch, "/a\\b"));
+}
+
+test "msysPath reads Git Bash, Cygwin and WSL drive paths on Windows only" {
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "/c/Users/x", .expected = "C:\\Users\\x" },
+        .{ .input = "/mnt/d/work/a.zig", .expected = "D:\\work\\a.zig" },
+        .{ .input = "/cygdrive/c/Users/x", .expected = "C:\\Users\\x" },
+        .{ .input = "/c", .expected = "C:\\" },
+        .{ .input = "/c/", .expected = "C:\\" },
+        .{ .input = "/c//server/share", .expected = "C:\\server\\share" },
+        // `..` cannot leave the drive, so it cannot reach another root.
+        .{ .input = "/c/repo/../../../Windows", .expected = "C:\\Windows" },
+        .{ .input = "/c/../d/x", .expected = "C:\\d\\x" },
+        .{ .input = "/c/repo\\..\\secret", .expected = "C:\\secret" },
+    };
+    var scratch: [128]u8 = undefined;
+    for (cases) |case| {
+        const msys = msysPath(.windows, case.input).?;
+        try std.testing.expectEqualStrings(case.expected, try normalizeBaseRelativePathIntoStyle(.windows, &scratch, &msys.root, msys.rest));
+        try std.testing.expect(msysPath(.posix, case.input) == null);
+    }
+    for ([_][]const u8{ "/", "/cc/x", "//c/share", "\\c\\x", "/c:/x", "/mnt", "/mnt/cd", "/cygdrive/", "/1/x", "c/x", "C:\\x", "/usr/bin" }) |other| {
+        try std.testing.expect(msysPath(.windows, other) == null);
+    }
 }
 
 test "stripDriveSlash drops only a file URI's slash before a Windows drive" {

@@ -466,9 +466,7 @@ impl AttentionState {
             .gap(px(10.))
             .pb(px(56.))
             .child(
-                gpui::img("icon/vouy-full.png")
-                    .size(px(72.))
-                    .opacity(0.32),
+                crate::ui::mark(64., t.faint),
             )
             .child(
                 div()
@@ -929,7 +927,7 @@ impl AttentionState {
                 .justify_center()
                 .gap(px(10.))
                 .pb(px(56.))
-                .child(gpui::img("icon/vouy-full.png").size(px(68.)).opacity(0.3))
+                .child(crate::ui::mark(64., t.faint))
                 .child(
                     div()
                         .text_size(px(14.5))

@@ -16,11 +16,13 @@ pub enum Incoming {
 
 pub struct Engine {
     pub key: u64,
-    stdin: Mutex<ChildStdin>,
+    stdin: Mutex<Option<ChildStdin>>,
     child: Mutex<Child>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
     next: AtomicU64,
     stderr: Arc<Mutex<String>>,
+    /// The folder and memory text this engine was given.
+    memory: Mutex<(String, String)>,
 }
 
 static KEYS: AtomicU64 = AtomicU64::new(1);
@@ -45,13 +47,8 @@ pub fn silent_cmd<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
 pub fn command() -> Command {
     let mut cmd = silent_cmd(binary());
     cmd.envs(environment());
+    crate::lifeline::tie(&mut cmd);
     cmd
-}
-
-pub fn version() -> Option<String> {
-    let out = command().arg("--version").output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!text.is_empty()).then_some(text)
 }
 
 fn read_json(path: PathBuf) -> Value {
@@ -155,7 +152,12 @@ impl Engine {
         let key = KEYS.fetch_add(1, Ordering::Relaxed);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> = Arc::default();
         let stderr = Arc::new(Mutex::new(String::new()));
-        let engine = Arc::new(Self { key, stdin: Mutex::new(stdin), child: Mutex::new(child), pending: pending.clone(), next: AtomicU64::new(1), stderr: stderr.clone() });
+        let engine = Arc::new(Self { key, stdin: Mutex::new(Some(stdin)), child: Mutex::new(child), pending: pending.clone(), next: AtomicU64::new(1), stderr: stderr.clone(), memory: Mutex::default() });
+        {
+            let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            live.retain(|e| e.strong_count() > 0);
+            live.push(Arc::downgrade(&engine));
+        }
 
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -227,6 +229,7 @@ impl Engine {
         let mut line = serde_json::to_vec(&msg)?;
         line.push(b'\n');
         let mut stdin = self.stdin.lock().unwrap();
+        let stdin = stdin.as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?;
         stdin.write_all(&line)?;
         stdin.flush()
     }
@@ -262,7 +265,11 @@ impl Engine {
         let _ = self.send(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}}));
     }
 
-    pub async fn initialize(&self) -> Result<Value, String> {
+    /// `cwd` picks which project's memories the model gets. They are fixed for
+    /// the engine's life, so it keeps what it sent (see `memory_stale`).
+    pub async fn initialize(&self, cwd: &str) -> Result<Value, String> {
+        let memory = crate::memory::host_instructions(cwd);
+        *self.memory.lock().unwrap() = (cwd.to_string(), memory.clone());
         let mut tools = vec![
             todo_tool(),
             bg_task_tool(),
@@ -295,19 +302,41 @@ impl Engine {
             "initialize",
             json!({
                 "protocolVersion": 1,
-                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false, "session": {"notices": {}}, "_meta": {"vouy": {"configOptionUpdates": true}}, "libvouy": {"tools": tools, "instructions": format!("{HOST_INSTRUCTIONS}{}{}", if crate::config::persistent_mode_enabled() { PERSISTENT_INSTRUCTIONS } else { "" }, crate::greet::instructions())}},
+                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false, "session": {"notices": {}}, "_meta": {"vouy": {"configOptionUpdates": true}}, "libvouy": {"tools": tools, "instructions": format!("{HOST_INSTRUCTIONS}{}{}", if crate::config::persistent_mode_enabled() { PERSISTENT_INSTRUCTIONS } else { "" }, memory)}},
                 "clientInfo": {"name": "vouy-app", "title": "Vouy", "version": env!("CARGO_PKG_VERSION")}
             }),
         )
         .await
     }
 
+    /// Whether the saved memories have changed since this engine got them.
+    pub fn memory_stale(&self) -> bool {
+        let (cwd, sent) = self.memory.lock().unwrap().clone();
+        crate::memory::host_instructions(&cwd) != sent
+    }
+
     pub fn stop(&self) {
+        // Closing its input lets the engine save and end the commands it is
+        // running. Killed outright, it left them behind.
+        if let Ok(mut stdin) = self.stdin.try_lock() {
+            stdin.take();
+        }
         if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::lifeline::close_child(&mut child, std::time::Duration::from_millis(1500));
         }
     }
+}
+
+static LIVE: Mutex<Vec<std::sync::Weak<Engine>>> = Mutex::new(Vec::new());
+
+/// Stops every engine at once, so quitting waits for the slowest and not the sum.
+pub fn stop_all() {
+    let live: Vec<_> = std::mem::take(&mut *LIVE.lock().unwrap_or_else(|e| e.into_inner())).iter().filter_map(std::sync::Weak::upgrade).collect();
+    std::thread::scope(|s| {
+        for engine in &live {
+            s.spawn(|| engine.stop());
+        }
+    });
 }
 
 impl Drop for Engine {
@@ -564,7 +593,7 @@ fn team_ask_tool() -> Value {
 fn computer_use_tool() -> Value {
     let mut tool = json!({
         "name": "computer_use",
-        "description": "Lightning-fast full-computer control across Linux, Windows, and macOS (all desktop apps, windows, Firefox, Chrome, Chromium, Brave, Edge, Safari, terminals, editors). Shows a clean bright-blue & light-sky-blue screen-edge glow, rounded blue cursor, and optional Sky-style floating pill/callout overlay while active. Start with action='inspect_state' (ultra-fast, low-token desktop snapshot of active window, open windows, and clickable UI elements) before taking screenshots. Chain multi-step human workflows into ONE action='batch' call so execution runs at lightning speed. Actions: batch (actions[]), inspect_state (active window + windows + focused UI elements in <100ms, low tokens), list_windows, list_apps, focus_window, window_action (window_op: focus|maximize|minimize|close|move_resize), read_ui / read_screen, click_text (find & click visible button/link/label by text), screenshot (fast 1280px JPEG path — call read_file on path only when visual layout matters), open_app, open_url, browser (browser_action: open_url|new_tab|close_tab|next_tab|prev_tab|address_bar|navigate|back|forward|refresh|find|history (Firefox on Linux)|scroll_down|scroll_up|devtools|list_tabs), click, double_click, right_click, middle_click, move, drag, type, key (e.g. 'ctrl+l', 'alt+tab', 'return'), scroll (dy, optional dx), clipboard_get, clipboard_set, pill (show a clean Sky-style floating status pill on screen), callout / highlight / point (circle or box an area on screen with a floating pill label to show the user something), wait (ms), hide_overlay, applescript (macOS). Coordinates x/y/w/h accept normalized 0..1 or screen pixels.",
+        "description": "Control the desktop: any app, window or browser. Start with inspect_state (active window, open windows, clickable elements); it is much cheaper than a screenshot. Put a known sequence of steps in one batch call. click_text clicks a visible label. screenshot returns an image path: open it with read_file only when layout matters. callout, highlight, point and pill show the user something on screen. applescript is macOS only. Coordinates are 0..1 or screen pixels.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -582,7 +611,7 @@ fn computer_use_tool() -> Value {
                 },
                 "continue_on_error": {"type": "boolean"},
                 "app": {"type": "string", "description": "App or window name/class (e.g. 'firefox', 'chrome', 'konsole', 'files')."},
-                "title": {"type": "string", "description": "Window title substring to match."},
+                "title": {"type": "string"},
                 "window_op": {"type": "string", "enum": ["focus", "activate", "maximize", "minimize", "close", "move_resize"]},
                 "bounds": {
                     "type": "object",
@@ -593,25 +622,25 @@ fn computer_use_tool() -> Value {
                         "height": {"type": "integer"}
                     }
                 },
-                "browser": {"type": "string", "description": "Target browser ('firefox', 'chrome', 'chromium', 'brave', 'edge', 'safari')."},
+                "browser": {"type": "string"},
                 "browser_action": {
                     "type": "string",
                     "enum": ["open_url", "new_tab", "close_tab", "next_tab", "prev_tab", "address_bar", "navigate", "back", "forward", "refresh", "reload", "find", "history", "scroll_down", "scroll_up", "zoom_in", "zoom_out", "devtools", "list_tabs"]
                 },
                 "url": {"type": "string"},
-                "x": {"type": "number", "description": "Normalized 0..1 or screen pixel X coordinate."},
-                "y": {"type": "number", "description": "Normalized 0..1 or screen pixel Y coordinate."},
-                "w": {"type": "number", "description": "Optional highlight box width (0..1 or pixels) for callout/highlight."},
-                "h": {"type": "number", "description": "Optional highlight box height (0..1 or pixels) for callout/highlight."},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "w": {"type": "number", "description": "Box width for callout or highlight."},
+                "h": {"type": "number", "description": "Box height for callout or highlight."},
                 "to_x": {"type": "number"},
                 "to_y": {"type": "number"},
                 "text": {"type": "string", "description": "Text to type, search, copy, match in click_text, or show in pill/callout."},
-                "combo": {"type": "string", "description": "Key or shortcut combo like 'return', 'ctrl+l', 'ctrl+t', 'alt+left', 'super'."},
+                "combo": {"type": "string", "description": "Such as 'return', 'ctrl+l', 'alt+left'."},
                 "dx": {"type": "integer"},
                 "dy": {"type": "integer"},
-                "ms": {"type": "integer", "description": "Wait duration in milliseconds (10..10000)."},
-                "ttl": {"type": "number", "description": "Duration in seconds for pill/callout visibility (default 5.5)."},
-                "max_width": {"type": "integer", "description": "Optional max JPEG width for screenshot (default 1280)."},
+                "ms": {"type": "integer", "description": "10..10000"},
+                "ttl": {"type": "number", "description": "Seconds a pill or callout stays (default 5.5)."},
+                "max_width": {"type": "integer", "description": "Screenshot width (default 1280)."},
                 "max_items": {"type": "integer", "description": "Max UI elements. Use a small value for a quick check; increase it when a control is missing. On Linux inspect_state accepts 0 for windows only."},
                 "script": {"type": "string"}
             },

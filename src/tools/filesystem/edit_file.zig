@@ -2,6 +2,7 @@ const std = @import("std");
 const file_mutation_contract = @import("../../core/tooling/file_mutation_contract.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
+const tool_repair = @import("../../core/tool_repair/tool_repair.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 
@@ -40,7 +41,14 @@ pub fn decode(
     const obj = parsed.value.object;
     const path = args.requiredString(obj, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
 
-    if (obj.get("edits")) |edits_val| {
+    // An empty list beside a single replacement is a placeholder for it.
+    const single = if (obj.get("old_string")) |old| old == .string and old.string.len != 0 else false;
+    const placeholder = if (obj.get("edits")) |value| single and value == .array and value.array.items.len == 0 else false;
+    if (!placeholder) if (obj.get("edits")) |edits_val| {
+        // Running only the list would drop the other replacement and still report success.
+        if (single) {
+            return .{ .failure = try ctx.allocator.dupe(u8, "edit_file takes either old_string and new_string, or edits, not both. Put every replacement in edits.") };
+        }
         if (edits_val != .array or edits_val.array.items.len == 0) {
             return .{ .failure = try ctx.allocator.dupe(u8, "edit_file field \"edits\" must be a non-empty array") };
         }
@@ -85,7 +93,7 @@ pub fn decode(
         };
         committed = true;
         return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
-    }
+    };
 
     const old = args.requiredString(obj, "old_string") catch |err| return .{ .failure = try args.takeFailure(err) };
     const new = args.requiredString(obj, "new_string") catch |err| return .{ .failure = try args.takeFailure(err) };
@@ -110,6 +118,26 @@ pub fn decode(
         .edits = &.{},
     };
     return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
+}
+
+/// Repairs the items of `edits` as the shared layer repairs the flat fields.
+pub const input_rules: tool_repair.ToolRules = .{ .repair_fn = repairEdits };
+
+const item_contract: tool_repair.Contract = .{ .fields = &.{
+    .{ .name = "old_string", .expected = .string, .required = true },
+    .{ .name = "new_string", .expected = .string, .required = true },
+    .{ .name = "replace_all", .expected = .boolean },
+} };
+
+fn repairEdits(_: ?*const anyopaque, arena: Allocator, object: *std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    const edits = object.getPtr("edits") orelse return null;
+    if (edits.* != .array) return null;
+    var changed = false;
+    for (edits.array.items) |*item| {
+        if (item.* != .object) continue;
+        if (try tool_repair.repairItem(arena, item_contract, &item.object)) changed = true;
+    }
+    return if (changed) "edits" else null;
 }
 
 fn inputDeinit(ptr: *anyopaque, alloc: Allocator) void {

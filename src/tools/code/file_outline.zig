@@ -255,6 +255,14 @@ fn symbolText(trimmed: []const u8) []const u8 {
     return if (text.len == 0) trimmed else text;
 }
 
+/// Whether `line` defines something, by the outline's own rules. `next` is
+/// the next line that is not blank, trimmed. Markdown headings define nothing.
+pub fn definesSymbol(language: Language, line: []const u8, next: []const u8) bool {
+    const trimmed = std.mem.trim(u8, line, " \t");
+    if (language == .markdown or trimmed.len == 0) return false;
+    return isSymbol(language, line, trimmed, next);
+}
+
 fn isSymbol(language: Language, line: []const u8, trimmed: []const u8, next: []const u8) bool {
     if (language != .markdown and isComment(language, trimmed)) return false;
     return switch (language) {
@@ -308,7 +316,7 @@ fn isIdentStart(byte: u8) bool {
     return std.ascii.isAlphabetic(byte) or byte == '_' or byte == '$' or byte >= 0x80;
 }
 
-fn isIdentByte(byte: u8) bool {
+pub fn isIdentByte(byte: u8) bool {
     return isIdentStart(byte) or std.ascii.isDigit(byte);
 }
 

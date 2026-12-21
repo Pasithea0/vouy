@@ -24,11 +24,10 @@ try {
   Invoke-WebRequest "$site/releases/$version/$archive" -OutFile $zipPath -UseBasicParsing
 
   $want = ($sumsText -split "`n" | Where-Object { $_ -match "\s+\*?$archive\s*$" } | Select-Object -First 1)
-  if ($want) {
-    $expected = ($want.Trim() -split '\s+')[0].ToLower()
-    $actual = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
-    if ($actual -ne $expected) { throw "Checksum mismatch for $archive (expected $expected, got $actual)." }
-  }
+  if (-not $want) { throw "No checksum published for $archive, so it was not installed." }
+  $expected = ($want.Trim() -split '\s+')[0].ToLower()
+  $actual = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+  if ($actual -ne $expected) { throw "Checksum mismatch for $archive (expected $expected, got $actual)." }
 
   $bin = Join-Path $env:LOCALAPPDATA "Programs\vouy\bin"
   New-Item -ItemType Directory -Force -Path $bin | Out-Null

@@ -630,7 +630,7 @@ fn effective_interact_yield_time(has_input: bool, requested_ms: u32) u32 {
     if (!has_input) {
         return @min(
             @max(requested_ms, managed_contract.default_wait_ceiling_ms),
-            managed_contract.max_yield_time_ms,
+            managed_contract.max_wait_ceiling_ms,
         );
     }
     return @min(requested_ms, managed_contract.max_yield_time_ms);
@@ -976,17 +976,11 @@ fn validateRun(
 ) tool_dispatch.DispatchError!?[]u8 {
     if (argument_problem(input)) |problem| return try ctx.allocator.dupe(u8, problem);
     _ = resolveCwd(arena, ctx, input.cwd) catch |err| {
-        return try ctx.allocator.print(
-            "shell run cwd is invalid: {s}",
-            .{@errorName(err)},
-        );
+        return try cwdProblem(ctx, input.cwd, err);
     };
     if (!input.tty) {
         _ = commandEnvironment(arena, ctx, input.profile) catch |err| {
-            return try ctx.allocator.print(
-                "shell run profile is invalid: {s}",
-                .{@errorName(err)},
-            );
+            return try ctx.allocator.dupe(u8, profileProblem(err));
         };
     }
     return null;
@@ -1028,20 +1022,14 @@ fn callRun(
     const request_arena = request_arena_state.allocator();
     const cwd = resolveCwd(request_arena, ctx, input.cwd) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return .{ .failure = try ctx.allocator.print(
-            "shell run cwd is invalid: {s}",
-            .{@errorName(err)},
-        ) };
+        return .{ .failure = try cwdProblem(ctx, input.cwd, err) };
     };
     const environment = commandEnvironment(
         request_arena,
         ctx,
         input.profile,
     ) catch |err| {
-        return .{ .failure = try ctx.allocator.print(
-            "shell run profile is invalid: {s}",
-            .{@errorName(err)},
-        ) };
+        return .{ .failure = try ctx.allocator.dupe(u8, profileProblem(err)) };
     };
     // The run keeps the placement that admission approved. A placement the
     // policy now gives differently refuses the run before anything starts. A
@@ -1108,12 +1096,53 @@ fn callRun(
     const host_line: ?[]const u8 = if (comptime host_target.is_wasm) null else if (runtime.takeHostNoteAtEnd(execution_id, prepared.snapshot.state)) |note|
         try hostNoteLine(request_arena, note)
     else
-        null;
+        powershellHint(environment, prepared.snapshot);
     const result = try finishPrepared(withoutSteeringYield(ctx, input.yield_time_ms), runtime, &prepared, .run);
     return attachSnapshotNotice(ctx.allocator, result, reason_line, host_line) catch |err| {
         result.deinit(ctx.allocator);
         return err;
     };
+}
+
+/// How to repair a command that Windows PowerShell 5.1 refused for its syntax or its script policy.
+/// vouy never rewrites the command itself.
+fn powershellHint(environment: command_environment.Environment, snapshot: managed_execution.Snapshot) ?[]const u8 {
+    const path = switch (environment) {
+        .clean, .user => |value| value,
+        .legacy, .workspace_clean => return null,
+    };
+    const status = switch (snapshot.state) {
+        .completed => |value| value,
+        .running, .stopped, .lost => return null,
+    };
+    if (status == .exit_code and status.exit_code == 0) return null;
+    return powershellHintFor(path, snapshot.output_delta);
+}
+
+fn powershellHintFor(path: []const u8, output: []const u8) ?[]const u8 {
+    if (shell_resolver.shellKind(path) != .powershell) return null;
+    // The error ids are the same in every display language.
+    if (shell_resolver.isWindowsPowerShell(path) and
+        std.mem.find(u8, output, "InvalidEndOfLine") != null and
+        (std.mem.find(u8, output, "'&&'") != null or std.mem.find(u8, output, "'||'") != null))
+    {
+        return "vouy: nothing ran. This shell is Windows PowerShell 5.1, which has no && or ||. Write `a; if ($?) { b }` for `a && b`, and `a; if (-not $?) { b }` for `a || b`.";
+    }
+    if (std.mem.find(u8, output, "UnauthorizedAccess") != null and std.mem.find(u8, output, ".ps1") != null) {
+        return "vouy: this PC's script policy blocks .ps1 files. Call the .cmd shim instead, such as npm.cmd or npx.cmd.";
+    }
+    return null;
+}
+
+test "a refused && in Windows PowerShell 5.1 gets a repair hint, and other failures none" {
+    const old = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    const refused = "The token '&&' is not a valid statement separator in this version.\n    + FullyQualifiedErrorId : InvalidEndOfLine\n";
+    try std.testing.expect(std.mem.find(u8, powershellHintFor(old, refused).?, "if ($?)") != null);
+    try std.testing.expect(powershellHintFor(old, "error: '&&' in source") == null);
+    try std.testing.expect(powershellHintFor("C:\\Program Files\\PowerShell\\7\\pwsh.exe", refused) == null);
+    try std.testing.expect(powershellHintFor("/bin/zsh", refused) == null);
+    const blocked = "File C:\\nodejs\\npm.ps1 cannot be loaded.\n    + FullyQualifiedErrorId : UnauthorizedAccess\n";
+    try std.testing.expect(std.mem.find(u8, powershellHintFor(old, blocked).?, "npm.cmd") != null);
 }
 
 /// Whether vouy's own timeout ended the command (the snapshot's error is `TimeoutExpired`).
@@ -3505,6 +3534,35 @@ fn unavailable(
         u8,
         "{\"error\":{\"tool\":\"shell\",\"code\":\"unavailable\",\"retryable\":false}}",
     ) };
+}
+
+/// Why a run's `cwd` was refused, with the path the model passed.
+fn cwdProblem(ctx: tool_dispatch.DispatchContext, requested: ?[]const u8, err: anyerror) Allocator.Error![]u8 {
+    const shown = model_context_encoding.scalar(requested orelse ".");
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.FileNotFound => ctx.allocator.print("shell: the folder in cwd does not exist: {f}. Leave cwd out to run in the workspace.", .{shown}),
+        error.NotDir => ctx.allocator.print("shell: cwd is not a folder: {f}", .{shown}),
+        error.AccessDenied, error.PermissionDenied => ctx.allocator.print("shell: vouy may not open the folder in cwd: {f}", .{shown}),
+        else => ctx.allocator.print("shell: cwd cannot be used: {f} ({s})", .{ shown, @errorName(err) }),
+    };
+}
+
+fn profileProblem(err: anyerror) []const u8 {
+    return if (err == error.InvalidWorkspaceInput)
+        "shell: this workspace chooses the environment, so leave profile out"
+    else
+        "shell: the environment for this profile could not be prepared";
+}
+
+test "a refused cwd names the folder instead of a Zig error" {
+    const alloc = std.testing.allocator;
+    const ctx = tool_dispatch.DispatchContext{ .allocator = alloc };
+    const text = try cwdProblem(ctx, "no/such", error.FileNotFound);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "does not exist: ") != null);
+    try std.testing.expect(std.mem.find(u8, text, "no/such") != null);
+    try std.testing.expect(std.mem.find(u8, text, "FileNotFound") == null);
 }
 
 fn resolveCwd(
@@ -7171,7 +7229,7 @@ test "joinedNotice keeps the present lines in order and gives nothing when none 
     const alloc = std.testing.allocator;
     const all = (try joinedNotice(alloc, &.{ "snapshot notice", "vouy: ran on local because of your rule for echo*", "vouy: timed out after 1000 ms" })).?;
     defer alloc.free(all);
-    try std.testing.expectEqualStrings("snapshot notice\nfx: ran on local because of your rule for echo*\nfx: timed out after 1000 ms", all);
+    try std.testing.expectEqualStrings("snapshot notice\nvouy: ran on local because of your rule for echo*\nvouy: timed out after 1000 ms", all);
     const reason_only = (try joinedNotice(alloc, &.{ null, "vouy: ran isolated because of your folder rule for /w", null })).?;
     defer alloc.free(reason_only);
     try std.testing.expectEqualStrings("vouy: ran isolated because of your folder rule for /w", reason_only);

@@ -1,0 +1,84 @@
+name: Bug report
+description: Something in Vouy is broken or behaves in a way you did not expect.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Issues are public. Remove API keys, tokens, private code and personal details before you submit.
+  - type: input
+    id: version
+    attributes:
+      label: Vouy version
+      description: Find it in Settings, About, or run `vouy --version`.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS
+        - Windows
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: os_version
+    attributes:
+      label: OS version
+      placeholder: Windows 11, Ubuntu 24.04
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where it happens
+      options:
+        - Desktop app
+        - Command line
+        - Both
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: Provider and model
+      description: Write "none" if the bug does not involve a model.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open a project
+        2. Ask Vouy to ...
+        3. See ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead
+      description: You can drag screenshots into this box.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Paste the error text or the output of `vouy doctor --all`. Remove API keys, tokens and private paths first.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: I removed API keys, tokens and private details.
+          required: true
+        - label: I searched the open issues for the same bug.
+          required: true

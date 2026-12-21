@@ -462,8 +462,8 @@ pub const FileMutationActionIdentity = struct {
                 );
             },
             .edit => |edit| {
-                identity.first_argument_hash = hashIdentityField(edit.old_string);
-                identity.second_argument_hash = hashIdentityField(edit.new_string);
+                identity.first_argument_hash = hashEditSide(edit, .old_string);
+                identity.second_argument_hash = hashEditSide(edit, .new_string);
             },
         }
         return identity;
@@ -476,6 +476,39 @@ pub const FileMutationActionIdentity = struct {
         return std.meta.eql(a, b);
     }
 };
+
+/// One side of every replacement in the call, each with its length and its
+/// replace_all, so two calls that change a file in different ways differ.
+fn hashEditSide(edit: anytype, comptime side: enum { old_string, new_string }) types.ContentHash {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hashReplacement(&hasher, @field(edit, @tagName(side)), edit.replace_all);
+    for (edit.edits) |item| hashReplacement(&hasher, @field(item, @tagName(side)), item.replace_all);
+    var digest: types.ContentHash = undefined;
+    hasher.final(&digest);
+    return digest;
+}
+
+fn hashReplacement(hasher: *std.crypto.hash.sha2.Sha256, text: []const u8, replace_all: bool) void {
+    var head: [9]u8 = undefined;
+    std.mem.writeInt(u64, head[0..8], text.len, .little);
+    head[8] = @intFromBool(replace_all);
+    hasher.update(&head);
+    hasher.update(text);
+}
+
+test "a denied multi-edit does not stand for another multi-edit of the same file" {
+    const Case = struct {
+        fn of(new_string: []const u8, replace_all: bool) FileMutationActionIdentity {
+            var items = [_]file_mutation_contract.EditReplacement{
+                .{ .old_string = @constCast("a"), .new_string = @constCast(new_string), .replace_all = replace_all },
+            };
+            return .init("/x/f", .{ .edit = .{ .path = @constCast("/x/f"), .old_string = &.{}, .new_string = &.{}, .edits = &items } });
+        }
+    };
+    try std.testing.expect(Case.of("b", false).eql(Case.of("b", false)));
+    try std.testing.expect(!Case.of("b", false).eql(Case.of("c", false)));
+    try std.testing.expect(!Case.of("b", false).eql(Case.of("b", true)));
+}
 
 fn hashIdentityField(value: []const u8) types.ContentHash {
     var digest: types.ContentHash = undefined;
@@ -4641,7 +4674,7 @@ test "permission target resolution and outcome report unsupported tty shell to t
     };
     const with_path = (try permissionTargetResolutionFailureMessageTexts(arena, unsupported_call, error.UnsupportedShell)).?.model;
     try std.testing.expectEqualStrings(
-        "Unsupported shell \"/nonexistent_eb47_shell\"; supported shells: bash, zsh",
+        "Unsupported shell \"/nonexistent_eb47_shell\"; supported shells: bash, zsh, powershell",
         with_path,
     );
 
@@ -4652,7 +4685,7 @@ test "permission target resolution and outcome report unsupported tty shell to t
     };
     const bare_msg = (try permissionTargetResolutionFailureMessageTexts(arena, bare_shell_call, error.UnsupportedShell)).?.model;
     try std.testing.expectEqualStrings(
-        "Unsupported shell; supported shells: bash, zsh",
+        "Unsupported shell; supported shells: bash, zsh, powershell",
         bare_msg,
     );
 
@@ -4663,7 +4696,7 @@ test "permission target resolution and outcome report unsupported tty shell to t
         const outcome = try requestPermissionOutcome(input, arena, unsupported_call, mode, &.{});
         const failure = outcome.tool_failure orelse return error.TestExpectedToolFailure;
         try std.testing.expectEqualStrings(
-            "Unsupported shell \"/nonexistent_eb47_shell\"; supported shells: bash, zsh",
+            "Unsupported shell \"/nonexistent_eb47_shell\"; supported shells: bash, zsh, powershell",
             failure,
         );
     }
@@ -4676,7 +4709,7 @@ test "permission target resolution and outcome report unsupported tty shell to t
     const esc_msg = (try permissionTargetResolutionFailureMessageTexts(arena, esc_call, error.UnsupportedShell)).?.model;
     try std.testing.expect(std.mem.findScalar(u8, esc_msg, 0x1b) == null);
     try std.testing.expectEqualStrings(
-        "Unsupported shell \"/bin/sh&#x1b;]0;owned&#x07;\"; supported shells: bash, zsh",
+        "Unsupported shell \"/bin/sh&#x1b;]0;owned&#x07;\"; supported shells: bash, zsh, powershell",
         esc_msg,
     );
 
@@ -4687,12 +4720,12 @@ test "permission target resolution and outcome report unsupported tty shell to t
     };
     const relative_msg = (try permissionTargetResolutionFailureMessageTexts(arena, relative_call, error.RelativeShellPath)).?.model;
     try std.testing.expectEqualStrings(
-        "Shell path must be absolute \"bin/zsh\"; supported shells: bash, zsh",
+        "Shell path must be absolute \"bin/zsh\"; supported shells: bash, zsh, powershell",
         relative_msg,
     );
     const relative_outcome = try requestPermissionOutcome(input, arena, relative_call, .auto, &.{});
     try std.testing.expectEqualStrings(
-        "Shell path must be absolute \"bin/zsh\"; supported shells: bash, zsh",
+        "Shell path must be absolute \"bin/zsh\"; supported shells: bash, zsh, powershell",
         relative_outcome.tool_failure orelse return error.TestExpectedToolFailure,
     );
 
@@ -4703,12 +4736,12 @@ test "permission target resolution and outcome report unsupported tty shell to t
     };
     const empty_shell_msg = (try permissionTargetResolutionFailureMessageTexts(arena, empty_shell_call, error.RelativeShellPath)).?.model;
     try std.testing.expectEqualStrings(
-        "Shell path must be absolute; supported shells: bash, zsh",
+        "Shell path must be absolute; supported shells: bash, zsh, powershell",
         empty_shell_msg,
     );
     const empty_shell_outcome = try requestPermissionOutcome(input, arena, empty_shell_call, .auto, &.{});
     try std.testing.expectEqualStrings(
-        "Shell path must be absolute; supported shells: bash, zsh",
+        "Shell path must be absolute; supported shells: bash, zsh, powershell",
         empty_shell_outcome.tool_failure orelse return error.TestExpectedToolFailure,
     );
 
@@ -4719,7 +4752,7 @@ test "permission target resolution and outcome report unsupported tty shell to t
     };
     const missing_login_msg = (try permissionTargetResolutionFailureMessageTexts(arena, missing_login_call, error.MissingLoginShell)).?.model;
     try std.testing.expectEqualStrings(
-        "Missing login shell; supported shells: bash, zsh",
+        "Missing login shell; supported shells: bash, zsh, powershell",
         missing_login_msg,
     );
 }

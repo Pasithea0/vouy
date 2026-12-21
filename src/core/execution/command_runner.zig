@@ -20,7 +20,9 @@ const shell_resolver = @import("../terminal/shell_resolver.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const darwin_process_spawn = @import("../shared/darwin_process_spawn.zig");
 const child_env = @import("../child_env/child_env.zig");
+const winproc = @import("../shared/winproc.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
+const is_windows = builtin.target.os.tag == .windows;
 
 const Allocator = std.mem.Allocator;
 pub const CommandOutputStream = command_contract.CommandOutputStream;
@@ -2398,9 +2400,7 @@ fn executeRawInvocation(
     cwd: []const u8,
     invocation: *const shell_resolver.Invocation,
 ) !command_contract.RunCommandResult {
-    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
-        return error.InvalidCommandEnvironment;
-    }
+    if (comptime builtin.target.os.tag == .wasi) return error.InvalidCommandEnvironment;
     const result = try executeProcessWithScript(
         scratch,
         cfg,
@@ -3406,17 +3406,20 @@ const OutputChunkEmitter = struct {
         };
 
         var line_start: usize = 0;
-        while (std.mem.findScalarPos(u8, pending.items, line_start, '\n')) |newline_index| {
+        while (std.mem.findScalarPos(u8, pending.items, line_start, '\n')) |first_newline| {
             if (self.liveDeliveryEnded(cfg)) {
                 self.suppressPresentation(error.OutputDrainInterrupted);
                 return;
             }
-            const line = pending.items[line_start .. newline_index + 1];
-            emitOutputChunk(ctx, callback, cfg.output_chunk_lifecycle_id, stream, line, cfg.callback_projection) catch |err| {
+            // Whole lines go out together: each callback can cost a system
+            // call or a protocol message, too much for one per line.
+            const window = pending.items[line_start..@min(pending.items.len, line_start + pending_output_flush_bytes)];
+            const end = if (std.mem.lastIndexOfScalar(u8, window, '\n')) |last| line_start + last + 1 else first_newline + 1;
+            emitOutputLines(ctx, callback, cfg.output_chunk_lifecycle_id, stream, pending.items[line_start..end], cfg.callback_projection) catch |err| {
                 self.suppressPresentation(err);
                 return;
             };
-            line_start = newline_index + 1;
+            line_start = end;
         }
         if (line_start > 0) {
             const remaining = pending.items.len - line_start;
@@ -3598,6 +3601,8 @@ const ProcessObserver = struct {
     stdout: std.Io.File,
     stderr: std.Io.File,
     detached_pipes: bool = false,
+    /// On Windows, the job that holds the command's process tree, for a stop.
+    tree: if (is_windows) ?std.os.windows.HANDLE else void = if (is_windows) null else {},
 
     fn init(child: *std.process.Child) !ProcessObserver {
         const process_id = child.id orelse return error.SpawnFailed;
@@ -3615,10 +3620,12 @@ const ProcessObserver = struct {
             .stdout = stdout,
             .stderr = stderr,
             .detached_pipes = detached_pipes,
+            .tree = if (comptime is_windows) winproc.openTree(process_id) else {},
         };
     }
 
     fn deinit(self: *ProcessObserver) void {
+        if (comptime is_windows) winproc.closeTree(self.tree);
         if (self.detached_pipes) {
             self.stdout.close(self.waiter.io);
             self.stderr.close(self.waiter.io);
@@ -3632,7 +3639,17 @@ const ProcessObserver = struct {
     }
 
     fn observe(self: *ProcessObserver) ?command_contract.CommandStatus {
-        if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return null;
+        if (comptime builtin.target.os.tag == .wasi) return null;
+        // No task waits for the child here, so ask Windows. The handle stays
+        // open until `closeExited`.
+        if (comptime is_windows) return switch (winproc.wait(self.process_id, false)) {
+            .running => null,
+            .exited => |code| blk: {
+                self.waiter.completed_ms = io_mod.milliTimestamp();
+                break :blk statusFromTerm(.{ .exited = code });
+            },
+            .failed => indeterminateStatus(error.Unexpected),
+        };
         if (!self.waiter.isReady()) return null;
         const term = self.waiter.awaitReady() catch |err| {
             return indeterminateStatus(err);
@@ -3648,6 +3665,13 @@ const ProcessObserver = struct {
             self.waiter.awaitDiscard();
             return self.observe().?;
         }
+        if (comptime is_windows) {
+            defer self.closeExited();
+            return switch (winproc.wait(self.process_id, true)) {
+                .exited => |code| statusFromTerm(.{ .exited = code }),
+                .running, .failed => indeterminateStatus(error.Unexpected),
+            };
+        }
         const term = self.waiter.child.wait(self.waiter.io) catch |err| {
             return switch (source) {
                 .natural => blk: {
@@ -3662,6 +3686,13 @@ const ProcessObserver = struct {
             };
         };
         return statusFromTerm(term);
+    }
+
+    /// Windows only: closes the handles of a child whose exit was read. It is
+    /// unlisted first, so no stop reaches a handle that another process took.
+    fn closeExited(self: *ProcessObserver) void {
+        if (self.waiter.door_slot) |slot| process_group.release(slot);
+        cleanupChild(self.waiter.child);
     }
 
     fn statusFromTerm(
@@ -3704,7 +3735,9 @@ const ProcessObserver = struct {
         protocol: TerminationProtocol,
         intent: TerminationIntent,
     ) !void {
-        if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        // The handle stays open: the exit is still to be read.
+        if (comptime is_windows) return winproc.terminateTree(self.tree, self.process_id);
+        if (builtin.target.os.tag == .wasi) {
             self.waiter.child.kill(self.waiter.io);
             return;
         }
@@ -3717,7 +3750,11 @@ const ProcessObserver = struct {
     }
 
     fn abort(self: *ProcessObserver, process_group_id: ?std.posix.pid_t) void {
-        if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        if (comptime is_windows) {
+            winproc.terminateTree(self.tree, self.process_id);
+            return self.closeExited();
+        }
+        if (builtin.target.os.tag == .wasi) {
             cleanupChild(self.waiter.child);
             return;
         }
@@ -3794,7 +3831,9 @@ fn collectOutput(
                     emitter.live_until_ms = drain.liveUntilMs(deadline_ms);
                     natural_drain = drain;
                 }
-                if (process_group_id) |pid| {
+                // On Windows what the command left running, such as an app it
+                // opened, runs on until vouy exits; the drain below is bounded.
+                if (comptime !is_windows) if (process_group_id) |pid| {
                     if (source.* == .natural) {
                         terminateRemainingProcessGroup(pid);
                         debug_trace.logf(
@@ -3809,7 +3848,7 @@ fn collectOutput(
                             .{@tagName(source.*)},
                         );
                     }
-                }
+                };
             }
         }
         if (natural_drain == null) {
@@ -4096,12 +4135,14 @@ fn waitForCollectedProcess(
         if (comptime builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
             observer.waiter.awaitDiscard();
         }
+        if (comptime is_windows) observer.closeExited();
         return status;
     }
     const status = try observer.awaitTermination(source);
-    if (process_group_id) |pid| {
+    // On Windows the id is a handle, closed by now.
+    if (comptime !is_windows) if (process_group_id) |pid| {
         terminateRemainingProcessGroup(pid);
-    }
+    };
     return status;
 }
 
@@ -4323,6 +4364,41 @@ fn updateTerminationSignal(
             }
         }
     }
+}
+
+/// Delivers whole lines in one callback. A projection that drops unsafe text
+/// drops only the lines that are unsafe, so then they go one by one.
+fn emitOutputLines(
+    ctx: *anyopaque,
+    callback: CommandOutputCallback,
+    lifecycle_id: ?types.ToolLifecycleId,
+    stream: CommandOutputStream,
+    lines: []const u8,
+    projection: CallbackProjection,
+) !void {
+    if (projection == .raw or text_utils.isModelSafeText(lines)) return callback(ctx, lifecycle_id, stream, lines);
+    var rest = lines;
+    while (std.mem.findScalar(u8, rest, '\n')) |newline| : (rest = rest[newline + 1 ..]) {
+        try emitOutputChunk(ctx, callback, lifecycle_id, stream, rest[0 .. newline + 1], projection);
+    }
+}
+
+test "live output groups whole lines, and drops only the unsafe ones" {
+    const Capture = struct {
+        calls: usize = 0,
+        bytes: std.ArrayList(u8) = .empty,
+        fn onChunk(raw: *anyopaque, _: ?types.ToolLifecycleId, _: CommandOutputStream, chunk: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try self.bytes.appendSlice(std.testing.allocator, chunk);
+        }
+    };
+    var capture: Capture = .{};
+    defer capture.bytes.deinit(std.testing.allocator);
+    try emitOutputLines(&capture, Capture.onChunk, null, .stdout, "a\nb\n", .model_safe);
+    try std.testing.expectEqual(@as(usize, 1), capture.calls);
+    try emitOutputLines(&capture, Capture.onChunk, null, .stdout, "c\n\xff\nd\n", .model_safe);
+    try std.testing.expectEqualStrings("a\nb\nc\nd\n", capture.bytes.items);
 }
 
 fn emitOutputChunk(
@@ -7201,8 +7277,9 @@ test "natural completion ends live delivery of drained output at a cancel" {
     const pid_name = "burst-daemon.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
-    // After the command exits, the daemon writes 200 lines at once, and the
-    // reader takes 20 ms per line and cancels at the 20th.
+    // After the command exits, the daemon writes 200 lines at once, each long
+    // enough for a callback of its own, and the reader takes 20 ms per line
+    // and cancels at the 20th.
     const command = try alloc.print(
         "python3 -c 'import os,time\n" ++
             "ready_r,ready_w=os.pipe()\n" ++
@@ -7212,7 +7289,7 @@ test "natural completion ends live delivery of drained output at a cancel" {
             " with open(\"{s}\",\"w\") as f: f.write(str(os.getpid()))\n" ++
             " os.write(ready_w,b\"R\"); os.close(ready_w)\n" ++
             " time.sleep(0.3)\n" ++
-            " os.write(1,b\"\".join(b\"DAEMON-LINE-%03d\\n\" % i for i in range(200)))\n" ++
+            " os.write(1,b\"\".join(b\"DAEMON-LINE-%03d\" % i + b\"x\"*3000 + b\"\\n\" for i in range(200)))\n" ++
             " time.sleep(30)\n" ++
             " os._exit(0)\n" ++
             "os.close(ready_w)\n" ++
@@ -7362,21 +7439,21 @@ test "output emitter delivers each line once and flushes the last partial line a
     emitter.emitPending(alloc, &emitter.stdout_pending, .stdout, "one\ntw", cfg, false);
     emitter.emitPending(alloc, &emitter.stdout_pending, .stdout, "o\nthree\nfour", cfg, false);
     try std.testing.expectEqualStrings("one\ntwo\nthree\n", recorder.delivered.items);
-    try std.testing.expectEqual(@as(usize, 3), recorder.calls);
+    try std.testing.expectEqual(@as(usize, 2), recorder.calls);
 
     // Once live delivery has ended, the final flush still delivers the last
     // partial line.
     emitter.live_until_ms = 0;
     emitter.flush(alloc, cfg);
     try std.testing.expectEqualStrings("one\ntwo\nthree\nfour", recorder.delivered.items);
-    try std.testing.expectEqual(@as(usize, 4), recorder.calls);
+    try std.testing.expectEqual(@as(usize, 3), recorder.calls);
 
     // Later lines are collected by the caller but no longer delivered live.
     var ended: OutputChunkEmitter = .{ .live_until_ms = 0 };
     defer ended.deinit(alloc);
     ended.emitPending(alloc, &ended.stdout_pending, .stdout, "late\n", cfg, false);
     try std.testing.expect(ended.presentation_suppressed);
-    try std.testing.expectEqual(@as(usize, 4), recorder.calls);
+    try std.testing.expectEqual(@as(usize, 3), recorder.calls);
 }
 
 test "natural completion marks output incomplete when the deadline cuts leftover output" {

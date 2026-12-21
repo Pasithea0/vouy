@@ -3,7 +3,10 @@ pub fn provider_icon(provider: &str, model: &str) -> Option<&'static str> {
     let m = model.to_lowercase();
     let pick = |s: &str| -> Option<&'static str> {
         Some(match s {
+            // Not Meta's, and it has no logo here.
+            x if x.contains("llama-cpp") || x.contains("llama.cpp") => return None,
             x if x.contains("volcengine") => "volcengine",
+            x if x.contains("byteplus") => "bytedance",
             x if x.contains("tencent") => "tencent",
             x if x.contains("baidu") => "baidu",
             x if x.contains("hyperbolic") => "hyperbolic",
@@ -52,11 +55,33 @@ pub fn provider_icon(provider: &str, model: &str) -> Option<&'static str> {
             _ => return None,
         })
     };
-    let generic = ["gateway", "ollama", "openrouter", "together", "fireworks", "groq", "cerebras", "lmstudio", "github", "huggingface", "deepseek-proxy"];
+    let generic = ["gateway", "requesty", "kilo", "poe", "nano-gpt", "wandb", "digitalocean", "scaleway", "ovhcloud", "friendli", "featherless", "parasail", "nvidia", "hyperbolic", "vllm", "llama-cpp", "jan", "ollama", "openrouter", "together", "fireworks", "groq", "cerebras", "lmstudio", "github", "huggingface", "deepseek-proxy"];
     if generic.iter().any(|g| p.contains(g)) {
         return pick(&m).or_else(|| pick(&p));
     }
     pick(&p).or_else(|| pick(&m))
+}
+
+/// The maker's own colour. Black and white brands return none.
+pub fn color(icon: &str) -> Option<u32> {
+    Some(match icon {
+        "anthropic" | "claude" => 0xd97757,
+        "gemini" | "google" | "vertexai" => 0x3b78e7,
+        "deepseek" => 0x4d6bfe,
+        "openrouter" => 0x6467f2,
+        "githubcopilot" => 0x8250df,
+        "mistral" => 0xfa520f,
+        "groq" => 0xe8472f,
+        "nvidia" => 0x5e9400,
+        "meta" => 0x0668e1,
+        "qwen" | "alibaba" => 0x615ced,
+        "cohere" => 0x39594d,
+        "perplexity" => 0x1f8a93,
+        "cloudflare" => 0xe06c0a,
+        "minimax" => 0xe2336b,
+        "lmstudio" => 0x5a4fdc,
+        _ => return None,
+    })
 }
 
 pub fn icon_path(name: &str) -> String {

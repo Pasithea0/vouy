@@ -344,7 +344,35 @@ const zsh_command_prelude = zsh_unshadow_builtin ++ "\\builtin unsetopt equals; 
 /// any non-ASCII output (file names, compiler messages) reached vouy as
 /// mojibake. UTF-8 output, in a `try` since a process without a console can
 /// refuse the change.
-const powershell_command_prelude = "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; ";
+const powershell_command_prelude = "try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding } catch {}; ";
+
+/// `-Command` alone turns every failed program's exit code into 1. This ends
+/// the shell with the program's own code when the last command failed. It
+/// starts after an empty line, so a trailing comment, here-string or backtick
+/// of the command cannot take it in, and the command's text is unchanged.
+const powershell_command_suffix = "\n\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }";
+
+fn powershellCommand(alloc: Allocator, command: []const u8) Allocator.Error![]u8 {
+    return std.mem.concat(alloc, u8, &.{ powershell_command_prelude, command, powershell_command_suffix });
+}
+
+/// Whether `path` is Windows PowerShell 5.1, which rejects `&&` and `||`, and
+/// not PowerShell 7 (pwsh.exe).
+pub fn isWindowsPowerShell(path: []const u8) bool {
+    const start = if (std.mem.lastIndexOfAny(u8, path, "/\\")) |index| index + 1 else 0;
+    return std.ascii.eqlIgnoreCase(path[start..], "powershell.exe");
+}
+
+/// What the model must know to write a command for the shell at `path`, or
+/// null for a shell that takes the usual POSIX syntax.
+pub fn syntaxAdvice(path: []const u8) ?[]const u8 {
+    if (shellKind(path) != .powershell) return null;
+    return if (isWindowsPowerShell(path))
+        "Windows PowerShell 5.1, not bash. && and || are errors: use `a; if ($?) { b }`. Use $env:NAME, $null, and single quotes for literal text. " ++
+            "stderr is captured already, so do not add 2>&1 to a program. If a .ps1 shim is blocked, call the .cmd (npm.cmd)."
+    else
+        "PowerShell 7, not bash. && and || work. Use $env:NAME, $null, and single quotes for literal text.";
+}
 
 const runner_launch_shell = "/bin/sh";
 
@@ -376,7 +404,7 @@ pub fn capturedInvocation(
             invocation.setCommand(if (shellKind(path) == .zsh)
                 try std.mem.concat(alloc, u8, &.{ zsh_command_prelude, command })
             else if (invocation.kind == .powershell)
-                try std.mem.concat(alloc, u8, &.{ powershell_command_prelude, command })
+                try powershellCommand(alloc, command)
             else
                 command);
             return invocation;
@@ -393,7 +421,7 @@ pub fn capturedInvocation(
             const effective_command = if (shellKind(path) == .zsh)
                 try std.mem.concat(alloc, u8, &.{ zsh_command_prelude, captured_zsh_user_prelude, command })
             else if (invocation.kind == .powershell)
-                try std.mem.concat(alloc, u8, &.{ powershell_command_prelude, command })
+                try powershellCommand(alloc, command)
             else
                 command;
             invocation.setCommand(effective_command);
@@ -1298,12 +1326,22 @@ test "shell_resolver recognizes powershell and builds -Command argv" {
         &.{ "/usr/local/bin/pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command" },
         clean.argv()[0..5],
     );
-    try std.testing.expectEqualStrings(powershell_command_prelude ++ "Write-Output clean", clean.argv()[5]);
+    try std.testing.expectEqualStrings(powershell_command_prelude ++ "Write-Output clean" ++ powershell_command_suffix, clean.argv()[5]);
     const user = try capturedInvocation(arena, .{ .user = "/usr/local/bin/pwsh" }, "Write-Output user");
     try std.testing.expectEqualSlices(
         []const u8,
         &.{ "/usr/local/bin/pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command" },
         user.argv()[0..5],
     );
-    try std.testing.expectEqualStrings(powershell_command_prelude ++ "Write-Output user", user.argv()[5]);
+    try std.testing.expectEqualStrings(powershell_command_prelude ++ "Write-Output user" ++ powershell_command_suffix, user.argv()[5]);
+}
+
+test "shell_resolver tells Windows PowerShell 5.1 from PowerShell 7" {
+    const old = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\PowerShell.exe";
+    const new = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+    try std.testing.expect(isWindowsPowerShell(old));
+    try std.testing.expect(!isWindowsPowerShell(new));
+    try std.testing.expect(std.mem.find(u8, syntaxAdvice(old).?, "&& and || are errors") != null);
+    try std.testing.expect(std.mem.find(u8, syntaxAdvice(new).?, "&& and || work") != null);
+    try std.testing.expect(syntaxAdvice("/bin/zsh") == null);
 }

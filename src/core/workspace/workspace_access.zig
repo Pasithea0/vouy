@@ -524,10 +524,7 @@ fn resolveAbsoluteInput(alloc: Allocator, primary_directory: []const u8, input_p
     {
         return error.InvalidPath;
     }
-    return if (std.Io.Dir.path.isAbsolute(input_path))
-        std.Io.Dir.path.resolveAlloc(alloc, &.{input_path})
-    else
-        std.Io.Dir.path.resolveAlloc(alloc, &.{ primary_directory, input_path });
+    return pathing.absoluteFrom(alloc, primary_directory, input_path);
 }
 
 const SavedResolution = struct {
@@ -583,10 +580,10 @@ fn canonicalExistingDirectory(
         return error.InvalidPath;
     }
 
-    const absolute = if (std.Io.Dir.path.isAbsolute(input_path))
+    const absolute = if (@import("builtin").target.os.tag != .windows and std.Io.Dir.path.isAbsolute(input_path))
         try alloc.dupe(u8, input_path)
     else
-        try std.Io.Dir.path.resolveAlloc(alloc, &.{ primary_directory, input_path });
+        try pathing.absoluteFrom(alloc, primary_directory, input_path);
     defer alloc.free(absolute);
 
     const canonical = io_mod.realpathAlloc(alloc, absolute) catch |err| switch (err) {

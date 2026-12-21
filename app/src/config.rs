@@ -374,6 +374,15 @@ fn anthropic_reasoning_efforts() -> Value {
     })
 }
 
+/// Claude 4.6 and later choose how much to think, and refuse a token budget.
+fn claude_reasoning_efforts(levels: &[&str]) -> Value {
+    levels.iter().map(|l| (l.to_string(), json!({"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": l}}))).collect::<Map<_, _>>().into()
+}
+
+fn has_thinking_budget(model: &Value) -> bool {
+    model["reasoning_efforts"].as_object().is_some_and(|e| e.values().any(|v| v["thinking"].get("budget_tokens").is_some()))
+}
+
 fn deepseek_reasoning_efforts() -> Value {
     json!({
         "low": {"thinking": {"type": "enabled"}},
@@ -394,6 +403,18 @@ fn provider_model_profile(name: &str, protocol: &str) -> (Value, Map<String, Val
                 "supports_vision": false,
                 "reasoning_efforts": efforts
             });
+            for m in ["deepseek-flash", "deepseek-v4-pro"] {
+                meta.insert(
+                    m.into(),
+                    json!({
+                        "context_window": 1000000,
+                        "max_output_tokens": 65536,
+                        "supports_tool_use": true,
+                        "supports_vision": false,
+                        "reasoning_efforts": deepseek_reasoning_efforts()
+                    }),
+                );
+            }
             meta.insert(
                 "deepseek-chat".into(),
                 json!({
@@ -417,38 +438,40 @@ fn provider_model_profile(name: &str, protocol: &str) -> (Value, Map<String, Val
             (defaults, meta)
         }
         "anthropic" => {
-            let defaults = json!({
-                "context_window": 200000,
-                "max_output_tokens": 16384,
-                "supports_tool_use": true,
-                "supports_vision": true,
-                "reasoning_efforts": anthropic_reasoning_efforts()
-            });
+            let model = |context: u32, efforts: Value| {
+                json!({
+                    "context_window": context,
+                    "max_output_tokens": 64000,
+                    "supports_tool_use": true,
+                    "supports_vision": true,
+                    "reasoning_efforts": efforts
+                })
+            };
+            let all = ["low", "medium", "high", "xhigh", "max"];
             for m in [
+                "claude-fable-5-2",
+                "claude-opus-5-6",
+                "claude-opus-5-5",
+                "claude-opus-5",
+                "claude-opus-4-8",
                 "claude-opus-4-7",
-                "claude-opus-4-6",
-                "claude-sonnet-4-6",
-                "claude-opus-4-5",
-                "claude-sonnet-4-5",
-                "claude-haiku-4-5",
-                "claude-opus-4-0",
-                "claude-sonnet-4-0",
-                "claude-3-7-sonnet-latest",
+                "claude-sonnet-5-6",
+                "claude-sonnet-5-5",
+                "claude-sonnet-5",
+                "claude-haiku-5-5",
             ] {
-                meta.insert(
-                    m.into(),
-                    json!({
-                        "context_window": 200000,
-                        "max_output_tokens": 64000,
-                        "supports_tool_use": true,
-                        "supports_vision": true,
-                        "reasoning_efforts": anthropic_reasoning_efforts()
-                    }),
-                );
+                meta.insert(m.into(), model(1_000_000, claude_reasoning_efforts(&all)));
             }
-            (defaults, meta)
+            for m in ["claude-opus-4-6", "claude-sonnet-4-6"] {
+                meta.insert(m.into(), model(1_000_000, claude_reasoning_efforts(&["low", "medium", "high", "max"])));
+            }
+            // The last one that needs a budget.
+            for m in ["claude-haiku-4-5", "claude-haiku-4-5-20251001"] {
+                meta.insert(m.into(), model(200_000, anthropic_reasoning_efforts()));
+            }
+            (model(200_000, claude_reasoning_efforts(&all)), meta)
         }
-        "openai" | "openrouter" | "copilot" | "github-models" => {
+        "openai" | "openrouter" | "copilot" => {
             let defaults = json!({
                 "context_window": 128000,
                 "max_output_tokens": 16384,
@@ -568,6 +591,25 @@ pub fn add_provider(name: &str, base_url: &str, protocol: &str, model: &str, nee
     save_settings(&s)
 }
 
+/// Points the CLI bridge's providers at the address it has in this run. One that
+/// `answers` at its saved address belongs to another running copy and stays.
+pub fn refresh_bridge_urls(names: &[&str], url_for: impl Fn(&str) -> Option<String>, answers: impl Fn(&str) -> bool) {
+    let mut s = settings();
+    let mut changed = false;
+    for name in names {
+        let Some(url) = url_for(name) else { continue };
+        let Some(p) = s["providers"].get_mut(*name) else { continue };
+        let saved = p["base_url"].as_str().unwrap_or("");
+        if saved != url && !answers(saved) {
+            p["base_url"] = json!(url);
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = save_settings(&s);
+    }
+}
+
 pub fn leave_apple_default() {
     if settings()["provider"].as_str() != Some("apple") {
         return;
@@ -602,6 +644,19 @@ pub fn migrate_legacy_model() {
             }
             let protocol = cfg["protocol"].as_str().unwrap_or("openai-chat-completions").to_string();
             let (defaults, preset_meta) = provider_model_profile(name, &protocol);
+            // Saved before Claude refused a thinking budget. Every turn would fail.
+            if name == "anthropic" {
+                if has_thinking_budget(&cfg["model_defaults"]) {
+                    cfg["model_defaults"] = defaults.clone();
+                    repaired = true;
+                }
+                for (id, fresh) in &preset_meta {
+                    if has_thinking_budget(&cfg["model_metadata"][id.as_str()]) && !has_thinking_budget(fresh) {
+                        cfg["model_metadata"][id.as_str()] = fresh.clone();
+                        repaired = true;
+                    }
+                }
+            }
             if defaults.get("reasoning_efforts").is_some() {
                 if !cfg["model_defaults"].is_object() {
                     cfg["model_defaults"] = defaults.clone();
@@ -962,18 +1017,21 @@ pub fn provider_console(name: &str) -> Option<&'static str> {
         "anthropic" => Some("https://platform.claude.com/settings/keys"),
         "gemini" => Some("https://aistudio.google.com/apikey"),
         "opencode-zen" => Some("https://opencode.ai/zen"),
+        "poe" => Some("https://poe.com/api/keys"),
+        "siliconflow-cn" => Some("https://cloud.siliconflow.cn/account/ak"),
+        "nano-gpt" => Some("https://nano-gpt.com/api"),
         _ => None,
     }
 }
 
-pub const PRESETS: [Preset; 37] = [
+pub const PRESETS: [Preset; 61] = [
     Preset { name: "copilot", label: "GitHub Copilot", url: "https://api.githubcopilot.com", protocol: 0, model: "gpt-4.1", key: false },
     Preset { name: "openrouter", label: "OpenRouter", url: "https://openrouter.ai/api/v1", protocol: 0, model: "openrouter/auto", key: true },
     Preset { name: "meta-muse", label: "Meta Muse", url: "https://api.meta.ai/v1", protocol: 0, model: "muse-spark-1.3", key: true },
-    Preset { name: "anthropic", label: "Anthropic (Claude Sonnet, Opus)", url: "https://api.anthropic.com/v1", protocol: 1, model: "claude-sonnet-4-5", key: true },
-    Preset { name: "deepseek", label: "DeepSeek", url: "https://api.deepseek.com/v1", protocol: 0, model: "deepseek-chat", key: true },
+    Preset { name: "anthropic", label: "Anthropic (Claude Sonnet, Opus)", url: "https://api.anthropic.com/v1", protocol: 1, model: "claude-sonnet-5-6", key: true },
+    Preset { name: "deepseek", label: "DeepSeek", url: "https://api.deepseek.com/v1", protocol: 0, model: "deepseek-flash", key: true },
     Preset { name: "xai", label: "xAI", url: "https://api.x.ai/v1", protocol: 0, model: "", key: true },
-    Preset { name: "gemini", label: "Google AI Studio", url: "https://generativelanguage.googleapis.com/v1beta/openai", protocol: 0, model: "gemini-2.5-flash", key: true },
+    Preset { name: "gemini", label: "Google AI Studio", url: "https://generativelanguage.googleapis.com/v1beta/openai", protocol: 0, model: "gemini-3.8-flash", key: true },
     Preset { name: "mistral", label: "Mistral", url: "https://api.mistral.ai/v1", protocol: 0, model: "mistral-large-latest", key: true },
     Preset { name: "groq", label: "Groq", url: "https://api.groq.com/openai/v1", protocol: 0, model: "", key: true },
     Preset { name: "cerebras", label: "Cerebras", url: "https://api.cerebras.ai/v1", protocol: 0, model: "", key: true },
@@ -983,17 +1041,16 @@ pub const PRESETS: [Preset; 37] = [
     Preset { name: "huggingface", label: "Hugging Face", url: "https://router.huggingface.co/v1", protocol: 0, model: "", key: true },
     Preset { name: "nebius", label: "Nebius", url: "https://api.tokenfactory.nebius.com/v1", protocol: 0, model: "", key: true },
     Preset { name: "sambanova", label: "SambaNova", url: "https://api.sambanova.ai/v1", protocol: 0, model: "", key: true },
-    Preset { name: "cohere", label: "Cohere", url: "https://api.cohere.ai/compatibility/v1", protocol: 0, model: "command-a-03-2025", key: true },
+    Preset { name: "cohere", label: "Cohere", url: "https://api.cohere.ai/compatibility/v1", protocol: 0, model: "command-a-plus-05-2026", key: true },
     Preset { name: "perplexity", label: "Perplexity", url: "https://api.perplexity.ai", protocol: 0, model: "sonar-pro", key: true },
     Preset { name: "requesty", label: "Requesty", url: "https://router.requesty.ai/v1", protocol: 0, model: "", key: true },
     Preset { name: "moonshot", label: "Moonshot Kimi", url: "https://api.moonshot.ai/v1", protocol: 0, model: "", key: true },
     Preset { name: "kimi-code", label: "Kimi Code", url: "https://api.kimi.com/coding/v1", protocol: 0, model: "kimi-for-coding", key: true },
-    Preset { name: "zai", label: "Z.ai GLM", url: "https://api.z.ai/api/paas/v4", protocol: 0, model: "glm-4.6", key: true },
-    Preset { name: "zai-coding", label: "Z.ai Coding Plan", url: "https://api.z.ai/api/coding/paas/v4", protocol: 0, model: "glm-4.6", key: true },
-    Preset { name: "qwen", label: "Alibaba Qwen", url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", protocol: 0, model: "qwen3-coder-plus", key: true },
-    Preset { name: "minimax", label: "MiniMax", url: "https://api.minimax.io/v1", protocol: 0, model: "MiniMax-M2", key: true },
+    Preset { name: "zai", label: "Z.ai GLM", url: "https://api.z.ai/api/paas/v4", protocol: 0, model: "glm-5.4", key: true },
+    Preset { name: "zai-coding", label: "Z.ai Coding Plan", url: "https://api.z.ai/api/coding/paas/v4", protocol: 0, model: "glm-5.4", key: true },
+    Preset { name: "qwen", label: "Alibaba Qwen", url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", protocol: 0, model: "qwen4-max", key: true },
+    Preset { name: "minimax", label: "MiniMax", url: "https://api.minimax.io/v1", protocol: 0, model: "MiniMax-M4", key: true },
     Preset { name: "mimo", label: "Xiaomi MiMo", url: "https://api.xiaomimimo.com/v1", protocol: 0, model: "", key: true },
-    Preset { name: "github-models", label: "GitHub Models", url: "https://models.github.ai/inference", protocol: 0, model: "openai/gpt-4.1", key: true },
     Preset { name: "opencode-zen", label: "OpenCode Zen", url: "https://opencode.ai/zen/v1", protocol: 0, model: "", key: true },
     Preset { name: "inception", label: "Inception", url: "https://api.inceptionlabs.ai/v1", protocol: 0, model: "", key: true },
     Preset { name: "venice", label: "Venice", url: "https://api.venice.ai/api/v1", protocol: 0, model: "", key: true },
@@ -1001,9 +1058,34 @@ pub const PRESETS: [Preset; 37] = [
     Preset { name: "chutes", label: "Chutes", url: "https://llm.chutes.ai/v1", protocol: 0, model: "", key: true },
     Preset { name: "baseten", label: "Baseten", url: "https://inference.baseten.co/v1", protocol: 0, model: "", key: true },
     Preset { name: "siliconflow", label: "SiliconFlow", url: "https://api.siliconflow.com/v1", protocol: 0, model: "", key: true },
+    Preset { name: "vercel-ai-gateway", label: "Vercel AI Gateway", url: "https://ai-gateway.vercel.sh/v1", protocol: 0, model: "", key: true },
+    Preset { name: "nvidia", label: "NVIDIA NIM", url: "https://integrate.api.nvidia.com/v1", protocol: 0, model: "", key: true },
+    Preset { name: "hyperbolic", label: "Hyperbolic", url: "https://api.hyperbolic.ai/inference/v1", protocol: 0, model: "glm-5.3-flash", key: true },
+    Preset { name: "kilo", label: "Kilo Gateway", url: "https://ai-gateway.kilo.ai/api/v1", protocol: 0, model: "", key: true },
+    Preset { name: "poe", label: "Poe", url: "https://api.poe.com/v1", protocol: 0, model: "", key: true },
+    Preset { name: "nano-gpt", label: "NanoGPT", url: "https://api.nano-gpt.com/api/v1", protocol: 0, model: "z-ai/glm-5.3", key: true },
+    Preset { name: "wandb", label: "CoreWeave Inference (W&B)", url: "https://api.inference.wandb.ai/v1", protocol: 0, model: "zai-org/GLM-5.3", key: true },
+    Preset { name: "digitalocean", label: "DigitalOcean", url: "https://inference.do-ai.run/v1", protocol: 0, model: "deepseek-v4.1-flash", key: true },
+    Preset { name: "scaleway", label: "Scaleway", url: "https://api.scaleway.ai/v1", protocol: 0, model: "", key: true },
+    Preset { name: "ovhcloud", label: "OVHcloud", url: "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1", protocol: 0, model: "", key: true },
+    Preset { name: "friendli", label: "Friendli", url: "https://api.friendli.ai/serverless/v1", protocol: 0, model: "zai-org/GLM-5.4", key: true },
+    Preset { name: "featherless", label: "Featherless", url: "https://api.featherless.ai/v1", protocol: 0, model: "Qwen/Qwen3.8-27B", key: true },
+    Preset { name: "parasail", label: "Parasail", url: "https://api.parasail.io/v1", protocol: 0, model: "", key: true },
+    Preset { name: "upstage", label: "Upstage Solar", url: "https://api.upstage.ai/v1", protocol: 0, model: "solar-pro-4", key: true },
+    Preset { name: "arcee", label: "Arcee", url: "https://api.arcee.ai/api/v1", protocol: 0, model: "", key: true },
+    Preset { name: "stepfun", label: "StepFun", url: "https://api.stepfun.com/v1", protocol: 0, model: "step-5", key: true },
+    Preset { name: "byteplus", label: "BytePlus ModelArk", url: "https://ark.ap-southeast.bytepluses.com/api/v3", protocol: 0, model: "dola-seed-2-1-turbo-260628", key: true },
+    Preset { name: "volcengine", label: "Volcengine Ark (China)", url: "https://ark.cn-beijing.volces.com/api/v3", protocol: 0, model: "doubao-seed-2-2-turbo-261215", key: true },
+    Preset { name: "zhipu", label: "Zhipu GLM (China)", url: "https://open.bigmodel.cn/api/paas/v4", protocol: 0, model: "glm-5.4", key: true },
+    Preset { name: "moonshot-cn", label: "Moonshot Kimi (China)", url: "https://api.moonshot.cn/v1", protocol: 0, model: "kimi-k3.1-pro", key: true },
+    Preset { name: "minimax-cn", label: "MiniMax (China)", url: "https://api.minimax.cn/v1", protocol: 0, model: "MiniMax-M4", key: true },
+    Preset { name: "siliconflow-cn", label: "SiliconFlow (China)", url: "https://api.siliconflow.cn/v1", protocol: 0, model: "", key: true },
     Preset { name: "lmstudio", label: "LM Studio", url: "http://localhost:1234/v1", protocol: 0, model: "", key: false },
     Preset { name: "ollama-local", label: "Ollama", url: "http://localhost:11434/v1", protocol: 0, model: "", key: false },
     Preset { name: "ollama-cloud", label: "Ollama Cloud", url: "http://localhost:11434/v1", protocol: 0, model: "gpt-oss:120b-cloud", key: false },
+    Preset { name: "llama-cpp", label: "llama.cpp", url: "http://localhost:9931/v1", protocol: 0, model: "", key: false },
+    Preset { name: "vllm", label: "vLLM", url: "http://localhost:8000/v1", protocol: 0, model: "", key: false },
+    Preset { name: "jan", label: "Jan", url: "http://localhost:1337/v1", protocol: 0, model: "", key: false },
 ];
 
 pub fn imessage_to() -> Option<String> {
@@ -1274,7 +1356,7 @@ pub fn keep_awake() -> Option<std::process::Child> {
     #[cfg(target_os = "macos")]
     return std::process::Command::new("caffeinate").args(["-i", "-w", &std::process::id().to_string()]).spawn().ok();
     #[cfg(all(unix, not(target_os = "macos")))]
-    return std::process::Command::new("systemd-inhibit").args(["--what=idle:sleep", "--why=Vouy task running", "sleep", "infinity"]).spawn().ok();
+    return std::process::Command::new("systemd-inhibit").args(["--what=idle:sleep", "--why=Vouy task running", "sh", "-c", "while kill -0 $1 2>/dev/null; do sleep 2; done", "sh", &std::process::id().to_string()]).spawn().ok();
     #[cfg(windows)]
     return None;
 }
@@ -1298,6 +1380,25 @@ mod tests {
             assert!(p.protocol < PROTOCOLS.len());
             assert!(!BUILTIN.iter().any(|b| b.0 == p.name));
         }
+    }
+
+    #[test]
+    fn every_remote_preset_is_https_and_every_local_one_needs_no_key() {
+        for p in PRESETS.iter() {
+            let local = p.url.starts_with("http://localhost:");
+            assert!(local || p.url.starts_with("https://"), "{}", p.name);
+            assert!(!local || !p.key, "{}", p.name);
+            assert!(!p.url.ends_with('/') && !p.url.contains(['{', '<']), "{}", p.name);
+        }
+    }
+
+    #[test]
+    fn current_claude_models_get_no_thinking_budget() {
+        let (defaults, meta) = provider_model_profile("anthropic", "anthropic-messages");
+        let preset = PRESETS.iter().find(|p| p.name == "anthropic").unwrap();
+        assert!(!has_thinking_budget(&defaults) && !has_thinking_budget(&meta[preset.model]));
+        assert!(has_thinking_budget(&meta["claude-haiku-4-5"]));
+        assert_eq!(meta["claude-opus-5-6"]["reasoning_efforts"]["max"]["output_config"]["effort"], "max");
     }
 }
 

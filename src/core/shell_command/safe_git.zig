@@ -69,7 +69,7 @@ pub const Prepared = union(enum) {
     refused: Refusal,
 };
 
-pub const Subcommand = enum { status, diff, log, branch, rev_parse };
+pub const Subcommand = enum { status, diff, log, branch, rev_parse, blame };
 
 /// Decides whether git may run in the absolute directory `cwd`: reads the
 /// repository's config as data, checks the trusted git's version once per
@@ -194,6 +194,7 @@ pub fn appendCommand(
         .log => &.{ "log", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all" },
         .branch => &.{"branch"},
         .rev_parse => &.{"rev-parse"},
+        .blame => &.{ "blame", "--no-textconv" },
     });
 }
 
@@ -218,7 +219,10 @@ const inherited_env_keys_src = [_][]const u8{
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_SYSTEM",
     "GIT_CONFIG_NOSYSTEM",
-};
+} ++ if (builtin.target.os.tag == .windows) windows_env_keys else [_][]const u8{};
+/// What git.exe needs to start and to find its system config, and where Git for Windows looks for the
+/// user's config when HOME is not set.
+const windows_env_keys = [_][]const u8{ "SystemRoot", "SystemDrive", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "ProgramData", "TEMP", "TMP" };
 const inherited_env_keys = packed_words.pack(inherited_env_keys_src);
 
 const trusted_executables_src = switch (builtin.target.os.tag) {
@@ -288,7 +292,42 @@ pub fn environment(alloc: Allocator) Allocator.Error!std.process.Environ.Map {
     while (key_iter.next()) |key| {
         if (io_mod.getenv(key)) |value| try map.put(key, value);
     }
+    if (comptime builtin.target.os.tag == .windows) {
+        if (io_mod.getenv("SystemRoot")) |root| {
+            const system = try std.mem.concat(alloc, u8, &.{ root, "\\System32" });
+            defer alloc.free(system);
+            try map.put("PATH", system);
+        }
+    }
     return map;
+}
+
+/// Where Git for Windows installs besides `trusted_executables`: another
+/// drive's Program Files, and the per-user folder.
+const windows_git_places = [_]struct { variable: []const u8, tail: []const u8 }{
+    .{ .variable = "ProgramFiles", .tail = "\\Git\\cmd\\git.exe" },
+    .{ .variable = "LOCALAPPDATA", .tail = "\\Programs\\Git\\cmd\\git.exe" },
+};
+var windows_git_lock: std.Io.Mutex = .init;
+var windows_git_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+var windows_git: ?[]const u8 = null;
+
+/// The path lives as long as the process, since the version cache keeps it.
+fn windowsGitElsewhere() ?[]const u8 {
+    const io = io_mod.getIo();
+    windows_git_lock.lockUncancelable(io);
+    defer windows_git_lock.unlock(io);
+    if (windows_git) |found| return found;
+    for (windows_git_places) |place| {
+        const root = io_mod.getenv(place.variable) orelse continue;
+        if (!std.Io.Dir.path.isAbsolute(root)) continue;
+        const candidate = std.fmt.bufPrint(&windows_git_buffer, "{s}{s}", .{ root, place.tail }) catch continue;
+        const stat = std.Io.Dir.cwd().statFile(io, candidate, .{ .follow_symlinks = true }) catch continue;
+        if (stat.kind != .file) continue;
+        windows_git = candidate;
+        return candidate;
+    }
+    return null;
 }
 
 /// The first git found at a fixed system location. git from PATH is never
@@ -299,7 +338,7 @@ fn trustedExecutable() ?[]const u8 {
         const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), candidate, .{ .follow_symlinks = true }) catch continue;
         if (stat.kind == .file) return candidate;
     }
-    return null;
+    return if (comptime builtin.target.os.tag == .windows) windowsGitElsewhere() else null;
 }
 
 const VersionCheck = enum { supported, too_old, unknown };
@@ -1357,6 +1396,20 @@ fn runBounded(
     limits: Limits,
 ) Allocator.Error!Outcome {
     return (try runBoundedWithStderr(arena, argv, cwd, env, input, scratch_dir, limits)).result;
+}
+
+/// Runs a read-only `subcommand` with `args` in `cwd`, which `ready` was
+/// prepared for. Path arguments are literal, and git may not fetch: a partial
+/// clone would otherwise start a transport to read an old file.
+pub fn runRead(arena: Allocator, ready: Ready, subcommand: Subcommand, args: []const []const u8, cwd: []const u8, limits: Limits) Allocator.Error!Outcome {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try appendCommand(arena, &argv, ready, subcommand);
+    try argv.appendSlice(arena, args);
+    var env = try environment(arena);
+    try env.put("GIT_LITERAL_PATHSPECS", "1");
+    try blockLazyFetch(&env);
+    try env.put("GIT_ALLOW_PROTOCOL", "none");
+    return runBounded(arena, argv.items, cwd, &env, null, null, limits);
 }
 
 const BoundedRun = struct {

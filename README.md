@@ -16,7 +16,7 @@
 [![Stars](https://img.shields.io/github/stars/mohameodo/vouy?style=flat-square&label=stars&color=111111)](https://github.com/mohameodo/vouy/stargazers)
 [![License](https://img.shields.io/github/license/mohameodo/vouy?style=flat-square&label=license&color=111111)](LICENSE)
 
-[Website](https://vo.uy) · [Download](https://github.com/mohameodo/vouy/releases/latest) · [Issues](https://github.com/mohameodo/vouy/issues) · [Pull Requests](https://github.com/mohameodo/vouy/pulls) · [Guide](VOUY_GUIDE.md) · [Changelog](CHANGELOG.md)
+[Website](https://vo.uy) · [Download](https://github.com/mohameodo/vouy/releases/latest) · [Issues](https://github.com/mohameodo/vouy/issues) · [Pull Requests](https://github.com/mohameodo/vouy/pulls) · [Guide](VOUY_GUIDE.md) · [Changelog](CHANGELOG.md) · [Sponsors](https://vo.uy/sponsors)
 
 </div>
 
@@ -83,11 +83,19 @@ vouy pr --create
 
 ---
 
+## Sponsors
+
+<a href="https://memorabl.es" rel="sponsored noopener"><strong>Memorables</strong></a>: a hand-picked library of web, interface, motion, 3D and branding work, with every piece credited to the person who made it.
+
+Want to sponsor Vouy? [Open an issue](https://github.com/mohameodo/vouy/issues/new?title=Sponsor%20Vouy) and tell us who you are. Issues are public, so leave out private details.
+
+---
+
 ## Contribute, report bugs, and open PRs
 
 Ideas, bug reports, and pull requests of every size are welcome:
 
-- **Report a bug or suggest a feature:** [Open an issue](https://github.com/mohameodo/vouy/issues/new)
+- **Report a bug or suggest a feature:** [Choose an issue template](https://github.com/mohameodo/vouy/issues/new/choose)
 - **Browse open issues:** [github.com/mohameodo/vouy/issues](https://github.com/mohameodo/vouy/issues)
 - **Review or open a pull request:** [github.com/mohameodo/vouy/pulls](https://github.com/mohameodo/vouy/pulls)
 - **Contribution guide:** [CONTRIBUTING.md](CONTRIBUTING.md)

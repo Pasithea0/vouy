@@ -70,6 +70,7 @@ const close_latch = @import("close_latch.zig");
 const child_wait = @import("child_wait.zig");
 const signal_disposition = @import("signal_disposition.zig");
 const child_env = @import("../child_env/child_env.zig");
+const winproc = @import("winproc.zig");
 
 /// The `std.process.RunOptions` fields that vouy's callers set.
 pub const Options = struct {
@@ -91,6 +92,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
         .environ_map = options.environ_map,
         .stdout_limit = options.stdout_limit,
         .stderr_limit = options.stderr_limit,
+        // As below: one deadline for the whole run, not one per read.
+        .timeout = options.timeout.toDeadline(io),
         .create_no_window = true,
     });
     input_loop_guard.noteBlockingWork(.process_run);
@@ -241,14 +244,15 @@ fn spawnUnreported(io: std.Io, options: std.process.SpawnOptions, how: How) Spaw
 }
 
 /// wasm starts no process, and its word is too short to pack one.
-const can_start = builtin.target.os.tag != .wasi and builtin.target.os.tag != .windows and @bitSizeOf(Word) >= 64;
+const can_start = builtin.target.os.tag != .wasi and @bitSizeOf(Word) >= 64;
 
 fn spawnListed(io: std.Io, given: std.process.SpawnOptions, how: How) SpawnError!Spawned {
     var environment_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer environment_arena.deinit();
     var options = try withoutInheritedBridgeNames(environment_arena.allocator(), given);
     if (comptime builtin.target.os.tag == .windows) options.create_no_window = true;
-    const leads_group = if (options.pgid) |group| group == 0 else false;
+    // Windows has no process groups, so no caller asks for one there.
+    const leads_group = if (comptime builtin.target.os.tag == .windows) false else if (options.pgid) |group| group == 0 else false;
     const stop: Stop = if (how.supervisor) .supervisor else if (how.terminal) .terminal else if (leads_group) .group else .process;
     // A supervisor and a launcher make their own session; a group of their
     // own would not be theirs to lead.
@@ -439,7 +443,8 @@ var outliving_reaping: std.atomic.Value(bool) = .init(false);
 /// may call it: one that finds another call running returns at once, as that
 /// call waits for every kept child.
 pub fn reapOutliving() void {
-    if (comptime can_start) reapOutlivingNow();
+    // Windows keeps no zombies: a process ends whether or not vouy holds its handle.
+    if (comptime can_start and builtin.target.os.tag != .windows) reapOutlivingNow();
 }
 
 fn reapOutlivingNow() void {
@@ -890,12 +895,18 @@ fn killGroup(pid: std.posix.pid_t) void {
 
 /// The pid, or a connection's descriptor, in the low 32 bits, the stop in
 /// the next 3, the owner above.
+/// On Windows the id is a process handle, whose significant bits fit 32.
 fn pack(id: std.posix.pid_t, stop: Stop, owner: Owner) Word {
+    if (comptime builtin.target.os.tag == .windows) {
+        std.debug.assert(owner < owner_limit);
+        return (@as(u64, owner) << 35) | (@as(u64, @backingInt(stop)) << 32) | @as(u32, @truncate(@intFromPtr(id)));
+    }
     std.debug.assert((id > 0 or (stop == .connection and id == 0)) and owner < owner_limit);
     return @intCast((@as(u64, owner) << 35) | (@as(u64, @backingInt(stop)) << 32) | @as(u32, @bitCast(id)));
 }
 
 fn pidOf(value: Word) std.posix.pid_t {
+    if (comptime builtin.target.os.tag == .windows) return @ptrFromInt(@as(u32, @truncate(value)));
     return @bitCast(@as(u32, @truncate(value)));
 }
 
@@ -926,6 +937,12 @@ fn stopEntry(value: Word) void {
 fn stopListed(value: Word) void {
     if (value == 0 or value == reserved) return;
     const pid = pidOf(value);
+    // A listed child is a process handle there, which the caller closes only
+    // around `release`; a stop ends the process itself.
+    if (comptime builtin.target.os.tag == .windows) return switch (stopOf(value)) {
+        .group, .process, .supervisor => winproc.terminate(pid),
+        .terminal, .connection => {},
+    };
     switch (stopOf(value)) {
         .group => _ = std.c.kill(-pid, std.c.SIG.KILL),
         .process => _ = std.c.kill(pid, std.c.SIG.KILL),

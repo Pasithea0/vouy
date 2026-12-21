@@ -117,7 +117,8 @@ pub const EffortTier = enum {
     pub fn runtimeGuidance(self: EffortTier) ?[]const u8 {
         return switch (self) {
             .low => "[Effort: Low] Execute at top speed with minimal thinking and minimum turns: emit all independent file writes/edits/reads in one turn, skip slow interactive wizards, never re-read files you just wrote, and finish immediately once working.",
-            .medium, .auto => "[Execution] Execute fast with minimum round trips: batch all independent reads, writes, and edits in one turn, keep thinking short on routine steps, avoid slow interactive scaffolders and redundant re-reads, match scope cleanly to the request, and verify once.",
+            // The system prompt already asks for this much.
+            .medium, .auto => null,
             .high => "[Effort: High] Execute decisively with minimal round trips: batch reads/writes/edits together, avoid circular thinking or redundant re-reads, and verify with one focused build or test run.",
             .extra => "[Effort: Extra] Plan once into clean phases proportional to task size, parallelize independent reads/searches, write clean edits without churning the same files repeatedly, and verify with builds/tests before finishing.",
             .max => "[Effort: Max] Plan cleanly once, execute end-to-end with high momentum, avoid redundant probe scripts or re-reading unchanged files, recover automatically from errors, and verify before finishing.",
@@ -571,7 +572,7 @@ test "EffortTier maps all six levels to distinct backend execution behavior" {
     try std.testing.expect(EffortTier.max.effectiveStepLimit(32) < EffortTier.ultracode.effectiveStepLimit(32));
 
     try std.testing.expect(EffortTier.low.runtimeGuidance() != null);
-    try std.testing.expect(EffortTier.medium.runtimeGuidance() != null);
+    try std.testing.expect(EffortTier.medium.runtimeGuidance() == null);
     try std.testing.expect(EffortTier.ultracode.runtimeGuidance() != null);
 }
 

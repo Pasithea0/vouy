@@ -19,6 +19,11 @@ pub fn wordmark(height: f32, color: Hsla) -> Svg {
     svg().path("icons/wordmark.svg").w(px(height * 394. / 104.)).h(px(height)).flex_none().text_color(color)
 }
 
+/// The in-app Vouy logo. The blue tile is only for the system app icon.
+pub fn mark(width: f32, color: Hsla) -> Svg {
+    svg().path("icons/mark.svg").w(px(width)).h(px(width * 42. / 80.)).flex_none().text_color(color)
+}
+
 pub fn spinner(id: impl Into<ElementId>, size: f32, color: Hsla) -> impl IntoElement {
     icon("loading", size, color).with_animation(id, Animation::new(Duration::from_millis(900)).repeat(), |s, d| s.with_transformation(Transformation::rotate(percentage(d))))
 }
@@ -234,28 +239,6 @@ pub fn window_drag(d: gpui::Div) -> gpui::Div {
         })
 }
 
-pub fn extract_status_updates(raw: &str) -> (Option<String>, String) {
-    let mut latest: Option<String> = None;
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(pos) = rest.find("[[status:") {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + 9..];
-        if let Some(end) = after.find("]]") {
-            let title = after[..end].trim();
-            if !title.is_empty() {
-                latest = Some(title.chars().take(64).collect());
-            }
-            rest = after[end + 2..].trim_start_matches(['\r', '\n']);
-        } else {
-            rest = "";
-            break;
-        }
-    }
-    out.push_str(rest);
-    (latest, out.trim().to_string())
-}
-
 pub fn creative_status(
     actor: &str,
     live_tool: Option<(&str, &str)>,
@@ -336,42 +319,4 @@ pub fn creative_status(
         "is polishing the details...",
     ];
     format!("{who} {}", phrases[tick % phrases.len()])
-}
-
-pub fn summarize_tools_line(tools: &[(String, String, bool)]) -> Option<String> {
-    let (mut searches, mut reads, mut edits, mut commands, mut other) = (0usize, 0usize, 0usize, 0usize, 0usize);
-    for (name, _, done) in tools {
-        if !*done {
-            continue;
-        }
-        let l = name.to_ascii_lowercase();
-        if l.contains("glob") || l.contains("grep") || l.contains("search") || l.contains("find") {
-            searches += 1;
-        } else if l.contains("read") || l.contains("view") || l.contains("inspect") {
-            reads += 1;
-        } else if l.contains("write") || l.contains("edit") || l.contains("patch") {
-            edits += 1;
-        } else if l.contains("shell") || l.contains("bash") || l.contains("exec") || l.contains("cmd") || l.contains("term") {
-            commands += 1;
-        } else if !l.contains("toolbox") {
-            other += 1;
-        }
-    }
-    let mut parts: Vec<String> = Vec::new();
-    if searches > 0 {
-        parts.push(if searches == 1 { "Searched files".into() } else { format!("Searched {searches} times") });
-    }
-    if reads > 0 {
-        parts.push(if reads == 1 { "Read 1 file".into() } else { format!("Read {reads} files") });
-    }
-    if edits > 0 {
-        parts.push(if edits == 1 { "Updated 1 file".into() } else { format!("Updated {edits} files") });
-    }
-    if commands > 0 {
-        parts.push(if commands == 1 { "Ran 1 command".into() } else { format!("Ran {commands} commands") });
-    }
-    if other > 0 {
-        parts.push(if other == 1 { "1 step done".into() } else { format!("{other} steps done") });
-    }
-    if parts.is_empty() { None } else { Some(parts.join(" · ")) }
 }

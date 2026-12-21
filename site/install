@@ -59,10 +59,9 @@ fetch_verified() {
   printf 'Downloading %s (%s)...\n' "$name" "$version"
   curl -fSL --progress-bar "$SITE/releases/$version/$name" -o "$tmp/$name" || fail "could not download $name"
   want=$(awk -v f="$name" '$2 == f || $2 == ("*" f) { print $1; exit }' "$sums")
-  if [ -n "$want" ]; then
-    got=$(sha "$tmp/$name")
-    [ "$got" = "$want" ] || fail "checksum mismatch for $name (expected $want, got $got)"
-  fi
+  [ -n "$want" ] || fail "no checksum published for $name, so it was not installed"
+  got=$(sha "$tmp/$name")
+  [ "$got" = "$want" ] || fail "checksum mismatch for $name (expected $want, got $got)"
 }
 
 archive="vouy-${plat}.tar.gz"

@@ -261,13 +261,13 @@ fn searchFile(
     // Each file's bytes go back as soon as it is searched; only kept lines stay.
     const content = io_mod.readFileToEnd(ctx.scratch_allocator, &file, max_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => {
+            scan.skipped_large += 1;
+            return;
+        },
         else => return,
     };
     defer ctx.scratch_allocator.free(content);
-    if (content.len > max_file_bytes) {
-        scan.skipped_large += 1;
-        return;
-    }
     if (!text_utils.isModelSafeText(content)) {
         scan.skipped_binary += 1;
         return;
@@ -391,6 +391,21 @@ test "regex_search finds regex matches across files, honors include, case, modes
         "[regex] 3 matches for ^fn (showing 2-2)\n - src/a.zig:2: fn write() void {}\n... more matches available; use offset 2 to continue\n",
         paged.success,
     );
+}
+
+test "regex_search says that it skipped a file over its limit" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try common.testWorkspace(alloc, &tmp);
+    defer alloc.free(workspace);
+    const big = try alloc.alloc(u8, max_file_bytes + 1);
+    defer alloc.free(big);
+    @memset(big, 'a');
+    try common.testWriteFile(&tmp, "big.txt", big);
+    const result = try common.testRun(workspace, decode, call, "{\"pattern\":\"a+\"}");
+    defer result.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, result.success, "... skipped 1 file over 2 MiB") != null);
 }
 
 test "regex_search explains unsupported patterns and bad arguments" {

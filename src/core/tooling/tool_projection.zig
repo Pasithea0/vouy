@@ -15,6 +15,10 @@ pub const Options = struct {
     permission_mode: types.PermissionMode = .auto,
     permission_rules: types.PermissionRuleSet = .{},
     subagent_available: bool = false,
+    /// Whether the connection runs provider-executed tools, such as web
+    /// search. Only AI Gateway does. The other protocols leave them out of the
+    /// request, so their guidance would describe a tool the model lacks.
+    provider_tools: bool = true,
     /// Whether this surface runs monitors: only the terminal UI does.
     monitor_available: bool = false,
     /// Profiles main can start a subagent in, listed beside the `subagent` tool.
@@ -527,12 +531,19 @@ fn buildToolProjection(alloc: Allocator, tool_set: tool_set_contract.ToolSet, ki
     };
 }
 
+/// Whether this kind of projection has toolbox. A read-only one does not, so
+/// it sends its own tools directly instead of losing the ones placed behind.
+fn toolboxOpens(kind: BuildKind, tool_set: tool_set_contract.ToolSet) bool {
+    return kind == .full or toolNameInSet(tool_set.read_only_tool_names, toolbox.tool_name);
+}
+
 /// The names in `options.behind_toolbox` whose tools this agent is offered,
 /// by the same rule as a direct tool (`builtinOffered`). Caller frees the
 /// slice.
 fn offeredBehindToolbox(alloc: Allocator, tool_set: tool_set_contract.ToolSet, kind: BuildKind, options: Options) Allocator.Error![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     errdefer names.deinit(alloc);
+    if (!toolboxOpens(kind, tool_set)) return names.toOwnedSlice(alloc);
     for (options.behind_toolbox) |name| {
         const tool = tool_set.registry.lookup(name) orelse continue;
         if (builtinOffered(tool.*, kind, tool_set, options)) try names.append(alloc, name);
@@ -548,6 +559,7 @@ fn builtinOffered(tool: tool_dispatch.Tool, kind: BuildKind, tool_set: tool_set_
     if (!includeBuiltinForKind(tool.name, kind, tool_set)) return false;
     if (std.mem.eql(u8, tool.name, "subagent") and !options.subagent_available) return false;
     if (std.mem.eql(u8, tool.name, "monitor") and !options.monitor_available) return false;
+    if (tool.provider_executed and !options.provider_tools) return false;
     // vouy calls vision by name while attached images wait; it is never offered.
     if (std.mem.eql(u8, tool.name, "vision")) return false;
     if (options.permission_mode != .yolo) {
@@ -573,7 +585,7 @@ fn appendBuiltinTool(
     // toolbox opens and runs these, so they stay out of the tools list
     // (`tests/tla/toolbox/Toolbox.tla` ToolsFixed), and with toolbox denied
     // they're denied too.
-    if (toolNameInSet(options.behind_toolbox, tool.name)) return;
+    if (toolNameInSet(options.behind_toolbox, tool.name) and toolboxOpens(kind, tool_set)) return;
     try advertised_names.append(alloc, tool.name);
     if (!tool.provider_executed and tool.write_provider_advertisement_fn == null) {
         try advertised_functions.append(alloc, tool.model_schema);

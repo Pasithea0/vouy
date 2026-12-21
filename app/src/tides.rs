@@ -575,7 +575,16 @@ fn parent() -> u32 {
 }
 
 fn serve(with_app: bool) -> i32 {
-    let Some(_lock) = lock_file() else { return 0 };
+    // After a quick restart the previous runner can hold the lock for a moment.
+    let tries = if with_app { 12 } else { 1 };
+    let Some(_lock) = (0..tries).find_map(|n| {
+        if n > 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        lock_file()
+    }) else {
+        return 0;
+    };
     let first = parent();
     let mut ticks: u64 = 0;
     loop {
@@ -625,7 +634,25 @@ pub fn ensure_runner() {
     if list().is_empty() && !(cfg!(target_os = "macos") && crate::imessage_bridge::enabled()) {
         return;
     }
-    let _ = engine::command().args(["tides", "serve", "--with-app"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let mut slot = RUNNER.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None))) {
+        return;
+    }
+    let mut cmd = engine::command();
+    cmd.args(["tides", "serve", "--with-app"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    *slot = cmd.spawn().ok();
+}
+
+static RUNNER: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+
+/// Stops the runner this app started. A background one belongs to the system
+/// and keeps going.
+pub fn stop_runner() {
+    if let Some(mut child) = RUNNER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        crate::lifeline::stop_child(&mut child, true, Duration::from_millis(1500));
+    }
 }
 
 pub fn background_supported() -> bool {

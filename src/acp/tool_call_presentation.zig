@@ -33,6 +33,9 @@ pub fn mapToolKind(tool_name: []const u8) acp_types.ToolCallKind {
     if (std.mem.eql(u8, tool_name, "regex_search")) return .search;
     if (std.mem.eql(u8, tool_name, "file_outline")) return .read;
     if (std.mem.eql(u8, tool_name, "json_query")) return .read;
+    if (std.mem.eql(u8, tool_name, "find_symbol")) return .search;
+    if (std.mem.eql(u8, tool_name, "git_history")) return .read;
+    if (std.mem.eql(u8, tool_name, "folder_tree")) return .read;
     if (std.mem.eql(u8, tool_name, "diff_files")) return .read;
     if (std.mem.eql(u8, tool_name, "update_plan")) return .think;
     if (std.mem.eql(u8, tool_name, "web_fetch")) return .fetch;

@@ -33,6 +33,9 @@ const sort_utils = @import("../core/shared/sort_utils.zig");
 const shell_resolver = @import("../core/terminal/shell_resolver.zig");
 
 const gateway_system_prompt = @embedFile("system_prompt.md");
+/// Guidance for tools that only an application hosting vouy provides. The
+/// terminal has none of them, so its prompt does not pay for it.
+const app_tools_prompt = @embedFile("system_prompt_app.md");
 
 const terminal_identity = "You are vouy, a local coding CLI assistant with tool access.";
 const embedded_identity = "You are vouy, a coding agent with tool access. A client application hosts this conversation and displays your replies; do not describe yourself as running in a terminal.";
@@ -80,7 +83,7 @@ const embedded_prompt_patches = blk: {
 };
 
 const embedded_prompt_len: usize = blk: {
-    var len: usize = gateway_system_prompt.len;
+    var len: usize = gateway_system_prompt.len + app_tools_prompt.len;
     for (embedded_prompt_patches) |patch| {
         len = len - patch.old_len + patch.replacement.len;
     }
@@ -113,6 +116,7 @@ fn embeddedSystemPrompt() []const u8 {
     }
     const tail = gateway_system_prompt[src_pos..];
     @memcpy(embedded_prompt_buf[dst_pos..][0..tail.len], tail);
+    @memcpy(embedded_prompt_buf[dst_pos + tail.len ..], app_tools_prompt);
     embedded_prompt_ready.store(true, .release);
     return &embedded_prompt_buf;
 }
@@ -2303,7 +2307,7 @@ test "a rule file in another repository that the read policy refuses leaves no t
         try std.testing.expectEqualStrings(expected, context.modelVisibleBytes());
         try std.testing.expectEqual(@as(usize, 1), context.delivered_sources.len);
         try std.testing.expectEqual(@as(usize, 0), context.notices.len);
-        try std.testing.expectEqual(@as(usize, 2), read_policy.asked);
+        try std.testing.expectEqual(@as(usize, 6), read_policy.asked);
     }
 }
 
@@ -2575,7 +2579,7 @@ test "host instruction files give only the delivery guidance when no rule exists
         content,
     );
     try std.testing.expectEqual(@as(usize, 0), context.delivered_sources.len);
-    try std.testing.expectEqual(@as(usize, 2), FakeInstructionHost.reads);
+    try std.testing.expectEqual(@as(usize, 6), FakeInstructionHost.reads);
     try std.testing.expectEqual(@as(usize, 0), context.notices.len);
 }
 
@@ -2673,7 +2677,7 @@ test "host instruction read failures become explicit omissions" {
         try std.testing.expect(std.mem.find(u8, visible, "<project-rules-omitted from=\"AGENTS.md\"") != null);
         try std.testing.expect(std.mem.find(u8, visible, case.reason) != null);
         try std.testing.expectEqual(@as(usize, 0), context.delivered_sources.len);
-        try std.testing.expectEqual(@as(usize, 2), context.notices.len);
+        try std.testing.expectEqual(@as(usize, 6), context.notices.len);
     }
 }
 
@@ -2722,7 +2726,7 @@ test "host instruction files load scoped rules for later targets" {
         "<scoped-rules from=\"src/AGENTS.md\" scope=\"src\">\nSCOPED_HOST_RULE\n</scoped-rules>",
         later.modelVisibleBytes(),
     );
-    try std.testing.expectEqual(@as(usize, 1), FakeInstructionHost.reads);
+    try std.testing.expectEqual(@as(usize, 3), FakeInstructionHost.reads);
 }
 
 test "a later selection reports the omissions a host carried in with the rules it delivers" {
@@ -3392,7 +3396,7 @@ fn writeTurnContext(
     defer out.deinit();
 
     try out.writer.writeAll("<vouy-turn-context>\n");
-    try out.writer.print("vouy_version: {s}\nfx_channel: {s}\n", .{ build_options.app_version, build_options.update_channel });
+    try out.writer.print("vouy_version: {s}\nvouy_channel: {s}\n", .{ build_options.app_version, build_options.update_channel });
     try out.writer.writeAll("workspace_root: ");
     try model_context_encoding.writeScalar(&out.writer, if (workspace_root.len > 0) workspace_root else "(unavailable)");
     try out.writer.writeByte('\n');
@@ -3403,6 +3407,7 @@ fn writeTurnContext(
     try out.writer.writeAll("shell_path: ");
     try model_context_encoding.writeScalar(&out.writer, shell);
     try out.writer.writeByte('\n');
+    if (shell_resolver.syntaxAdvice(shell)) |advice| try out.writer.print("shell_syntax: {s}\n", .{advice});
     try out.writer.print("date_utc: {s}\n", .{date_text});
     if (model.len > 0) {
         try out.writer.writeAll("model: ");
@@ -3449,7 +3454,7 @@ fn buildTurnContextFragmentForHost(
 
     var out: std.Io.Writer.Allocating = .init(arena);
     defer out.deinit();
-    try out.writer.print("<vouy-turn-context>\nfx_version: {s}\nfx_channel: {s}\nworkspace_root: ", .{ build_options.app_version, build_options.update_channel });
+    try out.writer.print("<vouy-turn-context>\nvouy_version: {s}\nvouy_channel: {s}\nworkspace_root: ", .{ build_options.app_version, build_options.update_channel });
     try model_context_encoding.writeScalar(&out.writer, workspace.root);
     try out.writer.writeAll("\ncurrent_directory: ");
     try model_context_encoding.writeScalar(&out.writer, workspace.cwd);
@@ -4383,7 +4388,7 @@ test "turn context names vouy_version and vouy_channel on native and host paths"
     const arena = arena_state.allocator();
 
     const expected = try arena.print(
-        "<vouy-turn-context>\nfx_version: {s}\nfx_channel: {s}\nworkspace_root: ",
+        "<vouy-turn-context>\nvouy_version: {s}\nvouy_channel: {s}\nworkspace_root: ",
         .{ build_options.app_version, build_options.update_channel },
     );
 
@@ -4854,7 +4859,7 @@ test "gateway_system_prompt: static guidance is capability-neutral" {
     try expectDefaultPromptContains("memory or general knowledge");
 }
 
-test "embedded system prompt drops only terminal identity and rendering claims" {
+test "embedded system prompt drops only terminal claims, and adds the app tools" {
     const embedded_system_prompt = embeddedSystemPrompt();
     // The only remaining mention is the instruction not to claim a terminal.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, embedded_system_prompt, "terminal"));
@@ -4863,11 +4868,13 @@ test "embedded system prompt drops only terminal identity and rendering claims" 
     try std.testing.expect(std.mem.find(u8, embedded_system_prompt, "bolds table headers") == null);
     try std.testing.expect(std.mem.find(u8, embedded_system_prompt, "A client application hosts this conversation") != null);
     try std.testing.expect(std.mem.find(u8, embedded_system_prompt, "which the client application renders") != null);
+    try std.testing.expect(std.mem.endsWith(u8, embedded_system_prompt, app_tools_prompt));
+    for ([_][]const u8{ "computer_use", "folio", "scripts/" }) |name| try expectDefaultPromptDoesNotContain(name);
     // Every other section is shared with the terminal prompt.
     try std.testing.expect(std.mem.find(u8, embedded_system_prompt, "# Safety") != null);
     try std.testing.expect(std.mem.find(u8, embedded_system_prompt, "# Tools and verification") != null);
     try std.testing.expectEqual(
-        std.mem.count(u8, gateway_system_prompt, "\n"),
+        std.mem.count(u8, gateway_system_prompt ++ app_tools_prompt, "\n"),
         std.mem.count(u8, embedded_system_prompt, "\n"),
     );
     try std.testing.expectEqualStrings(embedded_system_prompt, prompt_policy.systemPromptFor(false));
@@ -4929,7 +4936,7 @@ test "VOUY.md project and scoped rules are discovered alongside AGENTS.md withou
 
     var ctx = try selectProjectContext(alloc, .{
         .workspace_root = workspace,
-        .home_dir = home,
+        .home = home,
         .initial = true,
         .targets = &.{.{ .path = sub_dir, .kind = .directory }},
     });

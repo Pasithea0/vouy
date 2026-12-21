@@ -237,6 +237,7 @@ impl VouyApp {
                         }))
                         .tooltip(move |_, cx| cx.new(|_| ThreadTitleTooltip(title.clone())).into())
                         .when(is_pinned, |d| d.child(icon("pin", 11.5, if sel { t.soft } else { t.faint })))
+                        .children(crate::worktrees::at(&th.workspace).map(|w| icon("branch", 12., if w.merged { t.good } else if sel { t.soft } else { t.faint }).flex_none()))
                         .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(if sel { t.text } else { t.muted }).child(th.title.clone()))
                         .children(ctx_open.then(|| self.thread_context_menu(&th.id, is_archived, is_pinned, window, cx)))
                         .when(has_children, |d| {
@@ -495,6 +496,7 @@ impl VouyApp {
             (Section::General, "s-general", "s-general", "General"),
             (Section::Appearance, "s-appearance", "s-appearance", "Appearance"),
             (Section::Memory, "s-memory", "mem-leaf", "Memory"),
+            (Section::Extras, "s-extras", "puzzle", "Extras"),
             (Section::Import, "s-import", "import-stack", "Import"),
             (Section::Shortcuts, "s-shortcuts", "s-shortcuts", "Shortcuts"),
         ];
@@ -729,7 +731,7 @@ impl VouyApp {
                     .items_center()
                     .px(px(10.))
                     .map(crate::ui::window_drag)
-                    .when(cfg!(windows), |d| d.child(gpui::img("icon/vouy-full.png").size(px(28.)).ml(px(4.))))
+                    .when(cfg!(windows), |d| d.child(crate::ui::mark(28., t.text).ml(px(4.))))
                     .when(cfg!(target_os = "linux"), |d| d.child(div().pl(px(6.)).child(crate::ui::wordmark(13., t.text))))
                     .child(div().flex_1().h_full().map(crate::ui::titlebar_space))
                     .child(self.nav_arrows(cx))
@@ -1025,7 +1027,7 @@ impl VouyApp {
                 let left_pad = if cfg!(target_os = "macos") { if rounded { 88. } else { 94. } } else { 12. };
                 d.pl(px(left_pad))
                     .gap(px(4.))
-                    .when(cfg!(windows), |d| d.child(gpui::img("icon/vouy-full.png").size(px(28.))))
+                    .when(cfg!(windows), |d| d.child(crate::ui::mark(28., t.text)))
                     .child(icon_button("expand", "sidebar", 18., cx, cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))))
                     .child(icon_button("new2", "compose", 18., cx, cx.listener(|this, _, _, cx| this.new_thread(cx))))
                     .child(self.nav_arrows(cx))
@@ -1066,9 +1068,18 @@ impl VouyApp {
                 )
             })
             .when(!show_thread, |d| d.child(div().flex_1().h_full().map(crate::ui::titlebar_space)))
+            .when(show_thread, |d| d.children(self.worktree_chip(cx)))
             .when(show_thread, |d| {
                 let id = self.active.clone().unwrap_or_default();
                 d.child(icon_button("tb-fork", "fork", 16.5, cx, cx.listener(move |this, _, _, cx| this.fork_thread(id.clone(), cx))))
+                    .child(icon_button("tb-memory", "mem-leaf", 16.5, cx, cx.listener(|this, _, _, cx| {
+                        if this.right_panel && this.right_tab == crate::app::RightTab::Memory {
+                            this.toggle_right_panel(cx);
+                        } else {
+                            this.open_right_tab(crate::app::RightTab::Memory, cx);
+                        }
+                    })))
+                    .children(self.extras_menu(cx))
             })
             .when(!in_special_view && has_preview, |d| {
                 d.child(

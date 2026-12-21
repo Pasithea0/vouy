@@ -3378,7 +3378,7 @@ fn shellCommandLines(arena: std.mem.Allocator, configured: ?[]const u8) !ShellCo
 fn invocationBeforeCommand(arena: std.mem.Allocator, invocation: shell_resolver.Invocation) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     for (invocation.argv()) |arg| {
-        if (std.mem.eql(u8, arg, "-c")) break;
+        if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "-Command")) break;
         if (out.written().len > 0) try out.writer.writeByte(' ');
         try out.writer.writeAll(arg);
     }

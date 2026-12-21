@@ -511,10 +511,6 @@ pub fn memory() -> String {
     }
 }
 
-pub fn instructions() -> String {
-    crate::memory::host_instructions("")
-}
-
 #[cfg(test)]
 pub fn parse(text: &str) -> Option<Greeting> {
     let start = text.find('{')?;

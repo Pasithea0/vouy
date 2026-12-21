@@ -1,204 +1,228 @@
+//! Crew: the characters stand on one track and pass a baton along it.
+//! Everything said here about a relay comes from `crew::relay`; the view adds
+//! no progress of its own.
+
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, SharedString,
-    Styled, Subscription, div, prelude::*, px,
-};
+use gpui::{AnyElement, AppContext, Context, Entity, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, Subscription, Window, anchored, deferred, div, prelude::*, px};
+use serde_json::json;
 
 use crate::app::VouyApp;
-use crate::crew::{self, BotProfile, CrewMessage, CrewStreamEvent};
+use crate::crew::relay::{self, GOAL_CAP, Kind, Leg, LegEvent, LegState, Mate, Pass, Relay, Settings, State};
+use crate::crew::{self, BotProfile, CrewMessage, RunEvent};
 use crate::i18n::tr;
 use crate::markdown;
+use crate::sprite::sprite;
 use crate::theme::Theme;
 use crate::ui::text_input::{InputEvent, TextInput};
-use crate::ui::{appear, button, field, icon, icon_button, working_indicator};
+use crate::ui::{button, field, icon, icon_button, menu_item};
 
-const CREW_COLORS: [(u32, &str); 8] = [
-    (0x000000, "Neutral"),
-    (0x3B82F6, "Blue"),
-    (0x6366F1, "Indigo"),
-    (0xA855F7, "Purple"),
-    (0xEC4899, "Pink"),
-    (0xF97316, "Orange"),
-    (0xEAB308, "Gold"),
-    (0x14B8A6, "Teal"),
-];
+const PASS_MS: u64 = 260;
+
+/// A relay in progress, with only what the engine has reported.
+struct LiveRun {
+    relay: Relay,
+    cancel: Arc<AtomicBool>,
+    tools: Vec<(String, String, String, Option<bool>)>,
+    waiting: bool,
+    started: Instant,
+}
+
+struct Past {
+    id: String,
+    goal: String,
+    created_ms: u64,
+    state: SharedString,
+}
+
+impl Past {
+    fn of(r: &Relay) -> Self {
+        let state = match r.state {
+            State::Running => tr("Running"),
+            State::Done => tr("Done"),
+            State::Stopped(_) => tr("Stopped"),
+        };
+        Self { id: r.id.clone(), goal: r.goal.lines().next().unwrap_or("").chars().take(120).collect(), created_ms: r.created_ms, state: state.into() }
+    }
+}
 
 pub struct CrewState {
     pub open: bool,
+    /// The small panel for one teammate's name, model and instructions.
     pub inspector_open: bool,
+    /// Everyone who can run a leg, in stage order.
     pub bots: Vec<BotProfile>,
+    /// Whose panel is open. The model menu edits this teammate.
     pub selected: Option<String>,
-    pub messages: Vec<CrewMessage>,
-    pub visible_messages: usize,
-    pub busy: bool,
     pub attachments: Vec<String>,
-    pub queue: std::collections::VecDeque<(BotProfile, String, Vec<String>)>,
-    pub stream_text: String,
-    pub queue_paused: bool,
-    pub stream_tools: Vec<(String, String, bool)>,
-    pub cancel_flag: Option<Arc<AtomicBool>>,
-    pub creating: bool,
-    pub pick_avatar: usize,
-    pub pick_color: u32,
-    pub pick_instance: Option<String>,
-    pub search: Entity<TextInput>,
-    pub input: Entity<TextInput>,
-    pub new_name: Entity<TextInput>,
-    pub new_role: Entity<TextInput>,
-    pub new_persona: Entity<TextInput>,
-    pub edit_name: Entity<TextInput>,
-    pub edit_role: Entity<TextInput>,
-    pub edit_persona: Entity<TextInput>,
-    pub edit_tag: Entity<TextInput>,
+    input: Entity<TextInput>,
+    edit_name: Entity<TextInput>,
+    edit_role: Entity<TextInput>,
+    edit_extra: Entity<TextInput>,
+    lineup: Vec<String>,
+    project: Option<String>,
+    run: Option<LiveRun>,
+    /// A past relay being looked at.
+    view: Option<Relay>,
+    past: Vec<Past>,
+    old_chat: Option<Vec<CrewMessage>>,
+    has_old_chat: bool,
+    old_shown: usize,
+    unfolded: HashSet<usize>,
+    show_all_tools: bool,
+    confirm_remove: bool,
+    problem: Option<String>,
+    remembered: HashSet<usize>,
+    /// Where the baton was, and when it left.
+    baton: (usize, usize, Option<Instant>),
 }
 
 impl CrewState {
     pub fn new(cx: &mut Context<VouyApp>) -> (Self, Vec<Subscription>) {
-        let search = cx.new(|cx| TextInput::new("Search", cx).translated());
-        let input = cx.new(|cx| TextInput::new("Message your mate...", cx).translated().multiline());
-        let new_name = cx.new(|cx| TextInput::new("Name (e.g. Alex, Design mate)", cx).translated());
-        let new_role = cx.new(|cx| TextInput::new("Role (e.g. Frontend, Research, QA)", cx).translated());
-        let new_persona = cx.new(|cx| TextInput::new("How they work and talk with you", cx).translated());
+        let input = cx.new(|cx| TextInput::new("What should the crew get done?", cx).translated().multiline());
         let edit_name = cx.new(|cx| TextInput::new("Name", cx).translated());
-        let edit_role = cx.new(|cx| TextInput::new("Role", cx).translated());
-        let edit_persona = cx.new(|cx| TextInput::new("Personality & instructions", cx).translated());
-        let edit_tag = cx.new(|cx| TextInput::new("Add tag...", cx).translated());
-        let mut subs = vec![
-            cx.subscribe(&input, |this, _, ev: &InputEvent, cx| match ev {
-                InputEvent::Submit(_) => this.send_crew_message(cx),
-                InputEvent::PastedImage(path) => {
-                    this.crew.attachments.push(path.to_string_lossy().into_owned());
-                    cx.notify();
-                }
-                _ => cx.notify(),
-            }),
-            cx.subscribe(&edit_tag, |this, _, ev: &InputEvent, cx| match ev {
-                InputEvent::Submit(_) => this.add_crew_tag(cx),
-                _ => cx.notify(),
-            }),
-        ];
-        for e in [&search, &new_name, &new_role, &new_persona, &edit_name, &edit_role, &edit_persona] {
+        let edit_role = cx.new(|cx| TextInput::new("Role (e.g. Frontend, Research, QA)", cx).translated());
+        let edit_extra = cx.new(|cx| TextInput::new("Always use pnpm. Keep functions short.", cx).translated().multiline());
+        let mut subs = vec![cx.subscribe(&input, |this, _, ev: &InputEvent, cx| match ev {
+            InputEvent::Submit(_) => this.start_relay(cx),
+            InputEvent::PastedImage(path) => {
+                this.crew.attachments.push(path.to_string_lossy().into_owned());
+                cx.notify();
+            }
+            _ => cx.notify(),
+        })];
+        for e in [&edit_name, &edit_role, &edit_extra] {
             subs.push(cx.subscribe(e, |_, _, _: &InputEvent, cx| cx.notify()));
         }
-        (
-            Self {
-                open: false,
-                inspector_open: false,
-                bots: vec![],
-                selected: None,
-                messages: vec![],
-                visible_messages: 60,
-                busy: false,
-                attachments: vec![],
-                queue: Default::default(),
-                stream_text: String::new(),
-                queue_paused: false,
-                stream_tools: vec![],
-                cancel_flag: None,
-                creating: false,
-                pick_avatar: 0,
-                pick_color: 0,
-                pick_instance: None,
-                search,
-                input,
-                new_name,
-                new_role,
-                new_persona,
-                edit_name,
-                edit_role,
-                edit_persona,
-                edit_tag,
-            },
-            subs,
-        )
+        let state = Self {
+            open: false,
+            inspector_open: false,
+            bots: vec![],
+            selected: None,
+            attachments: vec![],
+            input,
+            edit_name,
+            edit_role,
+            edit_extra,
+            lineup: vec![],
+            project: None,
+            run: None,
+            view: None,
+            past: vec![],
+            old_chat: None,
+            has_old_chat: false,
+            old_shown: 60,
+            unfolded: HashSet::new(),
+            show_all_tools: false,
+            confirm_remove: false,
+            problem: None,
+            remembered: HashSet::new(),
+            baton: (0, 0, None),
+        };
+        (state, subs)
     }
-}
 
-fn avatar_path(idx: usize) -> SharedString {
-    SharedString::from(format!("companion/happy{}.png", idx % crate::pip::NAMES.len()))
+    fn shown(&self) -> Option<&Relay> {
+        self.view.as_ref().or(self.run.as_ref().map(|r| &r.relay))
+    }
+
+    /// The run on screen, if the relay on screen is the one running.
+    fn live(&self) -> Option<&LiveRun> {
+        self.run.as_ref().filter(|_| self.view.is_none())
+    }
+
+    fn refresh_cast(&mut self) {
+        let mut bots = crew::cast();
+        bots.sort_by_key(|b| Mate::of(b).kind);
+        self.bots = bots;
+    }
+
+    /// Where on the track the baton is for this relay. The last place is Vouy's.
+    fn spot(&self, relay: Option<&Relay>) -> usize {
+        let Some(r) = relay else { return self.bots.iter().position(|b| self.lineup.contains(&b.id)).unwrap_or(0) };
+        if r.state == State::Done {
+            return self.bots.len();
+        }
+        r.runner().and_then(|m| self.bots.iter().position(|b| b.id == m.id)).unwrap_or(0)
+    }
+
+    /// Sends the baton to where it belongs now. `moving` is false when a
+    /// different relay came on screen, since nothing was passed then.
+    fn move_baton(&mut self, moving: bool) {
+        let to = self.spot(self.shown());
+        if to != self.baton.1 {
+            self.baton = (self.baton.1, to, moving.then(Instant::now));
+        }
+    }
 }
 
 pub(crate) fn crew_pets_enabled() -> bool {
     crate::db::pref("crew_pets").and_then(|v| v.as_bool()).unwrap_or(true)
 }
 
-fn next_pet(bots: &[BotProfile]) -> usize {
-    (0..crate::pip::NAMES.len())
-        .min_by_key(|idx| bots.iter().filter(|bot| bot.avatar_idx == *idx).count())
-        .unwrap_or(0)
+fn accent(kind: Kind) -> Hsla {
+    gpui::rgb(kind.color()).into()
 }
 
-fn mate_avatar(bot: &BotProfile, size: f32, t: Theme) -> AnyElement {
-    if !crew_pets_enabled() {
-        let initials = bot.name.split_whitespace().filter_map(|s|s.chars().next())
-            .take(2).flat_map(char::to_uppercase).take(2).collect::<String>();
-        return div().size(px(size)).flex_none().rounded_full().bg(t.selected)
-            .flex().justify_center().items_center().text_size(px(size * 0.36))
-            .text_color(t.text).child(initials).into_any_element();
+fn duration(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 { format!("{s}s") } else { format!("{}m {:02}s", s / 60, s % 60) }
+}
+
+fn count(n: u64) -> String {
+    match n {
+        0..1000 => n.to_string(),
+        1000..1_000_000 => format!("{:.1}k", n as f64 / 1000.),
+        _ => format!("{:.1}M", n as f64 / 1_000_000.),
     }
-    let idx = bot.avatar_idx;
-    let mood = bot.mood.as_str();
-    let expression = match mood {
-        "thinking" | "working" => "busy",
-        "mad" | "sad" => "sad",
-        _ => "happy",
-    };
-    gpui::img(SharedString::from(format!("companion/{expression}{}.png", idx % crate::pip::NAMES.len())))
-        .size(px(size)).object_fit(gpui::ObjectFit::Contain).flex_none().into_any_element()
 }
 
-fn color_swatch(id: impl Into<gpui::ElementId>, c: u32, picked: bool, t: Theme) -> gpui::Stateful<gpui::Div> {
-    let fill: gpui::Hsla = if c == 0 { t.muted } else { gpui::rgb(c).into() };
-    let halo: gpui::Hsla = if c == 0 { t.selected } else { fill.opacity(0.28) };
-    let hover_bg: gpui::Hsla = if c == 0 { t.hover } else { fill.opacity(0.18) };
-    let mark: gpui::Hsla = if c == 0 {
-        t.canvas
-    } else if crate::theme::is_dark(c) {
-        gpui::white()
-    } else {
-        gpui::black()
-    };
-    div()
-        .id(id)
-        .size(px(28.))
-        .p(px(3.))
-        .rounded_full()
-        .cursor_pointer()
-        .when(picked, |d| d.bg(halo))
-        .hover(move |s| s.bg(hover_bg))
-        .child(
-            div()
-                .size_full()
-                .rounded_full()
-                .bg(fill)
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(picked, |d| d.child(icon("check", 11., mark))),
-        )
-}
-
-fn slug(s: &str) -> String {
-    let mut out = String::new();
-    let mut dash = false;
-    for ch in s.trim().to_ascii_lowercase().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-            dash = false;
-        } else if !dash && !out.is_empty() {
-            out.push('-');
-            dash = true;
-        }
+fn tool_line(name: &str, target: &str, cwd: &str) -> String {
+    let target = target.strip_prefix(cwd).map(|t| t.trim_start_matches('/')).unwrap_or(target);
+    let x = relay::clip(&target.split_whitespace().collect::<Vec<_>>().join(" "), 90);
+    match name {
+        "read_file" | "file_outline" | "read_tool_result" => crate::tf!("Reading {x}", x = x),
+        "grep_files" | "regex_search" | "find_symbol" | "glob_files" => crate::tf!("Searching for {x}", x = x),
+        "edit_file" | "write_file" => crate::tf!("Editing {x}", x = x),
+        "shell" => crate::tf!("Running {x}", x = x),
+        "diff_files" => crate::tf!("Comparing {x}", x = x),
+        "web_fetch" | "web_search" => crate::tf!("Looking up {x}", x = x),
+        _ => format!("{} {x}", name.replace('_', " ")).trim().to_string(),
     }
-    let out = out.trim_matches('-').to_string();
-    if out.is_empty() { format!("mate-{}", crew::now_ms()) } else { out }
 }
 
-fn fmt_time() -> String {
-    let secs = (crew::now_ms() / 1000) % 86400;
-    format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
+fn doing(mate: &Mate, relay: &Relay) -> String {
+    let name = mate.name.clone();
+    if relay.step.is_some_and(|s| s.pass == Pass::Fix) {
+        let from = relay.handoff.as_ref().map(|h| h.from.clone()).unwrap_or_default();
+        return crate::tf!("{name} is fixing what {from} found", name = name, from = from);
+    }
+    match mate.kind {
+        Kind::Scout => crate::tf!("{name} is finding the code", name = name),
+        Kind::Maker => crate::tf!("{name} is making the change", name = name),
+        Kind::Critic => crate::tf!("{name} is reviewing the diff", name = name),
+        Kind::Tester => crate::tf!("{name} is running the check", name = name),
+        Kind::Writer => crate::tf!("{name} is updating the docs", name = name),
+        Kind::Keeper => crate::tf!("{name} is checking the scope", name = name),
+    }
+}
+
+fn state_word(s: LegState) -> String {
+    match s {
+        LegState::Passed => tr("Passed"),
+        LegState::NoVerdict => tr("No verdict"),
+        LegState::Blocked => tr("Found a problem"),
+        LegState::Failed => tr("Failed"),
+        LegState::Stopped => tr("Stopped"),
+    }
+}
+
+/// The baton, wherever it shows up: on the track, and beside each leg.
+fn baton(w: f32, h: f32, color: Hsla) -> gpui::Div {
+    div().flex_none().w(px(w)).h(px(h)).rounded_full().bg(color)
 }
 
 impl VouyApp {
@@ -209,1115 +233,954 @@ impl VouyApp {
         self.glide.open = false;
         self.menu = None;
         self.crew.open = true;
-        self.crew.creating = false;
         self.crew.inspector_open = false;
-        self.crew.bots = crew::load_bots();
-        let keep = self.crew.selected.as_deref().is_some_and(|id| self.crew.bots.iter().any(|b| b.id == id));
-        if !keep {
-            self.crew.selected = self.crew.bots.first().map(|b| b.id.clone());
+        self.crew.problem = None;
+        self.crew.refresh_cast();
+        let settings = Settings::load();
+        self.crew.lineup = settings.lineup(&self.crew.bots);
+        if self.crew.project.is_none() {
+            // With no project open the app sits in the home folder, which is no place for a relay.
+            let home = dirs::home_dir().unwrap_or_default();
+            let here = Some(self.active_cwd()).filter(|p| !p.is_empty() && std::path::Path::new(p) != home && std::path::Path::new(p).is_dir());
+            self.crew.project = here.or_else(|| settings.project());
         }
-        self.crew.messages = self.crew.selected.as_deref().map(crew::load_messages).unwrap_or_default();
-        if !self.crew.bots.is_empty() && !self.sidebar {
-            self.toggle_sidebar(cx);
-        }
+        self.crew.move_baton(false);
+        cx.spawn(async move |this, cx| {
+            let (past, old) = cx
+                .background_executor()
+                .spawn(async { (relay::load_all_in(&relay::relays_dir()).iter().take(200).map(Past::of).collect::<Vec<_>>(), !crew::load_messages("").is_empty()) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.crew.past = past;
+                // Read from disk, a relay that is running looks stopped.
+                if let Some(run) = &app.crew.run {
+                    let entry = Past::of(&run.relay);
+                    app.crew.past.retain(|p| p.id != entry.id);
+                    app.crew.past.insert(0, entry);
+                }
+                app.crew.has_old_chat = old;
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
-    pub fn select_crew_bot(&mut self, id: String, cx: &mut Context<Self>) {
-        self.crew.creating = false;
-        self.crew.selected = Some(id.clone());
-        if self.crew.inspector_open {
-            self.sync_crew_inspector_fields(cx);
-        }
+    fn new_relay(&mut self, cx: &mut Context<Self>) {
+        self.crew.view = None;
+        self.crew.old_chat = None;
+        self.crew.problem = None;
+        self.crew.unfolded.clear();
+        self.crew.remembered.clear();
+        self.crew.move_baton(false);
         cx.notify();
     }
 
-    fn sync_crew_inspector_fields(&mut self, cx: &mut Context<Self>) {
-        let Some(bot) = self.crew.selected.as_deref().and_then(|id| self.crew.bots.iter().find(|b| b.id == id)).cloned() else {
+    fn open_relay(&mut self, id: String, cx: &mut Context<Self>) {
+        self.new_relay(cx);
+        if self.crew.run.as_ref().is_some_and(|r| r.relay.id == id) {
             return;
+        }
+        let path = relay::relays_dir().join(format!("{id}.json"));
+        self.crew.view = std::fs::read_to_string(path).ok().and_then(|t| Relay::from_value(&serde_json::from_str(&t).ok()?));
+        if self.crew.view.is_none() {
+            self.crew.problem = Some(tr("This relay can't be opened. Its file is missing or damaged."));
+        }
+        self.crew.move_baton(false);
+    }
+
+    fn toggle_runner(&mut self, id: &str, cx: &mut Context<Self>) {
+        let c = &mut self.crew;
+        if let Some(r) = c.shown() {
+            // With a relay on screen, a character opens its own work.
+            if c.live().is_some_and(|l| l.relay.runner().is_some_and(|m| m.id == id)) {
+                c.show_all_tools = !c.show_all_tools;
+            } else if let Some(leg) = r.legs.iter().rposition(|l| r.mates[l.mate].id == id)
+                && !c.unfolded.remove(&leg)
+            {
+                c.unfolded.insert(leg);
+            }
+            return cx.notify();
+        }
+        match c.lineup.iter().position(|l| l == id) {
+            // Somebody has to run.
+            Some(_) if c.lineup.len() == 1 => {}
+            Some(at) => {
+                c.lineup.remove(at);
+            }
+            None => c.lineup.push(id.to_string()),
+        }
+        let ids = c.lineup.clone();
+        c.problem = Settings::edit(|s| s.set_lineup(&ids)).err();
+        c.move_baton(true);
+        cx.notify();
+    }
+
+    fn start_relay(&mut self, cx: &mut Context<Self>) {
+        if self.crew.run.is_some() {
+            return;
+        }
+        let goal = self.crew.input.read(cx).text().trim().to_string();
+        if goal.is_empty() {
+            return;
+        }
+        let over = goal.chars().count().saturating_sub(GOAL_CAP);
+        if over > 0 {
+            self.crew.problem = Some(crate::tf!("The goal is {n} characters too long. Put the details in a file and attach it.", n = over));
+            return cx.notify();
+        }
+        let Some(cwd) = self.crew.project.clone().filter(|p| std::path::Path::new(p).is_dir()) else {
+            self.crew.problem = Some(tr("Choose the project folder first."));
+            return cx.notify();
         };
-        self.crew.edit_name.update(cx, |i, cx| i.set_text(bot.name, cx));
-        self.crew.edit_role.update(cx, |i, cx| i.set_text(bot.role, cx));
-        self.crew.edit_persona.update(cx, |i, cx| i.set_text(bot.personality, cx));
-        self.crew.edit_tag.update(cx, |i, cx| i.clear(cx));
+        self.close_mate_panel(cx);
+        let attached = std::mem::take(&mut self.crew.attachments);
+        let Some(relay) = Relay::new(goal, cwd, attached, relay::runners(&self.crew.bots, &self.crew.lineup)) else { return };
+        self.crew.input.update(cx, |i, cx| i.clear(cx));
+        self.new_relay(cx);
+        self.run_leg(relay, cx);
     }
 
-    pub fn toggle_crew_inspector(&mut self, cx: &mut Context<Self>) {
-        self.crew.inspector_open = !self.crew.inspector_open;
-        if self.crew.inspector_open {
-            self.sync_crew_inspector_fields(cx);
-        }
-        cx.notify();
-    }
-
-    pub fn save_crew_inspector(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.crew.selected.clone() else { return };
-        let Some(mut bot) = self.crew.bots.iter().find(|b| b.id == id).cloned() else { return };
-        let name = self.crew.edit_name.read(cx).text().trim().to_string();
-        let role = self.crew.edit_role.read(cx).text().trim().to_string();
-        let persona = self.crew.edit_persona.read(cx).text().trim().to_string();
-        if !name.is_empty() {
-            bot.name = name;
-        }
-        if !role.is_empty() {
-            bot.role = role;
-        }
-        bot.personality = persona;
-        if let Ok(list) = crew::upsert_bot(bot) {
-            self.crew.bots = list;
-        }
-        cx.notify();
-    }
-
-    pub fn set_crew_avatar(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(id) = self.crew.selected.clone() else { return };
-        let Some(mut bot) = self.crew.bots.iter().find(|b| b.id == id).cloned() else { return };
-        bot.avatar_idx = idx % crate::pip::NAMES.len();
-        if let Ok(list) = crew::upsert_bot(bot) {
-            self.crew.bots = list;
-        }
-        cx.notify();
-    }
-
-    pub fn set_crew_color(&mut self, hex: u32, cx: &mut Context<Self>) {
-        let Some(id) = self.crew.selected.clone() else { return };
-        let Some(mut bot) = self.crew.bots.iter().find(|b| b.id == id).cloned() else { return };
-        bot.accent_hex = hex;
-        if let Ok(list) = crew::upsert_bot(bot) {
-            self.crew.bots = list;
-        }
-        cx.notify();
-    }
-
-    #[allow(dead_code)]
-    pub fn toggle_crew_thinking(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.crew.selected.clone() else { return };
-        let Some(mut bot) = self.crew.bots.iter().find(|b| b.id == id).cloned() else { return };
-        bot.thinking = !bot.thinking;
-        if let Ok(list) = crew::upsert_bot(bot) {
-            self.crew.bots = list;
-        }
-        cx.notify();
-    }
-
-    pub fn add_crew_tag(&mut self, cx: &mut Context<Self>) {
-        let tag = self.crew.edit_tag.read(cx).text().trim().to_string();
-        if tag.is_empty() {
+    fn retry_leg(&mut self, cx: &mut Context<Self>) {
+        if self.crew.run.is_some() {
             return;
         }
-        self.crew.edit_tag.update(cx, |i, cx| i.clear(cx));
-        let Some(id) = self.crew.selected.clone() else { return };
-        let Some(mut bot) = self.crew.bots.iter().find(|b| b.id == id).cloned() else { return };
-        if !bot.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
-            bot.tags.push(tag);
-            if let Ok(list) = crew::upsert_bot(bot) {
-                self.crew.bots = list;
+        if let Some(mut relay) = self.crew.view.take() {
+            if relay.retry() {
+                self.run_leg(relay, cx);
+            } else {
+                self.crew.view = Some(relay);
             }
-        }
-        cx.notify();
-    }
-
-    pub fn remove_crew_tag(&mut self, tag: String, cx: &mut Context<Self>) {
-        let Some(id) = self.crew.selected.clone() else { return };
-        let Some(mut bot) = self.crew.bots.iter().find(|b| b.id == id).cloned() else { return };
-        bot.tags.retain(|t| t != &tag);
-        if let Ok(list) = crew::upsert_bot(bot) {
-            self.crew.bots = list;
-        }
-        cx.notify();
-    }
-
-    pub fn create_crew_bot(&mut self, cx: &mut Context<Self>) {
-        let name = self.crew.new_name.read(cx).text().trim().to_string();
-        if name.is_empty() {
-            return;
-        }
-        let role = self.crew.new_role.read(cx).text().trim().to_string();
-        let personality = self.crew.new_persona.read(cx).text().trim().to_string();
-        let id = slug(&name);
-        let inst = self.crew.pick_instance.clone();
-        let bot = BotProfile {
-            id: id.clone(),
-            name,
-            role: if role.is_empty() { tr("Teammate") } else { role },
-            personality: if personality.is_empty() { "Warm, concise, practical coworker.".into() } else { personality },
-            workspace: None,
-            instance_id: inst.clone(),
-            pinned: self.crew.bots.len() < 4,
-            accent_hex: self.crew.pick_color,
-            last_message: String::new(),
-            last_time: String::new(),
-            avatar_idx: self.crew.pick_avatar % crate::pip::NAMES.len(),
-            model: self.config("model").map(|c| c.current.clone()).filter(|m| !m.is_empty()),
-            status: if inst.is_some() { "Hosted".into() } else { "Idle".into() },
-            mood: "idle".into(),
-            tags: vec![],
-            thinking: false,
-        };
-        if let Ok(list) = crew::upsert_bot(bot) {
-            self.crew.bots = list;
-            self.crew.selected = Some(id.clone());
-            self.crew.messages = crew::load_messages(&id);
-            self.crew.creating = false;
-            self.crew.pick_color = 0;
-            self.crew.new_name.update(cx, |i, cx| i.clear(cx));
-            self.crew.new_role.update(cx, |i, cx| i.clear(cx));
-            self.crew.new_persona.update(cx, |i, cx| i.clear(cx));
-            if !self.sidebar {
-                self.toggle_sidebar(cx);
-            }
-        }
-        cx.notify();
-    }
-
-    pub fn delete_crew_bot(&mut self, id: String, cx: &mut Context<Self>) {
-        if let Ok(list) = crew::delete_bot(&id) {
-            self.crew.bots = list;
-            self.crew.queue.retain(|(b, _, _)| b.id != id);
-            if self.crew.queue.is_empty() { self.crew.queue_paused = false; }
-            self.crew.inspector_open = false;
-            if self.crew.selected.as_deref() == Some(id.as_str()) {
-                self.crew.selected = self.crew.bots.first().map(|b| b.id.clone());
-                self.crew.messages = self.crew.selected.as_deref().map(crew::load_messages).unwrap_or_default();
-            }
-        }
-        cx.notify();
-    }
-
-    pub fn toggle_pin_crew_bot(&mut self, id: String, cx: &mut Context<Self>) {
-        if let Some(mut bot) = self.crew.bots.iter().find(|b| b.id == id).cloned() {
-            bot.pinned = !bot.pinned;
-            if let Ok(list) = crew::upsert_bot(bot) {
-                self.crew.bots = list;
-            }
-            cx.notify();
         }
     }
 
     pub fn cancel_crew(&mut self, cx: &mut Context<Self>) {
-        self.crew.queue.clear();
-        self.crew.queue_paused = false;
-        if let Some(flag) = self.crew.cancel_flag.take() {
-            flag.store(true, Ordering::Relaxed);
+        if let Some(run) = &self.crew.run {
+            run.cancel.store(true, Ordering::Relaxed);
         }
         cx.notify();
     }
 
-    pub fn load_starter_crew(&mut self, cx: &mut Context<Self>) {
-        let bots = crew::starter_bots();
-        let _ = crew::save_bots(&bots);
-        self.crew.bots = bots;
-        self.crew.selected = self.crew.bots.first().map(|b| b.id.clone());
-        self.crew.messages = self.crew.selected.as_deref().map(crew::load_messages).unwrap_or_default();
-        cx.notify();
+    fn remember_relay(&mut self, relay: &Relay) {
+        if let Err(e) = relay::save_in(&relay::relays_dir(), relay) {
+            self.crew.problem = Some(crate::tf!("This relay could not be saved: {error}", error = e));
+        }
+        let entry = Past::of(relay);
+        match self.crew.past.iter_mut().find(|p| p.id == relay.id) {
+            Some(p) => *p = entry,
+            None => self.crew.past.insert(0, entry),
+        }
     }
 
-    pub fn send_crew_message(&mut self, cx: &mut Context<Self>) {
-        let text = self.crew.input.read(cx).text().trim().to_string();
-        if text.is_empty() && self.crew.attachments.is_empty() {
-            if self.crew.busy { self.cancel_crew(cx); }
-            return;
-        }
-        let Some(mut bot) = self.crew.selected.as_deref().and_then(|id| self.crew.bots.iter().find(|b| b.id == id)).cloned() else { return };
-        if bot.model.is_none() { bot.model = self.config("model").map(|m| m.current.clone()); }
-        let attachments = std::mem::take(&mut self.crew.attachments);
-        self.crew.input.update(cx, |i, cx| i.clear(cx));
-        if self.crew.busy || self.crew.queue_paused {
-            self.crew.queue.push_back((bot, text, attachments));
-            cx.notify();
-            return;
-        }
-        self.start_crew_turn(bot, text, attachments, cx);
-    }
-
-    fn start_crew_turn(&mut self, mut bot: BotProfile, text: String, attachments: Vec<String>, cx: &mut Context<Self>) {
-        bot.workspace = None;
-        let display_text = if text.is_empty() {
-            format!("Attached {} file(s).", attachments.len())
-        } else {
-            text.clone()
-        };
-        let user_msg = crew::new_message(None, None, display_text.clone());
-        let _ = crew::append_message(&bot.id, user_msg.clone());
-        self.crew.messages.push(user_msg);
-        self.crew.busy = true;
-        self.crew.stream_text.clear();
-        self.crew.stream_tools.clear();
+    /// Runs the relay's current leg, then the next one, until it ends.
+    fn run_leg(&mut self, relay: Relay, cx: &mut Context<Self>) {
+        self.remember_relay(&relay);
         let cancel = Arc::new(AtomicBool::new(false));
-        self.crew.cancel_flag = Some(cancel.clone());
-        if let Some(b) = self.crew.bots.iter_mut().find(|b| b.id == bot.id) {
-            b.status = crate::ui::creative_status(&b.name, None, None, 0);
-            b.mood = if b.thinking { "thinking".into() } else { "working".into() };
-        }
+        let model = self.config("model").map(|m| m.current.clone()).filter(|m| !m.is_empty());
+        self.crew.run = Some(LiveRun { relay: relay.clone(), cancel: cancel.clone(), tools: vec![], waiting: false, started: Instant::now() });
+        self.crew.show_all_tools = false;
+        self.crew.move_baton(true);
         cx.notify();
-        let cwd = dirs::home_dir().unwrap_or_default().to_string_lossy().into_owned();
-        let all_bots = self.crew.bots.clone();
-        let bid = bot.id.clone();
-        let (ev_tx, mut ev_rx) = futures::channel::mpsc::unbounded::<CrewStreamEvent>();
 
-        let stream_id = cancel.clone();
+        // Keeps the clock honest between engine events.
+        let clock = cancel.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let going = this.update(cx, |app, cx| {
+                    let going = app.crew.run.as_ref().is_some_and(|r| Arc::ptr_eq(&r.cancel, &clock));
+                    if going && app.crew.open {
+                        cx.notify();
+                    }
+                    going
+                });
+                if !going.unwrap_or(false) {
+                    return;
+                }
+            }
+        })
+        .detach();
+
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<Result<LegEvent, Option<Leg>>>();
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            let events = tx.clone();
+            let leg = relay::run_leg(&relay, model, flag, move |e| {
+                let _ = events.unbounded_send(Ok(e));
+            });
+            let _ = tx.unbounded_send(Err(leg));
+        });
         cx.spawn(async move |this, cx| {
             use futures::StreamExt;
-            while let Some(ev) = ev_rx.next().await {
+            while let Some(message) = rx.next().await {
                 let _ = this.update(cx, |app, cx| {
-                    if !app.crew.cancel_flag.as_ref().is_some_and(|flag|Arc::ptr_eq(flag, &stream_id)) { return; }
-                    match ev {
-                        CrewStreamEvent::Status(s) => {
-                            if let Some(b) = app.crew.bots.iter_mut().find(|b| b.id == bid) {
-                                b.status = s;
+                    let Some(run) = app.crew.run.as_mut().filter(|r| Arc::ptr_eq(&r.cancel, &cancel)) else { return };
+                    match message {
+                        Ok(LegEvent::Waiting) => run.waiting = true,
+                        Ok(LegEvent::Started) => run.waiting = false,
+                        Ok(LegEvent::Run(RunEvent::ToolStart { id, name, target })) => run.tools.push((id, name, target, None)),
+                        Ok(LegEvent::Run(RunEvent::ToolDone { id, ok })) => {
+                            if let Some(t) = run.tools.iter_mut().rev().find(|t| t.0 == id && t.3.is_none()) {
+                                t.3 = Some(ok);
                             }
                         }
-                        CrewStreamEvent::TextDelta(d) => app.crew.stream_text.push_str(&d),
-                        CrewStreamEvent::ToolStart { name, detail } => {
-                            app.crew.stream_tools.push((name, detail, false));
-                        }
-                        CrewStreamEvent::ToolDone { name, .. } => {
-                            if let Some(slot) = app.crew.stream_tools.iter_mut().rev().find(|(n, _, done)| *n == name && !*done) {
-                                slot.2 = true;
-                            }
-                        }
+                        Err(leg) => app.leg_done(leg, cx),
                     }
                     cx.notify();
                 });
             }
         })
         .detach();
+    }
 
-        let bid = bot.id.clone();
-        cx.spawn(async move |this, cx| {
-            let reply = cx.background_executor().spawn(async move {
-                let res = crew::run_bot_turn_stream(&bot, &display_text, &cwd, &all_bots, &attachments, cancel.clone(), |ev| {
-                    let _ = ev_tx.unbounded_send(ev);
-                });
-                let ok = res.is_ok();
-                let first = res.map(|r| r.text).unwrap_or_else(|e| e);
-                let mut mention_ids = crew::extract_mentions(&display_text, &all_bots);
-                mention_ids.retain(|id| *id != bot.id);
-                mention_ids.truncate(crew::max_concurrent_agents());
+    fn leg_done(&mut self, leg: Option<Leg>, cx: &mut Context<Self>) {
+        let Some(LiveRun { mut relay, cancel, .. }) = self.crew.run.take() else { return };
+        let mate = relay.step.map(|s| s.mate).unwrap_or(0);
+        let kind = relay.mates[mate].kind;
+        let lost = || Leg::from_run(mate, kind, Pass::Forward, crew::Run { error: Some(tr("This leg ended unexpectedly.")), ..Default::default() }, vec![], 0);
+        let mut leg = leg.unwrap_or_else(lost);
+        // Stop was pressed as the leg ended, so nobody else starts.
+        if cancel.load(Ordering::Relaxed) {
+            leg.state = LegState::Stopped;
+        }
+        relay.finish(leg);
+        if relay.running() {
+            return self.run_leg(relay, cx);
+        }
+        self.remember_relay(&relay);
+        if relay.state == State::Done {
+            crate::config::play_done_sound();
+        }
+        if self.crew.view.is_none() {
+            self.crew.view = Some(relay);
+            self.crew.move_baton(true);
+        }
+    }
 
-                let handoffs: Vec<(String, String, String)> = if ok && !cancel.load(Ordering::Relaxed) && !mention_ids.is_empty() {
-                    let targets: Vec<BotProfile> = mention_ids
-                        .iter()
-                        .filter_map(|mid| all_bots.iter().find(|b| b.id == *mid).cloned())
-                        .collect();
-                    std::thread::scope(|s| {
-                        let handles: Vec<_> = targets
-                            .into_iter()
-                            .map(|mut target| {
-                                target.workspace = None;
-                                let all_ref = &all_bots;
-                                let cwd_ref = &cwd;
+    fn open_mate_panel(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.close_mate_panel(cx);
+        let Some(bot) = self.crew.bots.iter().find(|b| b.id == id).cloned() else { return };
+        self.crew.edit_name.update(cx, |i, cx| i.set_text(bot.name, cx));
+        self.crew.edit_role.update(cx, |i, cx| i.set_text(bot.role, cx));
+        self.crew.edit_extra.update(cx, |i, cx| i.set_text(bot.personality, cx));
+        self.crew.selected = Some(bot.id);
+        self.crew.inspector_open = true;
+        self.crew.confirm_remove = false;
+        cx.notify();
+    }
 
-                                let bot_name = bot.name.clone();
-                                let first_ref = &first;
-                                let user_ref = &display_text;
-                                let cancel_ref = cancel.clone();
-                                s.spawn(move || {
-                                    let handoff_prompt = format!(
-                                        "User asked @{}: {}\n\n{} replied:\n{}\n\nPlease handle your part cleanly.",
-                                        bot_name, user_ref, bot_name, first_ref
-                                    );
-                                    let ans = crew::run_bot_turn_stream(&target, &handoff_prompt, cwd_ref, all_ref, &[], cancel_ref, |_| {})
-                                        .map(|r| r.text)
-                                        .unwrap_or_else(|e| e);
-                                    (target.id, target.name, ans)
-                                })
-                            })
-                            .collect();
-                        handles.into_iter().filter_map(|h| h.join().ok()).collect()
-                    })
-                } else {
-                    vec![]
-                };
-                drop(ev_tx);
-                (ok, first, handoffs)
-            }).await;
-            let (ok, first, handoffs) = reply;
-            let now = fmt_time();
-            let (_, clean_first) = crate::ui::extract_status_updates(&first);
-            let first_msg = crew::new_message(Some(bid.clone()), handoffs.first().map(|h| h.1.clone()), clean_first.clone());
-            let _ = crew::append_message(&bid, first_msg.clone());
-            let mut extra_msgs = vec![];
-            for (tid, _, ans) in handoffs {
-                let (_, clean_ans) = crate::ui::extract_status_updates(&ans);
-                let m = crew::new_message(Some(tid), None, clean_ans);
-                let _ = crew::append_message(&bid, m.clone());
-                extra_msgs.push(m);
+    /// Closing the panel keeps what was typed.
+    fn close_mate_panel(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.crew.inspector_open) {
+            return;
+        }
+        let text = |e: &Entity<TextInput>| e.read(cx).text().trim().to_string();
+        let (name, role, extra) = (text(&self.crew.edit_name), text(&self.crew.edit_role), text(&self.crew.edit_extra));
+        let Some(bot) = self.crew.selected.take().and_then(|id| self.crew.bots.iter().find(|b| b.id == id).cloned()) else { return };
+        let name = if name.is_empty() { bot.name.clone() } else { relay::clip(&name, 40) };
+        if (&name, &role, &extra) != (&bot.name, &bot.role, &bot.personality) {
+            let saved = match Kind::from_id(&bot.id) {
+                Some(kind) => Settings::edit(|s| {
+                    s.set(&bot.id, "name", if name == kind.name() { "" } else { &name });
+                    s.set(&bot.id, "extra", &extra);
+                }),
+                None => crew::patch_bot(&bot.id, json!({"name": name, "role": role, "personality": extra})).map(|_| ()),
+            };
+            self.crew.problem = saved.err();
+            self.crew.refresh_cast();
+        }
+        cx.notify();
+    }
+
+    /// The model menu, for whoever's panel is open.
+    pub fn set_crew_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
+        if let Some(id) = self.crew.selected.clone() {
+            self.crew.problem = crew::set_model(&id, model.as_deref()).err();
+            if let Some(bot) = self.crew.bots.iter_mut().find(|b| b.id == id) {
+                bot.model = model;
             }
-            let _ = this.update(cx, |app, cx| {
-                app.crew.busy = false;
-                app.crew.cancel_flag = None;
-                app.crew.stream_text.clear();
-                app.crew.stream_tools.clear();
-                if let Some(b) = app.crew.bots.iter_mut().find(|b| b.id == bid) {
-                    b.last_message = clean_first.lines().next().unwrap_or("").chars().take(80).collect();
-                    b.last_time = now;
-                    b.status = if b.instance_id.is_some() { "Hosted".into() } else { "Idle".into() };
-                    b.mood = if ok { "happy".into() } else { "mad".into() };
-                    let _ = crew::save_bots(&app.crew.bots);
-                }
-                app.crew.messages.push(first_msg);
-                app.crew.messages.extend(extra_msgs);
-                if !app.crew.queue_paused && let Some((bot, text, files)) = app.crew.queue.pop_front() {
-                    app.start_crew_turn(bot, text, files, cx);
-                }
-                cx.notify();
-            });
+        }
+        cx.notify();
+    }
+
+    fn set_mate_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        if let Some(id) = self.crew.selected.clone() {
+            self.crew.problem = crew::patch_bot(&id, json!({"avatar_idx": kind as usize})).err();
+            self.crew.refresh_cast();
+            self.crew.move_baton(false);
+        }
+        cx.notify();
+    }
+
+    fn add_mate(&mut self, cx: &mut Context<Self>) {
+        self.close_mate_panel(cx);
+        let mut bot = Settings::load().character(Kind::Maker);
+        bot.id = format!("mate-{}", crew::now_ms());
+        bot.name = tr("New teammate");
+        bot.role = tr("Teammate");
+        bot.personality = String::new();
+        bot.model = None;
+        bot.pinned = false;
+        self.crew.problem = crew::add_bot(&bot).err();
+        self.crew.refresh_cast();
+        self.crew.move_baton(false);
+        self.open_mate_panel(&bot.id, cx);
+    }
+
+    fn remove_mate(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::replace(&mut self.crew.confirm_remove, true) {
+            return cx.notify();
+        }
+        self.crew.inspector_open = false;
+        if let Some(id) = self.crew.selected.take() {
+            self.crew.problem = crew::delete_bot(&id).err();
+            self.crew.refresh_cast();
+            self.crew.lineup = Settings::load().lineup(&self.crew.bots);
+            self.crew.move_baton(false);
+        }
+        cx.notify();
+    }
+
+    fn choose_crew_folder(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(tr("Open").into()) });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.first().map(|p| p.to_string_lossy().into_owned())
+            {
+                let _ = this.update(cx, |app, cx| app.set_crew_project(path, cx));
+            }
         })
         .detach();
+        cx.notify();
+    }
+
+    fn set_crew_project(&mut self, path: String, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.crew.problem = Settings::edit(|s| s.set_project(&path)).err();
+        self.crew.project = Some(path);
+        cx.notify();
     }
 
     pub fn render_crew_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
-        let q = self.crew.search.read(cx).text().trim().to_ascii_lowercase();
-        let filtered: Vec<&BotProfile> = self
-            .crew
-            .bots
-            .iter()
-            .filter(|b| q.is_empty() || b.name.to_ascii_lowercase().contains(&q) || b.role.to_ascii_lowercase().contains(&q))
-            .collect();
-        let pinned: Vec<&BotProfile> = filtered.iter().copied().filter(|b| b.pinned).take(4).collect();
+        let t = crate::theme::sidebar_palette(cx);
+        let c = &self.crew;
+        let shown = c.shown().map(|r| r.id.clone());
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .px(px(10.))
-            .gap(px(10.))
+            .px(px(8.))
+            .child(self.nav_row("crew-new", "compose", tr("New relay"), None, shown.is_none() && c.old_chat.is_none(), cx).on_click(cx.listener(|this, _, _, cx| this.new_relay(cx))))
+            .child(self.nav_row("crew-add", "plus", tr("New teammate"), None, false, cx).on_click(cx.listener(|this, _, _, cx| {
+                this.new_relay(cx);
+                this.add_mate(cx);
+            })))
+            .when(c.has_old_chat, |d| {
+                d.child(self.nav_row("crew-old", "chat", tr("Earlier conversation"), None, c.old_chat.is_some(), cx).on_click(cx.listener(|this, _, _, cx| {
+                    this.new_relay(cx);
+                    this.crew.old_chat = Some(crew::load_messages(""));
+                    this.crew.old_shown = 60;
+                })))
+            })
+            .when(!c.past.is_empty(), |d| d.child(div().px(px(8.)).pt(px(18.)).pb(px(6.)).text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.faint).child(tr("Relays"))))
+            .child(div().id("crew-past").flex_1().min_h_0().overflow_y_scroll().pb(px(16.)).children(c.past.iter().enumerate().map(|(i, p)| {
+                let id = p.id.clone();
+                let on = shown.as_deref() == Some(p.id.as_str());
+                div()
+                    .id(("crew-past", i))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(9.))
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(t.selected))
+                    .when(!on, |d| d.hover(|s| s.bg(t.hover)))
+                    .child(div().truncate().text_size(px(13.)).text_color(if on { t.text } else { t.soft }).child(p.goal.clone()))
+                    .child(div().text_size(px(11.5)).text_color(t.muted).child(format!("{}  {}", p.state, crate::threads::ago(p.created_ms))))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_relay(id.clone(), cx)))
+            })))
+            .into_any_element()
+    }
+
+    /// Everyone on one track, with the baton under whoever holds it.
+    fn render_stage(&self, w: f32, h: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let c = &self.crew;
+        let relay = c.shown();
+        let places = c.bots.len() + 1;
+        let col = ((w - 24.) / places as f32).clamp(66., 156.);
+        let full = (col * 1.16).min(148.).min((h * 0.27).max(76.));
+        let ground = full * 0.9 + 14.;
+        let track = ground + 9.;
+        let roomy = col >= 104.;
+        let x = |i: usize| col * (i as f32 + 0.5);
+
+        let still = crate::config::reduced_motion_enabled() || cx.reduce_motion();
+        let (from, to, left_at) = c.baton;
+        let p = left_at.filter(|_| !still).map(|at| (at.elapsed().as_secs_f32() * 1000. / PASS_MS as f32).min(1.)).unwrap_or(1.);
+        if p < 1. {
+            window.request_animation_frame();
+        }
+        let ease = 1. - (1. - p).powi(3);
+        // 1 for whoever is stepping up, falling to 0 for whoever steps back.
+        let forward = |i: usize| if i == to { ease } else if i == from { 1. - ease } else { 0. };
+
+        let busy = c.live().is_some();
+        let runs = |id: &str| match relay {
+            Some(r) => r.mates.iter().any(|m| m.id == id),
+            None => c.lineup.iter().any(|l| l == id),
+        };
+        let pets = crew_pets_enabled();
+        let mut stage = div().relative().flex_none().w(px(col * places as f32)).h(px(track + if roomy { 54. } else { 38. }));
+
+        // The track runs from the first runner to Vouy, and colours in behind the baton.
+        let mut stops: Vec<usize> = c.bots.iter().enumerate().filter(|(_, b)| runs(&b.id)).map(|(i, _)| i).collect();
+        stops.push(places - 1);
+        let whole = x(places - 1) - x(stops[0]);
+        stage = stage.child(div().absolute().left(px(x(stops[0]))).top(px(track)).w(px(whole)).h(px(4.)).rounded_full().bg(t.selected));
+        for pair in stops.windows(2) {
+            let (a, b) = (x(pair[0]), x(pair[1]));
+            let kind = c.bots.get(pair[0]).map(|m| Mate::of(m).kind);
+            if let (Some(kind), true) = (kind, relay.is_some() && pair[0] < to) {
+                let part = if pair[0] >= from && to > from { (((x(from) + (x(to) - x(from)) * ease) - a) / (b - a)).clamp(0., 1.) } else { 1. };
+                stage = stage.child(div().absolute().left(px(a)).top(px(track)).w(px((b - a) * part)).h(px(4.)).bg(accent(kind)));
+            }
+        }
+
+        for (i, bot) in c.bots.iter().enumerate() {
+            let mate = Mate::of(bot);
+            let on = runs(&bot.id);
+            let working = busy && i == to;
+            let step = if relay.is_some() { forward(i) } else { 0. };
+            let size = full * (0.9 + 0.1 * step);
+            let leg = relay.and_then(|r| r.legs.iter().rev().find(|l| r.mates[l.mate].id == bot.id));
+            let (click, name_click) = (bot.id.clone(), bot.id.clone());
+            let group = SharedString::from(format!("mate-{}", bot.id));
+            let clip = format!("{}-{}", mate.kind.key(), if working { "work" } else { "idle" });
+            let figure = if pets {
+                sprite(format!("crew-{}", bot.id), clip, size).into_any_element()
+            } else {
+                let letter: String = bot.name.chars().take(1).flat_map(char::to_uppercase).collect();
+                div().size(px(size)).flex().items_center().justify_center().text_size(px(size * 0.5)).font_weight(FontWeight::BOLD).text_color(accent(mate.kind)).child(letter).into_any_element()
+            };
+            stage = stage
+                .child(
+                    div()
+                        .id(SharedString::from(format!("run-{}", bot.id)))
+                        .absolute()
+                        .left(px(x(i) - size / 2.))
+                        .top(px(ground - size * 0.88 + 7. * step))
+                        .cursor_pointer()
+                        .opacity(if on { 1. } else { 0.3 })
+                        .when(!on && relay.is_none(), |d| d.hover(|s| s.opacity(0.65)))
+                        .child(figure)
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_runner(&click, cx))),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(x(i) - col / 2.))
+                        .top(px(track + 13.))
+                        .w(px(col))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("name-{}", bot.id)))
+                                .group(group.clone())
+                                .max_w_full()
+                                .px(px(7.))
+                                .h(px(22.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(7.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.hover))
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if on { t.text } else { t.muted })
+                                .child(div().truncate().child(bot.name.clone()))
+                                .on_click(cx.listener(move |this, _, _, cx| this.open_mate_panel(&name_click, cx))),
+                        )
+                        .when(roomy, |d| {
+                            let line = match leg {
+                                Some(l) if !working => state_word(l.state),
+                                _ if working => tr("Running"),
+                                _ => tr(if Kind::from_id(&bot.id).is_some() { mate.kind.job() } else { &bot.role }),
+                            };
+                            d.child(div().max_w_full().px(px(4.)).truncate().text_size(px(11.5)).text_color(t.muted).child(line))
+                        }),
+                );
+        }
+
+        let done = relay.is_some_and(|r| r.state == State::Done);
+        if pets {
+            let size = full * if done { 1. } else { 0.9 };
+            let vouy = if done { sprite("crew-vouy", "vouy-happy", size) } else { sprite("crew-vouy", "vouy-idle", size) };
+            stage = stage.child(div().absolute().left(px(x(places - 1) - size / 2.)).top(px(ground - size * 0.88)).child(vouy));
+        }
+        stage = stage.child(div().absolute().left(px(x(places - 1) - col / 2.)).top(px(track + 13.)).w(px(col)).h(px(22.)).flex().items_center().justify_center().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Vouy"));
+        stage = stage.child(div().absolute().left(px(x(places - 1) - col / 2.)).top(px(track + 35.)).w(px(col)).text_center().text_size(px(12.)).text_color(t.muted).child(div().truncate().child(tr("Brings you the result"))));
+
+        let holder = c.bots.get(if p < 0.5 { from } else { to }).map(|b| accent(Mate::of(b).kind)).unwrap_or(t.text);
+        let at = x(from) + (x(to) - x(from)) * ease;
+        let hop = (std::f32::consts::PI * p).sin() * 16.;
+        let (bw, bh) = (30., 10.);
+        stage = stage.child(baton(bw, bh, holder).absolute().left(px(at - bw / 2.)).top(px(track + 2. - bh / 2. - hop)));
+
+        div().id("crew-stage").w_full().flex_none().overflow_x_scroll().flex().child(div().mx_auto().child(stage)).into_any_element()
+    }
+
+    /// One line that says what is going on, and the newest real event under it.
+    fn render_headline(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let c = &self.crew;
+        let relay = c.shown();
+        let (title, sub) = match relay {
+            None => (tr("Give the crew one goal"), tr("Each teammate runs one leg, then passes the baton.")),
+            Some(r) => match &r.state {
+                State::Running => {
+                    let live = c.live();
+                    let sub = match live {
+                        Some(l) if l.cancel.load(Ordering::Relaxed) => tr("Stopping"),
+                        Some(l) if l.waiting => tr("Waiting for another run to finish in this folder"),
+                        Some(l) => l.tools.last().map(|(_, n, target, _)| tool_line(n, target, &r.cwd)).unwrap_or_else(|| tr("Reading the baton")),
+                        None => String::new(),
+                    };
+                    (r.runner().map(|m| doing(m, r)).unwrap_or_default(), sub)
+                }
+                State::Done => {
+                    let files = r.changed().len();
+                    let unsure = r.legs.iter().rev().find(|l| l.state == LegState::NoVerdict).map(|l| format!("{}: {}", r.mates[l.mate].name, l.problem));
+                    let changed = match files {
+                        0 => tr("No files changed."),
+                        1 => tr("1 file changed."),
+                        n => crate::tf!("{n} files changed.", n = n),
+                    };
+                    (crate::tf!("Finished in {time}", time = duration(r.ms())), unsure.map(|u| format!("{changed} {u}")).unwrap_or(changed))
+                }
+                State::Stopped(why) => (r.runner().map(|m| crate::tf!("Stopped at {name}", name = m.name.clone())).unwrap_or_else(|| tr("Stopped")), why.clone()),
+            },
+        };
+        let size = if compact { 24. } else { 34. };
+        let key = SharedString::from(format!("crew-head-{title}"));
+        let head = div()
+            .w_full()
+            .max_w(px(760.))
+            .mx_auto()
+            .px(px(24.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(if compact { 3. } else { 8. }))
+            .child(div().max_w_full().truncate().text_size(px(size)).line_height(px(size * 1.2)).font_weight(FontWeight::BOLD).text_color(t.text).child(title))
+            .child(div().w_full().min_h(px(20.)).max_h(px(60.)).overflow_hidden().text_center().text_size(px(14.)).line_height(px(20.)).text_color(t.muted).child(relay::clip(&sub, 260)));
+        if crate::config::reduced_motion_enabled() || cx.reduce_motion() { head.into_any_element() } else { crate::ui::appear(key, head, 10.).into_any_element() }
+    }
+
+    fn render_project_chip(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let open = self.menu.as_deref() == Some("crew-project");
+        let current = self.crew.project.clone();
+        let label = current.as_deref().map(crate::threads::display_name).unwrap_or_else(|| tr("Choose folder"));
+        let menu = open.then(|| {
+            let rows = self.projects.iter().filter(|p| !p.path.is_empty()).take(12).enumerate().map(|(i, p)| {
+                let path = p.path.clone();
+                menu_item(("crew-pr", i), p.name.clone(), current.as_deref() == Some(p.path.as_str()), cx).on_click(cx.listener(move |this, _, _, cx| this.set_crew_project(path.clone(), cx)))
+            });
+            let rows: Vec<_> = rows.collect();
+            let list = div()
+                .w(px(230.))
+                .p(px(5.))
+                .rounded(px(16.))
+                .bg(t.menu)
+                .occlude()
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.menu = None;
+                    cx.notify();
+                }))
+                .children(rows)
+                .child(menu_item("crew-pr-other", tr("Choose folder"), false, cx).on_click(cx.listener(|this, _, _, cx| this.choose_crew_folder(cx))));
+            deferred(anchored().anchor(gpui::Anchor::TopRight).snap_to_window_with_margin(px(8.)).child(div().pt(px(6.)).child(list))).priority(1)
+        });
+        div()
+            .flex_none()
+            .child(
+                div()
+                    .id("crew-project")
+                    .h(px(28.))
+                    .px(px(9.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.hover))
+                    .text_size(px(12.5))
+                    .text_color(t.soft)
+                    .child(div().max_w(px(130.)).truncate().child(label))
+                    .child(icon("chevron-down", 11., t.faint))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.menu = (!open).then(|| "crew-project".to_string());
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex().justify_end().children(menu))
+            .into_any_element()
+    }
+
+    fn render_crew_composer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let c = &self.crew;
+        let shell = || div().w_full().px(px(8.)).py(px(7.)).rounded(px(22.)).bg(t.composer).flex().gap(px(6.));
+        let round = |id: &'static str| div().id(id).size(px(30.)).flex_none().rounded_full().bg(t.accent).hover(|s| s.opacity(0.88)).cursor_pointer().flex().items_center().justify_center();
+        let body = if let Some(live) = c.live() {
+            shell()
+                .items_center()
+                .pl(px(18.))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).text_color(t.soft).child(live.relay.goal.lines().next().unwrap_or("").to_string()))
+                .child(div().flex_none().px(px(6.)).text_size(px(12.5)).text_color(t.muted).child(duration(live.relay.ms() + live.started.elapsed().as_millis() as u64)))
+                .child(button("crew-stop", tr("Stop"), true, cx).on_click(cx.listener(|this, _, _, cx| this.cancel_crew(cx))))
+        } else if c.run.is_some() {
+            shell()
+                .items_center()
+                .pl(px(18.))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).text_color(t.muted).child(tr("Another relay is running")))
+                .child(button("crew-back", tr("Show it"), false, cx).on_click(cx.listener(|this, _, _, cx| this.new_relay(cx))))
+        } else {
+            let tall = c.input.read(cx).text().contains('\n');
+            // Until a new goal is typed, a stopped relay offers to go on.
+            let again = c.input.read(cx).is_empty() && c.view.as_ref().is_some_and(|r| matches!(r.state, State::Stopped(_)) && r.step.is_some());
+            shell()
+                .when(tall, |d| d.items_end().py(px(12.)))
+                .when(!tall, |d| d.items_center())
+                .child(icon_button("crew-attach", "plus", 16., cx, cx.listener(|this, _, _, cx| this.pick_files(cx))).size(px(30.)).rounded_full())
+                .child(div().id("crew-goal").flex_1().min_w_0().max_h(px(120.)).overflow_y_scroll().child(c.input.clone()))
+                .map(|d| if again { d.child(button("crew-again", tr("Run this leg again"), true, cx).on_click(cx.listener(|this, _, _, cx| this.retry_leg(cx)))) } else { d.child(self.render_project_chip(cx)) })
+                .child(round("crew-go").when(c.input.read(cx).is_empty(), |d| d.bg(t.selected)).child(icon("send", 15., if c.input.read(cx).is_empty() { t.muted } else { t.on_accent })).on_click(cx.listener(|this, _, _, cx| this.start_relay(cx))))
+        };
+        div()
+            .w_full()
+            .max_w(px(720.))
+            .mx_auto()
+            .px(px(24.))
+            .flex_none()
+            .when(!c.attachments.is_empty() && c.run.is_none(), |d| {
+                d.child(div().flex().flex_wrap().gap(px(6.)).pb(px(8.)).children(c.attachments.iter().enumerate().map(|(i, path)| {
+                    let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
+                    div().flex().items_center().gap(px(2.)).pl(px(10.)).rounded_full().bg(t.field).text_size(px(12.5)).text_color(t.soft).child(div().max_w(px(180.)).truncate().child(name)).child(
+                        icon_button(("crew-file", i), "close", 11., cx, cx.listener(move |this, _, _, cx| {
+                            this.crew.attachments.remove(i);
+                            cx.notify();
+                        }))
+                        .size(px(24.)),
+                    )
+                })))
+            })
+            .child(body)
+            .children(c.problem.clone().map(|p| div().pt(px(8.)).px(px(16.)).text_size(px(13.)).line_height(px(18.)).text_color(t.danger).child(p)))
+            .into_any_element()
+    }
+
+    fn render_live(&self, live: &LiveRun, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = *Theme::get(cx);
+        let mate = live.relay.runner()?;
+        let all = self.crew.show_all_tools;
+        let skip = if all { 0 } else { live.tools.len().saturating_sub(4) };
+        let handed = live.relay.handoff.as_ref().map(|h| {
+            let said = if h.pass == Pass::Fix { &h.problem } else { &h.note };
+            (h.from.clone(), said.clone())
+        });
+        Some(
+            self.leg_shell(mate, duration(live.started.elapsed().as_millis() as u64), &t)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .children(handed.map(|(from, note)| {
+                            div().pb(px(4.)).text_size(px(14.)).line_height(px(21.)).text_color(t.text).child(format!("{} {note}", crate::tf!("{from}:", from = from)))
+                        }))
+                        .children(live.tools.iter().skip(skip).map(|(_, name, target, ok)| {
+                            let color = match ok {
+                                None => t.text,
+                                Some(true) => t.muted,
+                                Some(false) => t.danger,
+                            };
+                            div().truncate().text_size(px(13.)).line_height(px(19.)).text_color(color).child(tool_line(name, target, &live.relay.cwd))
+                        }))
+                        .when(live.tools.len() > 4, |d| {
+                            d.child(self.fold_button("crew-tools", if all { tr("Show less") } else { crate::tf!("Show all {n} steps", n = live.tools.len()) }, cx).on_click(cx.listener(|this, _, _, cx| {
+                                this.crew.show_all_tools = !this.crew.show_all_tools;
+                                cx.notify();
+                            })))
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn fold_button(&self, id: impl Into<gpui::ElementId>, label: String, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let t = *Theme::get(cx);
+        div().id(id).flex_none().py(px(3.)).cursor_pointer().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.muted).hover(|s| s.text_color(t.text)).child(label)
+    }
+
+    /// A leg's row: who and how long on the left, what happened on the right.
+    fn leg_shell(&self, mate: &Mate, meta: String, t: &Theme) -> gpui::Div {
+        div().w_full().flex().items_start().gap(px(18.)).child(
+            div()
+                .w(px(118.))
+                .flex_none()
+                .child(
+                    div().flex().items_center().gap(px(8.)).child(baton(18., 6., accent(mate.kind))).child(div().min_w_0().truncate().text_size(px(14.)).line_height(px(21.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(mate.name.clone())),
+                )
+                .child(div().pl(px(26.)).text_size(px(12.)).line_height(px(17.)).text_color(t.muted).child(meta)),
+        )
+    }
+
+    fn render_leg(&self, relay: &Relay, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let leg = &relay.legs[i];
+        let mate = &relay.mates[leg.mate];
+        let open = self.crew.unfolded.contains(&i);
+        let bad = matches!(leg.state, LegState::Blocked | LegState::Failed);
+        let tokens = leg.tokens_in + leg.tokens_out;
+        let meta = if tokens > 0 { format!("{}\n{}", duration(leg.ms), crate::tf!("{n} tokens", n = count(tokens))) } else { duration(leg.ms) };
+        let word = match leg.pass {
+            Pass::Fix if leg.state == LegState::Passed => tr("Fixed"),
+            _ => state_word(leg.state),
+        };
+        let can_keep = mate.kind == Kind::Keeper && leg.state == LegState::Passed && !leg.note.is_empty() && crate::memory::enabled();
+        let more = !leg.result.is_empty() || !leg.tools.is_empty();
+        self.leg_shell(mate, meta, &t)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().text_size(px(13.)).line_height(px(21.)).font_weight(FontWeight::MEDIUM).text_color(if bad { t.danger } else { t.muted }).child(word))
+                    .when(!leg.problem.is_empty(), |d| d.child(div().text_size(px(14.)).line_height(px(21.)).text_color(t.text).child(leg.problem.clone())))
+                    .when(!leg.note.is_empty() && leg.note != leg.problem, |d| d.child(div().text_size(px(14.)).line_height(px(21.)).text_color(if bad { t.soft } else { t.text }).child(leg.note.clone())))
+                    .when(mate.kind.can_write() && !leg.files.is_empty(), |d| {
+                        d.child(
+                            div().pt(px(2.)).flex().flex_col().children(leg.files.iter().take(if open { 200 } else { 4 }).map(|f| div().truncate().font_family("Geist Mono").text_size(px(12.5)).line_height(px(19.)).text_color(t.soft).child(f.clone()))).when(!open && leg.files.len() > 4, |d| {
+                                d.child(div().text_size(px(12.5)).text_color(t.muted).child(crate::tf!("and {n} more", n = leg.files.len() - 4)))
+                            }),
+                        )
+                    })
+                    .when(open, |d| {
+                        d.children((!leg.result.is_empty()).then(|| div().pt(px(8.)).text_size(px(14.)).line_height(px(21.)).text_color(t.text).child(markdown::render(&leg.result, &t, 14.))))
+                            .child(div().pt(px(6.)).flex().flex_col().children(leg.tools.iter().map(|(n, target, ok)| div().truncate().text_size(px(12.5)).line_height(px(19.)).text_color(if *ok { t.muted } else { t.danger }).child(tool_line(n, target, &relay.cwd)))))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(14.))
+                            .when(more, |d| {
+                                d.child(self.fold_button(("crew-leg", i), if open { tr("Show less") } else { tr("Show full result") }, cx).on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.crew.unfolded.remove(&i) {
+                                        this.crew.unfolded.insert(i);
+                                    }
+                                    cx.notify();
+                                })))
+                            })
+                            .when(can_keep, |d| {
+                                let (note, cwd) = (leg.note.clone(), relay.cwd.clone());
+                                if self.crew.remembered.contains(&i) {
+                                    return d.child(div().py(px(3.)).text_size(px(12.5)).text_color(t.muted).child(tr("Saved to memory")));
+                                }
+                                d.child(self.fold_button(("crew-keep", i), tr("Save to project memory"), cx).on_click(cx.listener(move |this, _, _, cx| {
+                                    match crate::memory::add("project", &cwd, "note", &note, "") {
+                                        Ok(_) => {
+                                            this.crew.remembered.insert(i);
+                                        }
+                                        Err(e) => this.crew.problem = Some(e),
+                                    }
+                                    cx.notify();
+                                })))
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_mate_panel(&self, bot: &BotProfile, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let mate = Mate::of(bot);
+        let own = Kind::from_id(&bot.id).is_none();
+        let label = |s: &str| div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child(tr(s));
+        let block = |s: &str| div().flex().flex_col().gap(px(6.)).child(label(s));
+        div()
+            .id("crew-panel")
+            .absolute()
+            .top(px(0.))
+            .right(px(14.))
+            .w(px(300.))
+            .max_h(gpui::relative(0.97))
+            .overflow_y_scroll()
+            .occlude()
+            .p(px(16.))
+            .rounded(px(20.))
+            .bg(t.composer)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .h(px(32.))
-                            .px(px(12.))
-                            .rounded_full()
-                            .bg(t.field)
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .child(icon("search", 13., t.faint))
-                            .child(div().flex_1().min_w_0().child(self.crew.search.clone())),
-                    )
-                    .child(
-                        div()
-                            .id("crew-add-sb")
-                            .size(px(32.))
-                            .rounded_full()
-                            .bg(t.field)
-                            .hover(|s| s.bg(t.selected))
-                            .cursor_pointer()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("plus", 14., t.text))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.crew.pick_avatar = next_pet(&this.crew.bots);
-                                this.crew.creating = true;
-                                this.crew.inspector_open = false;
-                                cx.notify();
-                            })),
-                    ),
+                    .justify_between()
+                    .child(div().min_w_0().truncate().text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(t.text).child(bot.name.clone()))
+                    .child(icon_button("crew-panel-close", "close", 14., cx, cx.listener(|this, _, _, cx| this.close_mate_panel(cx)))),
             )
-            .when(!pinned.is_empty(), |d| {
-                d.child(
-                    div().flex().items_start().justify_center().gap(px(12.)).py(px(4.)).children(pinned.into_iter().map(|b| {
-                        let id = b.id.clone();
-                        let active = !self.crew.creating && self.crew.selected.as_deref() == Some(b.id.as_str());
-                        div()
-                            .id(SharedString::from(format!("cr-pin-{}", b.id)))
-                            .w(px(56.))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(2.))
-                            .cursor_pointer()
-                            .child(mate_avatar(&b, 48., t))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .truncate()
-                                    .text_center()
-                                    .text_size(px(11.))
-                                    .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                                    .text_color(if active { t.text } else { t.muted })
-                                    .child(b.name.clone()),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| this.select_crew_bot(id.clone(), cx)))
-                    })),
-                )
-            })
-            .child(
-                div().id("crew-sb-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.)).children(filtered.into_iter().map(|b| {
-                    let id = b.id.clone();
-                    let active = !self.crew.creating && self.crew.selected.as_deref() == Some(b.id.as_str());
-                    let sub = if !b.last_message.is_empty() { b.last_message.clone() } else { b.role.clone() };
-                    let active_bg = if b.accent_hex != 0 {
-                        gpui::Hsla::from(gpui::rgb(b.accent_hex)).opacity(0.18)
-                    } else {
-                        t.selected
-                    };
+            .child(block("Name").child(field(&self.crew.edit_name, cx).bg(t.hover)))
+            .when(own, |d| {
+                d.child(block("Role").child(field(&self.crew.edit_role, cx).bg(t.hover))).child(block("Runs as").child(div().flex().flex_wrap().gap(px(4.)).children(Kind::ALL.iter().enumerate().map(|(i, kind)| {
+                    let (kind, on) = (*kind, mate.kind == *kind);
                     div()
-                        .id(SharedString::from(format!("cr-m-{}", b.id)))
-                        .px(px(8.))
-                        .py(px(7.))
-                        .rounded(px(12.))
-                        .cursor_pointer()
-                        .when(active, |d| d.bg(active_bg))
-                        .hover(|s| s.bg(t.hover))
+                        .id(("crew-kind", i))
+                        .h(px(28.))
+                        .px(px(11.))
                         .flex()
                         .items_center()
-                        .gap(px(9.))
-                        .child(mate_avatar(&b, 40., t))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(6.))
-                                        .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(b.name.clone()))
-                                        .when(!b.last_time.is_empty(), |d| d.child(div().flex_none().text_size(px(11.)).text_color(t.faint).child(b.last_time.clone()))),
-                                )
-                                .child(div().truncate().text_size(px(12.)).text_color(t.muted).child(sub)),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| this.select_crew_bot(id.clone(), cx)))
-                })),
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .when(on, |d| d.bg(t.accent).text_color(t.on_accent))
+                        .when(!on, |d| d.text_color(t.soft).hover(|s| s.bg(t.hover)))
+                        .child(tr(kind.name()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_mate_kind(kind, cx)))
+                }))))
+            })
+            .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.muted).child(if mate.kind.can_write() { tr("May change files in the project.") } else { tr("Reads only. The engine blocks edits and commands.") }))
+            .child(
+                block("Model").child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(self.model_selector(cx).unwrap_or_else(|| div().text_size(px(13.)).text_color(t.soft).child(tr("The default model")).into_any_element()))
+                        .when(bot.model.is_some(), |d| d.child(self.fold_button("crew-model-reset", tr("Use default"), cx).on_click(cx.listener(|this, _, _, cx| this.set_crew_model(None, cx))))),
+                ),
             )
-            .into_any_element()
-    }
-
-    fn render_crew_inspector(&self, active: &BotProfile, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
-        let id_pin = active.id.clone();
-        let id_del = active.id.clone();
-        let look_picked_bg = if active.accent_hex != 0 {
-            gpui::Hsla::from(gpui::rgb(active.accent_hex)).opacity(0.20)
-        } else {
-            t.selected
-        };
-
-        div()
-            .w(px(302.))
-            .h_full()
-            .flex_none()
-            .p(px(6.))
-            .pl(px(0.))
+            .child(block("Extra instructions").child(div().id("crew-extra").min_h(px(64.)).max_h(px(120.)).overflow_y_scroll().px(px(14.)).py(px(9.)).rounded(px(14.)).bg(t.hover).text_size(px(13.)).child(self.crew.edit_extra.clone())))
             .child(
                 div()
-                    .size_full()
-                    .rounded(px(16.))
-                    .overflow_hidden()
-                    .bg(t.sidebar)
                     .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .id("crew-inspector")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .px(px(16.))
-                            .py(px(18.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(14.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(tr("Mate profile")))
-                                    .child(icon_button("cr-insp-close", "close", 14., cx, cx.listener(|this, _, _, cx| {
-                                        this.crew.inspector_open = false;
-                                        cx.notify();
-                                    })).size(px(26.)).rounded_full()),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(mate_avatar(&active, 92., t))
-                                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(active.name.clone()))
-                                    .child(div().text_size(px(12.)).text_color(t.muted).child(active.role.clone())),
-                            )
-                            .when(crew_pets_enabled(), |d| d.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child(tr("Look")))
-                                    .child(
-                                        div().flex().flex_wrap().gap(px(6.)).children((0..crate::pip::NAMES.len()).map(|idx| {
-                                            let picked = active.avatar_idx % crate::pip::NAMES.len() == idx;
-                                            div()
-                                                .id(("cr-insp-av", idx))
-                                                .size(px(52.))
-                                                .rounded(px(14.))
-                                                .cursor_pointer()
-                                                .when(picked, |d| d.bg(look_picked_bg))
-                                                .hover(|s| s.bg(t.hover))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(gpui::img(avatar_path(idx)).size(px(48.)).object_fit(gpui::ObjectFit::Contain))
-                                                .on_click(cx.listener(move |this, _, _, cx| this.set_crew_avatar(idx, cx)))
-                                        })),
-                                    ),
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child(tr("Color")))
-                                    .child(
-                                        div().flex().flex_wrap().items_center().gap(px(6.)).children(CREW_COLORS.iter().enumerate().map(|(i, (hex, _))| {
-                                            let c = *hex;
-                                            let picked = active.accent_hex == c;
-                                            color_swatch(("cr-insp-col", i), c, picked, t)
-                                                .on_click(cx.listener(move |this, _, _, cx| this.set_crew_color(c, cx)))
-                                        })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.))
-                                    .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child(tr("Details")))
-                                    .child(field(&self.crew.edit_name, cx))
-                                    .child(field(&self.crew.edit_role, cx))
-                                    .child(field(&self.crew.edit_persona, cx))
-                                    .child(
-                                        div().flex().justify_end().child(
-                                            button("cr-insp-save", tr("Save"), true, cx)
-                                                .h(px(28.))
-                                                .px(px(14.))
-                                                .text_size(px(12.))
-                                                .on_click(cx.listener(|this, _, _, cx| this.save_crew_inspector(cx))),
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child(tr("Tags")))
-                                    .when(!active.tags.is_empty(), |d| {
-                                        d.child(
-                                            div().flex().flex_wrap().gap(px(6.)).children(active.tags.iter().enumerate().map(|(i, tag)| {
-                                                let tg = tag.clone();
-                                                div()
-                                                    .id(("cr-tag", i))
-                                                    .h(px(24.))
-                                                    .px(px(10.))
-                                                    .rounded_full()
-                                                    .bg(t.field)
-                                                    .hover(|s| s.bg(t.hover))
-                                                    .cursor_pointer()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(5.))
-                                                    .text_size(px(11.5))
-                                                    .text_color(t.text)
-                                                    .child(tag.clone())
-                                                    .child(icon("close", 10., t.faint))
-                                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_crew_tag(tg.clone(), cx)))
-                                            })),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .child(div().flex_1().min_w_0().child(field(&self.crew.edit_tag, cx)))
-                                            .child(
-                                                icon_button("cr-tag-add", "plus", 14., cx, cx.listener(|this, _, _, cx| this.add_crew_tag(cx)))
-                                                    .size(px(30.))
-                                                    .rounded_full()
-                                                    .bg(t.field),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        button(
-                                            "cr-pin-toggle",
-                                            if active.pinned { tr("Pinned") } else { tr("Pin") },
-                                            active.pinned,
-                                            cx,
-                                        )
-                                        .h(px(28.))
-                                        .px(px(12.))
-                                        .text_size(px(12.))
-                                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_pin_crew_bot(id_pin.clone(), cx))),
-                                    )
-                                    .child(div().flex_1())
-                                    .child(
-                                        button("cr-del-mate", tr("Delete"), false, cx)
-                                            .h(px(28.))
-                                            .px(px(12.))
-                                            .text_size(px(12.))
-                                            .text_color(t.danger)
-                                            .on_click(cx.listener(move |this, _, _, cx| this.delete_crew_bot(id_del.clone(), cx))),
-                                    ),
-                            ),
-                    ),
+                    .items_center()
+                    .justify_between()
+                    .child(if own {
+                        let sure = self.crew.confirm_remove;
+                        div().id("crew-remove").cursor_pointer().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.danger).child(if sure { tr("Remove for good?") } else { tr("Remove") }).on_click(cx.listener(|this, _, _, cx| this.remove_mate(cx))).into_any_element()
+                    } else {
+                        div().into_any_element()
+                    })
+                    .child(button("crew-panel-done", tr("Done"), true, cx).on_click(cx.listener(|this, _, _, cx| this.close_mate_panel(cx)))),
             )
             .into_any_element()
     }
 
-    pub fn render_crew(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The group chat older versions had, to read only.
+    fn render_old_chat(&self, messages: &[CrewMessage], cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
-        if self.crew.creating {
-            let instances = crate::remote_server::instances();
-            return div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .px(px(32.))
-                .when(self.crew.bots.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .top(px(14.))
-                            .right(px(18.))
-                            .child(icon_button("cr-empty-home", "close", 19., cx, cx.listener(|this, _, _, cx| {
-                                this.crew.open = false;
-                                this.crew.creating = false;
-                                cx.notify();
-                            }))),
-                    )
-                })
-                .child(appear(
-                    "crew-new-form",
-                    div()
-                        .w_full()
-                        .max_w(px(460.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.))
-                        .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(tr("New mate")))
-                        .when(crew_pets_enabled(), |d| d.child({
-                            let pick_bg = if self.crew.pick_color != 0 {
-                                gpui::Hsla::from(gpui::rgb(self.crew.pick_color)).opacity(0.20)
-                            } else {
-                                t.selected
-                            };
-                            div().flex().flex_wrap().items_center().gap(px(8.)).children((0..crate::pip::NAMES.len()).map(|idx| {
-                                let picked = self.crew.pick_avatar == idx;
-                                div()
-                                    .id(("cr-av", idx))
-                                    .size(px(54.))
-                                    .rounded(px(14.))
-                                    .cursor_pointer()
-                                    .when(picked, |d| d.bg(pick_bg))
-                                    .hover(|s| s.bg(t.hover))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(gpui::img(avatar_path(idx)).size(px(50.)).object_fit(gpui::ObjectFit::Contain))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.crew.pick_avatar = idx;
-                                        cx.notify();
-                                    }))
-                            }))
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child(tr("Color")))
-                                .child(
-                                    div().flex().flex_wrap().items_center().gap(px(6.)).children(CREW_COLORS.iter().enumerate().map(|(i, (hex, _))| {
-                                        let c = *hex;
-                                        let picked = self.crew.pick_color == c;
-                                        color_swatch(("cr-new-col", i), c, picked, t)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.crew.pick_color = c;
-                                                cx.notify();
-                                            }))
-                                    })),
-                                ),
-                        )
-                        .child(field(&self.crew.new_name, cx))
-                        .child(field(&self.crew.new_role, cx))
-                        .child(field(&self.crew.new_persona, cx))
-                        .when(!instances.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap(px(6.))
-                                    .child(
-                                        button("cr-host-local", tr("Local"), self.crew.pick_instance.is_none(), cx)
-                                            .h(px(28.))
-                                            .px(px(12.))
-                                            .text_size(px(12.))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.crew.pick_instance = None;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .children(instances.into_iter().enumerate().map(|(i, inst)| {
-                                        let id = inst.id.clone();
-                                        let on = self.crew.pick_instance.as_deref() == Some(inst.id.as_str());
-                                        button(SharedString::from(format!("cr-host-{i}")), inst.name, on, cx)
-                                            .h(px(28.))
-                                            .px(px(12.))
-                                            .text_size(px(12.))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.crew.pick_instance = Some(id.clone());
-                                                cx.notify();
-                                            }))
-                                    })),
-                            )
-                        })
-                        .child(
-                            div()
-                                .pt(px(6.))
-                                .flex()
-                                .justify_end()
-                                .gap(px(8.))
-                                .child(button("cr-cancel", tr("Cancel"), false, cx).on_click(cx.listener(|this, _, _, cx| {
-                                    this.crew.creating = false;
-                                    cx.notify();
-                                })))
-                                .child(button("cr-create", tr("Create"), true, cx).on_click(cx.listener(|this, _, _, cx| this.create_crew_bot(cx)))),
-                        ),
-                    6.,
-                ))
-                .into_any_element();
-        }
-
-        let Some(active) = self.crew.selected.as_deref().and_then(|id| self.crew.bots.iter().find(|b| b.id == id)).cloned() else {
-            return div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .px(px(32.))
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(14.))
-                        .right(px(18.))
-                        .child(icon_button("cr-empty-home-btn", "close", 19., cx, cx.listener(|this, _, _, cx| {
-                            this.crew.open = false;
-                            cx.notify();
-                        }))),
-                )
-                .child(appear(
-                    "crew-empty",
-                    div()
-                        .max_w(px(400.))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(14.))
-                        .when(crew_pets_enabled(), |d| d.child(crate::companion::Companion("crew-wave", 156., 0)))
-                        .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(tr("Create your first crew")))
-                        .child(div().text_center().text_size(px(13.5)).text_color(t.muted).child(tr("Give each teammate a role. Work together in one conversation.")))
-                        .child(
-                            div()
-                                .pt(px(6.))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(button("cr-first", tr("Create crew"), true, cx).h(px(36.)).px(px(20.)).on_click(cx.listener(|this, _, _, cx| {
-                                    this.crew.pick_avatar = next_pet(&this.crew.bots);
-                                    this.crew.creating = true;
-                                    cx.notify();
-                                })))
-                                .child(button("cr-starters", tr("Load starter crew"), false, cx).h(px(36.)).px(px(16.)).on_click(cx.listener(|this, _, _, cx| {
-                                    this.load_starter_crew(cx);
-                                }))),
-                        ),
-                    6.,
-                ))
-                .into_any_element();
-        };
-
-        let mut feed = div().w_full().max_w(px(720.)).mx_auto().px(px(28.)).pt(px(96.)).pb(px(96.)).flex().flex_col().gap(px(12.));
-        let start = self.crew.messages.len().saturating_sub(self.crew.visible_messages);
-        if start > 0 {
-            feed = feed.child(button("older-crew", tr("Show more"), false, cx).on_click(cx.listener(|this, _, _, cx| {
-                this.crew.visible_messages += 60;
-                cx.notify();
-            })));
-        }
-        for (i, msg) in self.crew.messages.iter().enumerate().skip(start) {
-            let is_user = msg.from_bot.is_none();
-            let sender_bot = msg.from_bot.as_deref().and_then(|id| self.crew.bots.iter().find(|b| b.id == id));
-            let is_handoff = sender_bot.is_some_and(|b| b.id != active.id);
-            if is_user {
-                feed = feed.child(
-                    div().flex().justify_end().child(
-                        div()
-                            .max_w(px(480.))
-                            .px(px(16.))
-                            .py(px(10.))
-                            .rounded(px(20.))
-                            .bg(t.bubble)
-                            .text_size(px(14.))
-                            .line_height(px(21.))
-                            .text_color(t.text)
-                            .child(msg.text.clone()),
-                    ),
-                );
-            } else {
-                let mut col = div().flex().flex_col().items_start().gap(px(4.));
-                col = col.child(
-                    div()
-                        .max_w(px(640.))
-                        .px(px(16.))
-                        .py(px(12.))
-                        .rounded(px(18.))
-                        .bg(t.field)
-                        .text_size(px(14.))
-                        .line_height(px(21.))
-                        .text_color(t.text)
-                        .child(markdown::render(&msg.text, &t, 14.)),
-                );
-                if is_handoff
-                    && let Some(sb) = sender_bot
-                {
-                    col = col.child(
-                        div()
-                            .pl(px(8.))
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .text_size(px(11.5))
-                            .text_color(t.muted)
-                            .child(crate::tf!("From {name}", name = sb.name.clone()))
-                            .child(mate_avatar(&sb, 22., t)),
-                    );
-                }
-                feed = feed.child(div().id(("cr-msg", i)).child(col));
-            }
-        }
-        if self.crew.busy {
-            let mut live_col = div().flex().flex_col().items_start().gap(px(6.));
-            let (ai_status, clean_stream) = crate::ui::extract_status_updates(&self.crew.stream_text);
-            if !clean_stream.is_empty() {
-                live_col = live_col.child(
-                    div()
-                        .max_w(px(640.))
-                        .px(px(16.))
-                        .py(px(12.))
-                        .rounded(px(18.))
-                        .bg(t.field)
-                        .text_size(px(14.))
-                        .line_height(px(21.))
-                        .text_color(t.text)
-                        .child(markdown::render(&clean_stream, &t, 14.)),
-                );
-            }
-            let live_tool = self
-                .crew
-                .stream_tools
-                .iter()
-                .rev()
-                .find(|(_, _, done)| !*done)
-                .map(|(n, d, _)| (n.as_str(), d.as_str()));
-            let status_line = crate::ui::creative_status(
-                &active.name,
-                live_tool,
-                ai_status.as_deref().or(Some(active.status.as_str())),
-                self.crew.stream_tools.len(),
-            );
-            live_col = live_col.child(working_indicator("crew-work", status_line, cx));
-            if let Some(summary) = crate::ui::summarize_tools_line(&self.crew.stream_tools) {
-                live_col = live_col.child(
-                    div()
-                        .pl(px(21.))
-                        .text_size(px(12.))
-                        .text_color(t.faint)
-                        .child(summary),
-                );
-            }
-            feed = feed.child(div().pt(px(4.)).child(live_col));
-        }
-
-        let mut solid = t.canvas;
-        solid.a = 1.0;
-        let mut clear = t.canvas;
-        clear.a = 0.0;
-        let top_fade_tail = gpui::linear_gradient(180., gpui::linear_color_stop(solid, 0.), gpui::linear_color_stop(clear, 1.));
-        let bot_fade = gpui::linear_gradient(180., gpui::linear_color_stop(clear, 0.), gpui::linear_color_stop(solid, 0.65));
-
-        let model_pick = self.model_selector(cx);
-        let expanded = self.crew.input.read(cx).text().contains('\n');
-        let composer = div()
-            .absolute()
-            .bottom_0()
-            .left_0()
-            .right_0()
-            .pt(px(28.))
-            .pb(px(16.))
-            .bg(bot_fade)
+        let own = crew::load_bots();
+        let start = messages.len().saturating_sub(self.crew.old_shown);
+        div()
+            .id("crew-old-feed")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .child(
                 div()
                     .w_full()
                     .max_w(px(720.))
                     .mx_auto()
-                    .px(px(28.))
-                    .when_some(self.crew.queue.front(), |d, (bot, text, files)| {
-                        let summary = if text.is_empty() { format!("{} attached", files.len()) } else { text.clone() };
-                        d.child(div().flex().items_center().text_size(px(12.)).text_color(t.muted)
-                            .child(div().flex_1().truncate().child(format!("{} · {}   {}", bot.name, summary, crate::view_chat::pending_count(self.crew.queue.len()))))
-                            .child(div().id("crew-queue-pause").px(px(8.)).py(px(5.)).cursor_pointer()
-                                .hover(|d| d.text_color(t.text))
-                                .child(if self.crew.queue_paused {tr("Resume")} else {tr("Pause")})
-                                .on_click(cx.listener(|this,_,_,cx|{
-                                    this.crew.queue_paused = !this.crew.queue_paused;
-                                    if !this.crew.queue_paused && !this.crew.busy && let Some((bot,text,files)) = this.crew.queue.pop_front() {
-                                        this.start_crew_turn(bot,text,files,cx);
-                                    }
-                                    cx.notify();
-                                })))
-                            .child(icon_button("crew-clear-queue", "close", 13., cx, cx.listener(|this, _, _, cx| {
-                                this.crew.queue.pop_front();
-                                if this.crew.queue.is_empty() { this.crew.queue_paused = false; }
-                                cx.notify();
-                            }))))
-                    })
-                    .when(!self.crew.attachments.is_empty(), |d| d.child(div().flex().items_center()
-                        .child(div().flex_1().truncate().text_size(px(12.)).child(self.crew.attachments.join(", ")))
-                        .child(icon_button("crew-clear-files", "close", 13., cx, cx.listener(|this, _, _, cx| {
-                            this.crew.attachments.clear();
+                    .px(px(24.))
+                    .pt(px(12.))
+                    .pb(px(48.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(22.))
+                    .child(div().text_size(px(24.)).font_weight(FontWeight::BOLD).text_color(t.text).child(tr("Earlier conversation")))
+                    .when(start > 0, |d| {
+                        d.child(self.fold_button("crew-older", tr("Show more"), cx).on_click(cx.listener(|this, _, _, cx| {
+                            this.crew.old_shown += 60;
                             cx.notify();
-                        })))))
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(10.))
-                            .py(px(8.))
-                            .rounded(px(24.))
-                            .when(expanded, |d| d.py(px(14.)).items_end())
-                            .bg(t.composer)
-                            .flex()
-                            .when(!expanded, |d| d.items_center())
-                            .gap(px(8.))
-                            .child(icon_button("cr-attach", "plus", 16., cx, cx.listener(|this, _, _, cx| this.pick_files(cx))).size(px(28.)).rounded_full())
-                            .child(div().flex_1().min_w_0().child(self.crew.input.clone()))
-                            .children(model_pick)
-                            .child(
-                                div()
-                                    .id("cr-send")
-                                    .size(px(30.))
-                                    .rounded_full()
-                                    .bg(t.accent)
-                                    .hover(|s| s.opacity(0.88))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(if self.crew.busy && self.crew.input.read(cx).is_empty() && self.crew.attachments.is_empty() {
-                                        div().size(px(11.)).rounded(px(3.)).bg(t.on_accent).into_any_element()
-                                    } else {
-                                        icon("send", 15., t.on_accent).into_any_element()
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| this.send_crew_message(cx))),
-                            ),
-                    ),
-            );
+                        })))
+                    })
+                    .children(messages.iter().skip(start).map(|m| {
+                        let who = match &m.from_bot {
+                            None => tr("You"),
+                            Some(id) => own.iter().find(|b| b.id == *id).map(|b| b.name.clone()).unwrap_or_else(|| id.clone()),
+                        };
+                        div().child(div().pb(px(3.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.muted).child(who)).child(div().text_size(px(14.)).line_height(px(21.)).text_color(t.text).child(markdown::render(&m.text, &t, 14.)))
+                    })),
+            )
+            .into_any_element()
+    }
 
-        let (pill_bg, pill_hover) = if active.accent_hex != 0 {
-            let accent: gpui::Hsla = gpui::rgb(active.accent_hex).into();
-            (
-                if self.crew.inspector_open { accent.opacity(0.26) } else { accent.opacity(0.16) },
-                accent.opacity(0.24),
-            )
-        } else {
-            (
-                if self.crew.inspector_open { t.selected } else { t.field },
-                t.selected,
-            )
+    /// `w` and `h` are the room the main area has.
+    pub fn render_crew(&self, w: f32, h: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let c = &self.crew;
+        if let Some(messages) = &c.old_chat {
+            return self.render_old_chat(messages, cx);
+        }
+        let relay = c.shown();
+        let compact = h < 640. || relay.is_some() || w < 700.;
+        let legs: Vec<AnyElement> = match relay {
+            Some(r) => c.live().and_then(|l| self.render_live(l, cx)).into_iter().chain((0..r.legs.len()).rev().map(|i| self.render_leg(r, i, cx))).collect(),
+            None => vec![],
         };
-        let top_header = div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .pt(px(6.))
-            .pb(px(24.))
-            .bg(top_fade_tail)
+        let top = div()
+            .flex_none()
+            .w_full()
             .flex()
             .flex_col()
-            .items_center()
-            .gap(px(5.))
-            .child(mate_avatar(&active, 44., t))
-            .child(
-                div()
-                    .id("cr-name-pill")
-                    .px(px(12.))
-                    .py(px(4.))
-                    .rounded_full()
-                    .bg(pill_bg)
-                    .hover(move |s| s.bg(pill_hover))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text)
-                    .child(active.name.clone())
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_crew_inspector(cx))),
-            );
-
-        let chat_pane = div()
+            .child(self.render_headline(compact, cx))
+            .child(div().pt(px(if compact { 6. } else { 34. })).child(self.render_stage(w, h, window, cx)))
+            .child(div().pt(px(if compact { 14. } else { 34. })).child(self.render_crew_composer(cx)));
+        let panel = c.selected.as_ref().filter(|_| c.inspector_open).and_then(|id| c.bots.iter().find(|b| b.id == *id));
+        div()
             .relative()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .child(div().id("crew-feed").size_full().overflow_y_scroll().child(feed))
-            .when(crew_pets_enabled() && self.crew.messages.is_empty() && !self.crew.busy, |d| {
-                d.child(div().absolute().inset_0().flex().flex_col().items_center().justify_center()
-                    .child(crate::companion::Companion("crew-pet", 184., active.avatar_idx % crate::pip::NAMES.len()))
-                    .child(div().text_size(px(22.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(active.name.clone()))
-                    .child(div().mt(px(6.)).text_size(px(14.)).text_color(t.muted).child(active.role.clone())))
+            .when(relay.is_none(), |d| d.justify_center().pb(px(if compact { 16. } else { 52. })))
+            .child(top)
+            .when_some(relay, |d, r| {
+                let (input, output) = r.tokens();
+                d.child(
+                    div().id("crew-legs").flex_1().min_h_0().mt(px(14.)).overflow_y_scroll().child(
+                        div()
+                            .w_full()
+                            .max_w(px(720.))
+                            .mx_auto()
+                            .px(px(28.))
+                            .pt(px(8.))
+                            .pb(px(36.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(24.))
+                            .children(legs)
+                            .when(!r.running(), |d| {
+                                d.child(div().text_size(px(13.)).line_height(px(20.)).text_color(t.muted).child(r.goal.clone()).when(input + output > 0, |d| {
+                                    d.child(div().child(crate::tf!("{input} tokens in, {output} out", input = count(input), output = count(output))))
+                                }))
+                            }),
+                    ),
+                )
             })
-            .child(top_header)
-            .child(composer);
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_row()
-            .child(chat_pane)
-            .when(self.crew.inspector_open, |d| d.child(self.render_crew_inspector(&active, cx)))
+            .children(panel.map(|bot| self.render_mate_panel(bot, cx)))
             .into_any_element()
     }
 }

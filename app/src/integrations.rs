@@ -26,7 +26,8 @@ pub fn resolve_binary(binary: &str) -> Option<std::path::PathBuf> {
         format!("{binary}.exe"),
         format!("{binary}.cmd"),
         format!("{binary}.bat"),
-        binary.to_string(),
+        // npm also puts a shell script with no extension here, which Windows
+        // can't start.
     ];
     #[cfg(not(windows))]
     let candidates = [binary.to_string()];
@@ -34,18 +35,32 @@ pub fn resolve_binary(binary: &str) -> Option<std::path::PathBuf> {
     let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
+    // `.` in PATH would find a program in whatever folder is open.
+    dirs.retain(|d| d.is_absolute());
     if let Some(home) = dirs::home_dir() {
         for rel in [
             ".local/bin",
+            ".claude/local",
             ".bun/bin",
             ".antigravity/antigravity/bin",
             ".antigravity/bin",
             ".npm-global/bin",
             ".opencode/bin",
             ".muse/bin",
+            ".volta/bin",
+            ".asdf/shims",
+            ".local/share/mise/shims",
+            ".local/share/pnpm",
+            "Library/pnpm",
+            "scoop/shims",
         ] {
             dirs.push(home.join(rel));
         }
+        // nvm sets PATH only in a shell, which an app opened from the desktop
+        // never had. The newest Node goes first.
+        let mut nodes: Vec<_> = std::fs::read_dir(home.join(".nvm/versions/node")).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        nodes.sort_by_key(|p| std::cmp::Reverse(node_version(p)));
+        dirs.extend(nodes.into_iter().map(|p| p.join("bin")));
     }
     #[cfg(windows)]
     {
@@ -53,7 +68,10 @@ pub fn resolve_binary(binary: &str) -> Option<std::path::PathBuf> {
             dirs.push(std::path::PathBuf::from(appdata).join("npm"));
         }
         if let Some(localappdata) = std::env::var_os("LOCALAPPDATA") {
-            let programs = std::path::PathBuf::from(localappdata).join("Programs");
+            let local = std::path::PathBuf::from(localappdata);
+            dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
+            dirs.push(local.join("pnpm"));
+            let programs = local.join("Programs");
             dirs.push(programs.join(binary).join("bin"));
             dirs.push(programs.join(binary));
             dirs.push(programs);
@@ -76,12 +94,28 @@ pub fn resolve_binary(binary: &str) -> Option<std::path::PathBuf> {
     for dir in dirs {
         for name in &candidates {
             let p = dir.join(name);
-            if p.is_file() {
+            if is_program(&p) {
                 return Some(p);
             }
         }
     }
     None
+}
+
+fn is_program(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    path.is_file()
+}
+
+/// `v22.3.0` as numbers, so v9 doesn't sort above v22.
+fn node_version(path: &std::path::Path) -> Vec<u32> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    name.trim_start_matches('v').split('.').map(|n| n.parse().unwrap_or(0)).collect()
 }
 
 pub fn is_installed(binary: &str) -> bool {
@@ -431,6 +465,22 @@ pub fn send_telegram_proactive(text: Option<&str>, file_path: Option<&std::path:
 
 const TELEGRAM_SYSTEM: &str = "You are Vouy, texting the user directly on Telegram. Talk like a sharp, friendly human teammate — direct, warm, natural, concise. No robotic filler or boilerplate. You have full access to the active project folder and tools. If you generate or inspect an image or document worth sending, include its exact path so it attaches automatically. You can also send proactive messages, reminders, images, or files anytime with `vouy telegram-send \"<message>\" --file <path>`.";
 
+/// One poller per bot. Telegram drops one of two that poll at once and hands a
+/// message to either, so a second one waits here until the first has ended.
+/// The system releases the lock however the holder ends.
+fn telegram_lock(token: &str) -> Result<std::fs::File, String> {
+    use sha2_legacy::{Digest, Sha256};
+    let id: String = Sha256::digest(token.as_bytes()).iter().take(6).map(|b| format!("{b:02x}")).collect();
+    let dir = crate::config::dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(format!("telegram-{id}.lock"))).map_err(|e| e.to_string())?;
+    if file.try_lock().is_err() {
+        eprintln!("This bot is already running. Waiting for it to stop.");
+        file.lock().map_err(|e| e.to_string())?;
+    }
+    Ok(file)
+}
+
 pub fn telegram() -> Result<(), String> {
     let token = std::env::var("VOUY_TELEGRAM_TOKEN").unwrap_or_default();
     let id = std::env::var("VOUY_TELEGRAM_OWNER")
@@ -445,6 +495,7 @@ pub fn telegram() -> Result<(), String> {
     {
         return Err("Set VOUY_TELEGRAM_TOKEN and VOUY_TELEGRAM_OWNER (your numeric user ID).".into());
     }
+    let _lock = telegram_lock(&token)?;
     let models = std::env::var("VOUY_TELEGRAM_MODELS").unwrap_or_default();
     let choices: Vec<String> = models
         .split(',')

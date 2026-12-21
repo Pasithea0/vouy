@@ -36,6 +36,7 @@ pub struct RemoteInstance {
 
 struct TunnelState {
     child: Option<Child>,
+    guard: Option<crate::lifeline::Guard>,
     url: Option<String>,
 }
 
@@ -107,7 +108,7 @@ fn server_state() -> &'static Mutex<ServerState> {
 }
 
 fn tunnel_state() -> &'static (Mutex<TunnelState>, Condvar) {
-    TUNNEL_STATE.get_or_init(|| (Mutex::new(TunnelState { child: None, url: None }), Condvar::new()))
+    TUNNEL_STATE.get_or_init(|| (Mutex::new(TunnelState { child: None, guard: None, url: None }), Condvar::new()))
 }
 
 fn now_secs() -> u64 {
@@ -691,6 +692,8 @@ pub fn start_tunnel(tool: &str, port: u16) -> Result<String, String> {
         _ => return Err(format!("Unsupported tunnel tool: {tool}")),
     }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -706,6 +709,7 @@ pub fn start_tunnel(tool: &str, port: u16) -> Result<String, String> {
     let (lock, cv) = tunnel_state();
     {
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.guard = crate::lifeline::guard(&child);
         state.child = Some(child);
         state.url = None;
     }
@@ -735,9 +739,9 @@ pub fn stop_tunnel() {
     let (lock, cv) = tunnel_state();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(mut child) = state.child.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+        crate::lifeline::stop_child(&mut child, true, Duration::from_millis(1500));
     }
+    state.guard = None;
     state.url = None;
     cv.notify_all();
 }

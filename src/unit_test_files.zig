@@ -806,7 +806,11 @@ test {
     _ = @import("tools/code/common.zig");
     _ = @import("tools/code/diff_files.zig");
     _ = @import("tools/code/file_outline.zig");
+    _ = @import("app_ffi.zig");
     _ = @import("tools/code/json_query.zig");
+    _ = @import("tools/code/find_symbol.zig");
+    _ = @import("tools/code/git_history.zig");
+    _ = @import("tools/code/folder_tree.zig");
     _ = @import("tools/code/regex_search.zig");
     _ = @import("tools/filesystem/edit_file.zig");
     _ = @import("tools/filesystem/glob_files.zig");

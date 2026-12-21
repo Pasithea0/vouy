@@ -224,13 +224,30 @@ function Write-Log([string]$msg) {
     Add-Content -Path $log -Value ("$(Get-Date -Format o) " + $msg)
 }
 
+# Windows won't overwrite a program that is running, but it lets you rename it.
+# A helper that is still closing keeps the old file under its new name.
+function Move-Aside([string]$path) {
+    Get-ChildItem -LiteralPath (Split-Path -Parent $path) -Filter ((Split-Path -Leaf $path) + '.old-*') -File -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    $old = "$path.old-$([DateTime]::Now.Ticks)"
+    Move-Item -LiteralPath $path -Destination $old -Force
+    return $old
+}
+
 function Replace-Binary([string]$from, [string]$to) {
     $new = "$to.new"
     $lastErr = $null
     for ($attempt = 1; $attempt -le 10; $attempt++) {
         try {
             Copy-Item -LiteralPath $from -Destination $new -Force
-            Move-Item -LiteralPath $new -Destination $to -Force
+            $old = Move-Aside $to
+            try {
+                Move-Item -LiteralPath $new -Destination $to -Force
+            } catch {
+                if ($old) { Move-Item -LiteralPath $old -Destination $to -Force }
+                throw
+            }
             return
         } catch {
             $lastErr = $_
@@ -243,19 +260,25 @@ function Replace-Binary([string]$from, [string]$to) {
 
 try {
     Write-Log "Starting update: pid=$processId source=$source target=$target"
-    while (Get-Process -Id $processId -ErrorAction SilentlyContinue) {
+    $waitUntil = (Get-Date).AddSeconds(60)
+    while ((Get-Process -Id $processId -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $waitUntil)) {
         Start-Sleep -Milliseconds 200
     }
 
     $leaf = Split-Path -Leaf $source
     if ($leaf -imatch 'setup.*\.exe$') {
         Write-Log "Running Inno Setup installer silently: $source"
+        $begun = Get-Date
+        $old = Move-Aside $target
         $proc = Start-Process -FilePath $source -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS' -Wait -PassThru
         Write-Log "Installer exited with code $($proc.ExitCode)"
         if ($proc.ExitCode -ne 0) {
+            if ($old -and -not (Test-Path -LiteralPath $target)) { Move-Item -LiteralPath $old -Destination $target -Force }
             throw "Installer exited with code $($proc.ExitCode)"
         }
-        if (-not (Get-Process -Name 'Vouy' -ErrorAction SilentlyContinue)) {
+        # The installer opens the app itself. Only one started since then counts:
+        # an old helper has the same name, and used to stop the app from reopening.
+        if (-not (Get-Process -Name 'Vouy' -ErrorAction SilentlyContinue | Where-Object { $_.StartTime -gt $begun })) {
             Start-Process -FilePath $target
         }
     } elseif ($leaf -imatch '\.zip$') {

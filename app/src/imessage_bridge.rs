@@ -60,7 +60,7 @@ pub fn wake_mac() -> WakeGuard {
             .stderr(Stdio::null())
             .status();
         let child = Command::new("caffeinate")
-            .arg("-i")
+            .args(["-i", "-w", &std::process::id().to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -319,6 +319,21 @@ fn renameAliases(
     }
 }
 
+/// Repairs one object inside a tool's array, such as an item of edit_file's
+/// `edits`, by the same aliases and type repairs as a call's own fields.
+/// Returns whether it changed anything. For a tool's `repair_fn`.
+pub fn repairItem(arena: Allocator, contract: Contract, object: *std.json.ObjectMap) Allocator.Error!bool {
+    var applied: std.ArrayList(Applied) = .empty;
+    try renameAliases(arena, contract, object, &applied);
+    var problems: std.ArrayList(Problem) = .empty;
+    try findProblems(arena, contract, .{}, object.*, &problems);
+    var changed = applied.items.len != 0;
+    for (problems.items) |problem| {
+        if (try repairAt(arena, object, problem) != null) changed = true;
+    }
+    return changed;
+}
+
 /// The first of `entry`'s targets that the contract lists.
 fn aliasTarget(contract: Contract, entry: FieldAlias) ?[]const u8 {
     for (entry.targets) |target| {
