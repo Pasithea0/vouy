@@ -112,7 +112,7 @@ zig build test-vouy
 cargo test --manifest-path app/Cargo.toml
 ```
 
-Deep dives: [Architecture](docs/architecture.md) · [Complete Guide](VOUY_GUIDE.md) · [Remote Engine](docs/remote-engine.md) · [JavaScript SDK](sdk/README.md) · [Desktop Notes](app/README.md)
+Deep dives: [Architecture](docs/architecture.md) · [Complete Guide](VOUY_GUIDE.md) · [Remote Engine](docs/remote-engine.md) · [Desktop Notes](app/README.md)
 
 </details>
 

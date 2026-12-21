@@ -44,6 +44,22 @@ pub fn normalize_url(raw: &str) -> Option<String> {
     if s.starts_with('/') {
         return Some(format!("file://{s}"));
     }
+    // A Windows path such as C:\site\index.html.
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/') {
+        let mut uri = String::from("file:///");
+        for c in s.chars() {
+            match c {
+                '\\' => uri.push('/'),
+                ' ' => uri.push_str("%20"),
+                '#' => uri.push_str("%23"),
+                '?' => uri.push_str("%3F"),
+                '%' => uri.push_str("%25"),
+                c => uri.push(c),
+            }
+        }
+        return Some(uri);
+    }
     if let Some(port) = s.strip_prefix(':') {
         if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() {
             return Some(format!("http://localhost:{port}"));
@@ -761,6 +777,7 @@ mod tests {
         assert_eq!(normalize_url("localhost:5173").as_deref(), Some("http://localhost:5173"));
         assert_eq!(normalize_url("0.0.0.0:8080").as_deref(), Some("http://localhost:8080"));
         assert_eq!(normalize_url("/tmp/index.html").as_deref(), Some("file:///tmp/index.html"));
+        assert_eq!(normalize_url(r"C:\Users\Derek\my site\index.html").as_deref(), Some("file:///C:/Users/Derek/my%20site/index.html"));
         assert_eq!(normalize_url("example.com").as_deref(), Some("https://example.com"));
         assert_eq!(
             detect_url("Ready in 420ms -> Local: http://localhost:3000/notes"),

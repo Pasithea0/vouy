@@ -48,6 +48,9 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
 
     const owned_pattern = try ctx.allocator.dupe(u8, pattern);
     errdefer ctx.allocator.free(owned_pattern);
+    // Windows models write `src\**\*.ts`. Globs here have no escapes, and
+    // workspace paths always use `/`, so a backslash is a separator.
+    std.mem.replaceScalar(u8, owned_pattern, '\\', '/');
     const effective_path = if (path_string) |path|
         if (path.len == 0) "." else path
     else
@@ -494,6 +497,10 @@ test "glob_files decodes omitted path and valid input" {
     try expectDecodeInput("{\"pattern\":\"*.zig\",\"path\":\"\"}", "*.zig", ".");
     try expectDecodeInput("{\"pattern\":\"*.zig\",\"path\":\"src\"}", "*.zig", "src");
     try expectDecodeInput("{\"pattern\":\"*.zig\",\"path\":null,\"mode\":null}", "*.zig", ".");
+}
+
+test "glob_files reads a backslash in its pattern as a path separator" {
+    try expectDecodeInput("{\"pattern\":\"src\\\\**\\\\*.ts\"}", "src/**/*.ts", ".");
 }
 
 test "glob_files validate preserves active raw pattern and path values" {

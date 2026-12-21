@@ -288,11 +288,12 @@ fn verb(c: &ToolCall) -> String {
 }
 
 fn base(path: &str) -> String {
-    let p = path.trim_end_matches('/');
+    let seps: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let p = path.trim_end_matches(seps);
     if p.contains(' ') || p.contains('*') {
         return p.to_string();
     }
-    p.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(p).to_string()
+    p.rsplit(seps).next().filter(|s| !s.is_empty()).unwrap_or(p).to_string()
 }
 
 fn fmt_secs(s: u64) -> String {
@@ -363,14 +364,17 @@ impl VouyApp {
 
     fn render_user(&self, idx: usize, text: &str, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
-        let (copy, edit) = (text.to_string(), text.to_string());
+        let (body, media) = crate::media_viewer::split_message(text);
+        let (copy, edit) = (body.clone(), text.to_string());
         let group = SharedString::from(format!("u-{idx}"));
         div()
             .group(group.clone())
             .flex()
             .flex_col()
             .items_end()
-            .child(div().max_w(px(520.)).px(px(14.)).py(px(8.)).rounded(px(20.)).bg(t.bubble).text_size(px(14.)).line_height(px(21.)).font_weight(gpui::FontWeight::NORMAL).text_color(t.text).child(markdown::render(text, &t, 14.)))
+            .gap(px(6.))
+            .when(!media.is_empty(), |d| d.child(self.render_message_media(idx, &media, cx)))
+            .when(!body.is_empty(), |d| d.child(div().max_w(px(520.)).px(px(14.)).py(px(8.)).rounded(px(20.)).bg(t.bubble).text_size(px(14.)).line_height(px(21.)).font_weight(gpui::FontWeight::NORMAL).text_color(t.text).child(markdown::render(&body, &t, 14.))))
             .child(
                 div()
                     .flex()
@@ -1379,7 +1383,8 @@ impl VouyApp {
         let t = *Theme::get(cx);
         let open = self.menu.as_deref() == Some("project");
         let home_str = dirs::home_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-        let display_name = if !home_str.is_empty() && self.cwd == home_str { tr("Dynamic") } else { self.project_name() };
+        let at_home = !home_str.is_empty() && crate::threads::norm_path(&self.cwd) == crate::threads::norm_path(&home_str);
+        let display_name = if at_home { tr("Dynamic") } else { self.project_name() };
         if !self.is_empty_thread() {
             return div().h(px(28.)).px(px(9.)).flex().items_center().text_size(px(12.5)).text_color(t.faint).child(display_name).into_any_element();
         }
@@ -1387,7 +1392,7 @@ impl VouyApp {
             let mut items: Vec<AnyElement> = vec![];
             if !home_str.is_empty() {
                 let h = home_str.clone();
-                items.push(menu_item("pm-dynamic", tr("Dynamic (anywhere)"), self.cwd == home_str, cx).on_click(cx.listener(move |this, _, _, cx| this.new_thread_in(h.clone(), cx))).into_any_element());
+                items.push(menu_item("pm-dynamic", tr("Dynamic (anywhere)"), at_home, cx).on_click(cx.listener(move |this, _, _, cx| this.new_thread_in(h.clone(), cx))).into_any_element());
             }
             for p in &self.projects {
                 let path = p.path.clone();
@@ -2345,7 +2350,12 @@ impl VouyApp {
             .enumerate()
             .map(|(i, p)| {
                 let path = p.clone();
-                if is_img(p) {
+                let media_kind = crate::media_viewer::kind_of(std::path::Path::new(p));
+                if is_img(p) || media_kind.is_some() {
+                    let video = media_kind == Some(crate::media_viewer::Kind::Video);
+                    let file = std::path::PathBuf::from(p);
+                    let shown = if video { Self::video_poster(&file, cx) } else { Some(file.clone()) };
+                    let preview = vec![crate::media_viewer::Attachment { path: file.clone(), kind: media_kind.unwrap_or(crate::media_viewer::Kind::Image) }];
                     div()
                         .id(("att-img", i))
                         .group(SharedString::from(format!("att-g-{i}")))
@@ -2353,8 +2363,11 @@ impl VouyApp {
                         .size(px(44.))
                         .rounded(px(10.))
                         .overflow_hidden()
-                        .bg(t.hover)
-                        .child(gpui::img(std::path::PathBuf::from(p)).size_full().object_fit(gpui::ObjectFit::Cover))
+                        .bg(if video { gpui::hsla(0., 0., 0.1, 1.) } else { t.hover })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_media(preview.clone(), 0, cx)))
+                        .children(shown.map(|s| gpui::img(s).size_full().object_fit(gpui::ObjectFit::Cover)))
+                        .when(video, |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().child(icon("play", 14., gpui::white()))))
                         .child(
                             div()
                                 .id(("rm-att", i))
@@ -2849,7 +2862,7 @@ impl Render for VouyApp {
         }
         self.pixel_active = window.is_window_active() && !cx.reduce_motion() && !crate::config::reduced_motion_enabled()
             && self.onboarding.is_none() && !self.settings_open && !self.attention_open && !self.tides.open && !self.crew.open && !self.glide.open
-            && self.menu.is_none() && self.is_empty_thread() && crate::theme::dither_backdrop() && crate::theme::idle_pixel();
+            && self.menu.is_none() && self.media_viewer.is_none() && self.is_empty_thread() && crate::theme::dither_backdrop() && crate::theme::idle_pixel();
         if self.pixel_active { window.request_animation_frame(); }
         let preview_visible = self.onboarding.is_none()
             && !self.settings_open
@@ -2860,7 +2873,8 @@ impl Render for VouyApp {
             && self.menu.is_none()
             && !self.tides.open
             && !self.crew.open
-            && !self.glide.open;
+            && !self.glide.open
+            && self.media_viewer.is_none();
         if !preview_visible {
             self.sync_preview(window, None, false);
         }
@@ -2959,6 +2973,7 @@ impl Render for VouyApp {
                         })),
                 )
         });
+        let media_viewer = self.render_media_viewer(window, cx);
         let win_w = f32::from(window.viewport_size().width);
         let rounded = crate::theme::rounded_canvas();
         let see_through = crate::theme::blur();
@@ -3030,6 +3045,18 @@ impl Render for VouyApp {
                     .flex()
                     .flex_col()
                     .bg(t.canvas)
+                    .drag_over::<gpui::ExternalPaths>(move |s, _, _, _| s.bg(t.hover))
+                    .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                        for path in paths.paths() {
+                            if !path.is_file() { continue; }
+                            let p = path.display().to_string();
+                            let files = if this.crew.open { &mut this.crew.attachments } else { &mut this.attachments };
+                            if !files.contains(&p) { files.push(p); }
+                        }
+                        this.pending_composer_focus = true;
+                        window.refresh();
+                        cx.notify();
+                    }))
                     .when_some(crate::theme::bg_image(), |d, path| {
                         let mut veil = t.canvas;
                         veil.a = 0.78;
@@ -3093,7 +3120,8 @@ impl Render for VouyApp {
             )
             .children(right_sidebar)
             .children(self.shortcuts_open.then(|| self.render_shortcuts(cx)))
-            .when(!cfg!(target_os = "macos"), |d| d.child(div().absolute().top(px(13.)).right(px(12.)).child(self.window_controls(window, cx))))
+            .when(!cfg!(target_os = "macos") && self.media_viewer.is_none(), |d| d.child(div().absolute().top(px(13.)).right(px(12.)).child(self.window_controls(window, cx))))
+            .children(media_viewer)
             .into_any_element()
     }
 }

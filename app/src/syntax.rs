@@ -21,7 +21,7 @@ pub enum Lang {
 
 impl Lang {
     pub fn from_path(path: &str) -> Lang {
-        let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
         let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
         match ext {
             "rs" => Lang::Rust,

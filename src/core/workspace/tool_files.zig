@@ -78,7 +78,7 @@ pub fn list(alloc: Allocator, arena: Allocator, workspace_root: []const u8, abso
 /// null when it lies outside.
 fn relativeInside(workspace_root: []const u8, absolute_root: []const u8) ?[]const u8 {
     if (workspace_root.len == 0 or !pathing.pathInside(workspace_root, absolute_root)) return null;
-    return std.mem.trimStart(u8, absolute_root[workspace_root.len..], "/");
+    return std.mem.trimStart(u8, absolute_root[workspace_root.len..], std.Io.Dir.path.sep_str ++ "/");
 }
 
 /// Whether the workspace tree's entries below `subtree` are exactly what a

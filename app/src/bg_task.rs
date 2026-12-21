@@ -46,6 +46,21 @@ fn spawn_reader<R: Read + Send + 'static>(mut r: R, buf: Arc<Mutex<String>>) {
     });
 }
 
+/// Stops a job and everything it started: a dev server under `sh -c` or
+/// `cmd /C` outlives its shell otherwise and keeps its port.
+fn kill_tree(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    let pid = child.id().to_string();
+    #[cfg(unix)]
+    let _ = Command::new("kill").args(["-TERM", "--", &format!("-{pid}")]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    #[cfg(windows)]
+    let _ = crate::engine::silent_cmd("taskkill").args(["/T", "/F", "/PID", &pid]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn poll_job(job: &BgJob) -> (bool, Option<i32>) {
     if job.done.load(Ordering::Acquire) {
         return (true, *job.exit_code.lock().unwrap());
@@ -87,6 +102,9 @@ pub fn run_tool(action: &str, input: &Value, default_cwd: &str) -> String {
             } else {
                 let mut c = Command::new("sh");
                 c.args(["-c", command]);
+                // Its own process group, so `stop` reaches what the shell started.
+                #[cfg(unix)]
+                std::os::unix::process::CommandExt::process_group(&mut c, 0);
                 c
             };
             cmd.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -169,8 +187,7 @@ pub fn run_tool(action: &str, input: &Value, default_cwd: &str) -> String {
                 return format!("Unknown background task: {id}");
             };
             if let Ok(mut ch) = job.child.lock() {
-                let _ = ch.kill();
-                let _ = ch.wait();
+                kill_tree(&mut ch);
             }
             job.done.store(true, Ordering::Release);
             json!({"task_id": job.id, "status": "stopped"}).to_string()
@@ -208,5 +225,18 @@ mod tests {
         assert_eq!(waited["status"], "finished");
         assert_eq!(waited["exit_code"], 0);
         assert!(waited["output"].as_str().unwrap().contains("bg-ok"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_ends_what_the_shell_started() {
+        let started: Value = serde_json::from_str(&run_tool("start", &json!({"command": "sleep 47 & sleep 48"}), ".")).unwrap();
+        let tid = started["task_id"].as_str().unwrap().to_string();
+        let pid = jobs().lock().unwrap().get(&tid).unwrap().child.lock().unwrap().id();
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = run_tool("stop", &json!({"task_id": tid}), ".");
+        std::thread::sleep(Duration::from_millis(300));
+        let left = Command::new("pgrep").args(["-g", &pid.to_string()]).output().unwrap();
+        assert!(String::from_utf8_lossy(&left.stdout).trim().is_empty());
     }
 }

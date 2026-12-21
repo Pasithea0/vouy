@@ -790,14 +790,29 @@ pub fn set_notifications(on: bool) -> Result<(), String> {
     set_app_pref("notifications", json!(on))
 }
 
+/// Waits on a fire-and-forget child off the UI thread, so it never lingers
+/// as a zombie process. Returns whether it started.
+#[allow(dead_code)]
+fn reap(child: std::io::Result<std::process::Child>) -> bool {
+    match child {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 pub fn play_attention_sound() {
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("afplay").args(["-v", "0.5", "/System/Library/Sounds/Ping.aiff"]).spawn();
+        reap(std::process::Command::new("afplay").args(["-v", "0.5", "/System/Library/Sounds/Ping.aiff"]).spawn());
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("canberra-gtk-play").args(["-i", "dialog-question"]).spawn();
+        reap(std::process::Command::new("canberra-gtk-play").args(["-i", "dialog-question"]).spawn());
     }
 }
 
@@ -814,11 +829,13 @@ pub fn notify(title: &str, body: &str) {
         #[cfg(not(vouy_preview))]
         let native = false;
         if !native {
-            let _ = std::process::Command::new("osascript").args(["-e", &format!("display notification \"{body}\" with title \"Vouy\" subtitle \"{title}\"")]).spawn();
+            reap(std::process::Command::new("osascript").args(["-e", &format!("display notification \"{body}\" with title \"Vouy\" subtitle \"{title}\"")]).spawn());
         }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("notify-send").args(["-a", "Vouy", &title, &body]).spawn();
+    {
+        reap(std::process::Command::new("notify-send").args(["-a", "Vouy", &title, &body]).spawn());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -907,8 +924,16 @@ pub fn reveal(path: &Path) {
     let _ = std::process::Command::new("open").arg(path).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    // explorer.exe mangles URLs with query strings and opens the wrong app
+    // for some files; rundll32 hands both to their registered handler.
     #[cfg(windows)]
-    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    {
+        if path.is_dir() {
+            let _ = std::process::Command::new("explorer").arg(path).spawn();
+        } else {
+            let _ = crate::engine::silent_cmd("rundll32").arg("url.dll,FileProtocolHandler").arg(path).spawn();
+        }
+    }
 }
 
 pub const PROJECT_ICONS: [&str; 12] = ["folder", "terminal", "cube", "globe", "code", "sliders", "file", "laptop", "chat", "book", "puzzle", "user"];
@@ -1226,12 +1251,12 @@ pub fn play_done_sound() {
     let Some(path) = bundled_done_sound() else { return };
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("afplay").args(["-v", "0.65"]).arg(&path).spawn();
+        reap(std::process::Command::new("afplay").args(["-v", "0.65"]).arg(&path).spawn());
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if std::process::Command::new("paplay").arg(&path).spawn().is_err() {
-            let _ = std::process::Command::new("aplay").args(["-q"]).arg(&path).spawn();
+        if !reap(std::process::Command::new("paplay").arg(&path).spawn()) {
+            reap(std::process::Command::new("aplay").args(["-q"]).arg(&path).spawn());
         }
     }
     #[cfg(windows)]

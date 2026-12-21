@@ -23,11 +23,6 @@
       "job": "diagnostics",
       "stability": "internal"
     },
-    "VOUY_CONFIGURED_PROVIDERS": {
-      "job": "setting-override",
-      "stability": "internal",
-      "reader": "src/wasm_core_main.zig"
-    },
     "VOUY_DEBUG_RECORD": {
       "job": "diagnostics",
       "stability": "stable"
@@ -43,16 +38,6 @@
     "VOUY_DISABLE_KEYCHAIN": {
       "job": "credentials",
       "stability": "stable"
-    },
-    "VOUY_EFFORT": {
-      "job": "setting-override",
-      "stability": "internal",
-      "reader": "src/wasm_core_main.zig"
-    },
-    "VOUY_FAST": {
-      "job": "setting-override",
-      "stability": "internal",
-      "reader": "src/wasm_core_main.zig"
     },
     "VOUY_GATEWAY_BASE_URL": {
       "job": "internal",
@@ -689,27 +674,22 @@
     "--no-": "Pairs each --x with --no-x at compile time to build the launch usage line from launch_options; no argument is read."
   },
   "run_options": {
-    "_about": "One row per option a run can set, named on every surface: the agent-run flag, the setting, its VOUY_* variable, the ACP config option, and the libvouy option. Names may differ by surface, as ACP's mode does, but each one is written here. check_cli_shape fails when ACP offers a config option or libvouy's VouyModelOptions declares a field that no row names, or when a row names something that doesn't exist.",
+    "_about": "One row per option a run can set, named on every surface: the agent-run flag, the setting, its VOUY_* variable when it has one, and the ACP config option. Names may differ by surface, as ACP's mode does, but each one is written here. check_cli_shape fails when ACP offers a config option that no row names, or when a row names something that doesn't exist.",
     "effort": {
       "flag": "--effort",
       "setting": "effort",
-      "env": "VOUY_EFFORT",
-      "acp": "effort",
-      "libvouy": "model.effort"
+      "acp": "effort"
     },
     "fast": {
       "flag": "--fast",
       "setting": "fast_mode",
-      "env": "VOUY_FAST",
-      "acp": "fast",
-      "libvouy": "model.fast"
+      "acp": "fast"
     },
     "model": {
       "flag": "--model",
       "setting": "models",
       "env": "VOUY_MODEL",
-      "acp": "model",
-      "libvouy": "model.id"
+      "acp": "model"
     },
     "permission_mode": {
       "flag": "--permission-mode",
@@ -721,15 +701,13 @@
       "flag": "--provider",
       "setting": "provider",
       "env": "VOUY_PROVIDER",
-      "acp": "provider",
-      "libvouy": "provider"
+      "acp": "provider"
     },
     "ultrafast": {
       "flag": "--ultrafast",
       "setting": "ultrafast_mode",
       "env": "VOUY_ULTRAFAST",
-      "acp": "ultrafast",
-      "libvouy": "model.ultrafast"
+      "acp": "ultrafast"
     }
   },
   "exceptions": {

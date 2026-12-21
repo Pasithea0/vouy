@@ -363,8 +363,111 @@ fn decode_input(
 pub const input_rules: tool_repair.ToolRules = .{
     .accepts_fn = acceptsModelInput,
     .problems_fn = actionFieldProblems,
-    .repair_fn = repairCommandInAction,
+    .repair_fn = repairShellCall,
 };
+
+/// Names models send for the working directory. Codex-trained models write
+/// `workdir`, others `working_directory`; the call meant `cwd` (Windows
+/// sessions failed every run on this before).
+const cwd_aliases = [_][]const u8{ "workdir", "working_directory", "working_dir", "workingDirectory", "cwd_path", "directory", "dir" };
+
+fn repairShellCall(context: ?*const anyopaque, arena: Allocator, object: *std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    if (try repairCwdAlias(arena, object)) |name| return name;
+    if (try repairCommandArgv(arena, object)) |name| return name;
+    if (try repairMissingAction(arena, object)) |name| return name;
+    return repairCommandInAction(context, arena, object);
+}
+
+/// A run sent with no action, such as `{"command":"ls"}`, or with an action
+/// word vouy lacks, as models
+/// trained on other agents' shell tools send. Only a call with a command
+/// and none of the other actions' fields is a run.
+fn repairMissingAction(arena: Allocator, object: *std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    if (object.get("action")) |action| {
+        // An action word vouy does not have, such as `execute`, sent with a
+        // command: run is the only action that takes a command.
+        const unknown_word = action == .string and std.meta.stringToEnum(Action, action.string) == null and
+            !readsAsCommandLine(action.string);
+        if (!unknown_word and !tool_repair.isAbsentPlaceholder(action) and !tool_args.isEmptyArgumentValue(action)) return null;
+    }
+    const command = object.get("command") orelse return null;
+    if (command != .string or std.mem.trim(u8, command.string, &std.ascii.whitespace).len == 0) return null;
+    for ([_][]const u8{ "session_id", "chars", "force" }) |name| {
+        const value = object.get(name) orelse continue;
+        if (tool_repair.isAbsentPlaceholder(value) or tool_args.isEmptyArgumentValue(value)) continue;
+        return null;
+    }
+    _ = object.orderedRemove("action");
+    try object.put(arena, "action", .{ .string = "run" });
+    return "action";
+}
+
+/// A command sent as an argv array, as Codex-trained models write it:
+/// `["bash","-lc","make test"]` is the script `make test`, and an argv of
+/// plain words such as `["git","status"]` is those words joined. An argv
+/// with a word that needs quoting stays as sent, since its quoting depends
+/// on the shell.
+fn repairCommandArgv(arena: Allocator, object: *std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    const command = object.get("command") orelse return null;
+    if (command != .array or command.array.items.len == 0) return null;
+    const items = command.array.items;
+    for (items) |item| if (item != .string) return null;
+    const script: []const u8 = blk: {
+        if (items.len == 3 and isShellProgram(items[0].string) and isScriptFlag(items[1].string)) break :blk items[2].string;
+        var out: std.ArrayList(u8) = .empty;
+        for (items, 0..) |item, index| {
+            const word = item.string;
+            if (word.len == 0) return null;
+            for (word) |byte| {
+                if (!std.ascii.isAlphanumeric(byte) and std.mem.findScalar(u8, "-_./=:,+@%", byte) == null) return null;
+            }
+            if (index != 0) try out.append(arena, ' ');
+            try out.appendSlice(arena, word);
+        }
+        break :blk out.items;
+    };
+    if (std.mem.trim(u8, script, &std.ascii.whitespace).len == 0) return null;
+    try object.put(arena, "command", .{ .string = script });
+    return "command";
+}
+
+fn isShellProgram(word: []const u8) bool {
+    const base = std.Io.Dir.path.basename(word);
+    inline for (.{ "bash", "sh", "zsh", "bash.exe", "sh.exe", "zsh.exe", "pwsh", "pwsh.exe", "powershell", "powershell.exe" }) |name| {
+        if (std.ascii.eqlIgnoreCase(base, name)) return true;
+    }
+    return false;
+}
+
+fn isScriptFlag(word: []const u8) bool {
+    inline for (.{ "-c", "-lc", "-ic", "-lic", "-ilc", "-Command", "-command" }) |flag| {
+        if (std.mem.eql(u8, word, flag)) return true;
+    }
+    return false;
+}
+
+/// Moves a working directory sent under another name to `cwd`, only when
+/// the call has no `cwd` of its own and the value is one non-empty string.
+fn repairCwdAlias(arena: Allocator, object: *std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    if (object.get("cwd")) |existing| {
+        if (!tool_repair.isAbsentPlaceholder(existing) and !tool_args.isEmptyArgumentValue(existing)) return null;
+    }
+    for (cwd_aliases) |alias| {
+        const value = object.get(alias) orelse continue;
+        if (value != .string or std.mem.trim(u8, value.string, &std.ascii.whitespace).len == 0) {
+            if (tool_repair.isAbsentPlaceholder(value) or tool_args.isEmptyArgumentValue(value)) {
+                _ = object.orderedRemove(alias);
+                return alias;
+            }
+            return null;
+        }
+        _ = object.orderedRemove(alias);
+        _ = object.orderedRemove("cwd");
+        try object.put(arena, "cwd", value);
+        return alias;
+    }
+    return null;
+}
 
 /// Whether decode accepts the call. The runner field counts as taken, so a
 /// session without one refuses it at decode with its own text, as before.
@@ -4224,6 +4327,34 @@ test "shell intake runs a command line DeepSeek wrote as the action, and only th
     try expectShellRepair("{\"action\":\"ls\"}", null);
     try expectShellRepair("{\"action\":\"cd src && make\",\"session_id\":\"shell-1\"}", null);
     try expectShellRepair("{\"action\":\"cd src && make\",\"command\":\"make\"}", null);
+}
+
+test "shell intake runs a command sent without an action or as an argv" {
+    try expectShellRepair("{\"command\":\"ls -la\"}", "{\"command\":\"ls -la\",\"action\":\"run\"}");
+    try expectShellRepair("{\"action\":null,\"command\":\"ls\"}", "{\"command\":\"ls\",\"action\":\"run\"}");
+    try expectShellRepair("{\"action\":\"execute\",\"command\":\"ls\"}", "{\"command\":\"ls\",\"action\":\"run\"}");
+    try expectShellRepair("{\"action\":\"run\",\"command\":[\"bash\",\"-lc\",\"make test && ls\"]}", "{\"action\":\"run\",\"command\":\"make test && ls\"}");
+    try expectShellRepair("{\"command\":[\"git\",\"status\",\"--short\"]}", "{\"command\":\"git status --short\",\"action\":\"run\"}");
+    // A word that needs quoting leaves the argv as sent.
+    try expectShellRepair("{\"action\":\"run\",\"command\":[\"echo\",\"a b\"]}", null);
+    // A session's fields mean the call is not a new run.
+    try expectShellRepair("{\"command\":\"ls\",\"session_id\":\"shell-1\"}", null);
+    try expectShellRepair("{\"chars\":\"y\"}", null);
+    // Claude Code's shell takes a description of the command.
+    try expectShellRepair("{\"action\":\"run\",\"command\":\"ls\",\"description\":\"List files\"}", "{\"action\":\"run\",\"command\":\"ls\"}");
+}
+
+test "shell intake reads workdir and other working directory names as cwd" {
+    try expectShellRepair(
+        "{\"action\":\"run\",\"command\":\"dir\",\"workdir\":\"C:\\\\Users\\\\Derek\"}",
+        "{\"action\":\"run\",\"command\":\"dir\",\"cwd\":\"C:\\\\Users\\\\Derek\"}",
+    );
+    try expectShellRepair(
+        "{\"action\":\"run\",\"command\":\"ls\",\"working_directory\":\"/tmp\"}",
+        "{\"action\":\"run\",\"command\":\"ls\",\"cwd\":\"/tmp\"}",
+    );
+    // An explicit cwd wins, so the alias stays a refused field.
+    try expectShellRepair("{\"action\":\"run\",\"command\":\"ls\",\"cwd\":\"/a\",\"workdir\":\"/b\"}", null);
 }
 
 test "shell intake drops a placeholder for a field the action does not take" {

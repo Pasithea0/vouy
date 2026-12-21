@@ -2592,7 +2592,14 @@ pub fn handlePromptWithInputId(
             defer if (temporary_snapshot_dir) |path| alloc.free(path);
             // Captured into a temporary folder; the turn keeps the bytes
             // (D44).
-            const snapshot_dir = try session_store.imageSnapshotTempDir(alloc, &temporary_snapshot_dir);
+            const snapshot_dir = session_store.imageSnapshotTempDir(alloc, &temporary_snapshot_dir) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                debug_trace.logf("images", "event=prompt_snapshot_dir_failed err={s}", .{@errorName(err)});
+                return .{ .rpc_error = .{
+                    .code = ErrorCode.internal_error,
+                    .message = "Vouy could not make a temporary folder for the attached image. Check that the system temp folder (TEMP on Windows) exists and is writable.",
+                } };
+            };
             defer alloc.free(snapshot_dir);
             prompt_input.captureImages(alloc, snapshot_dir) catch |err| {
                 return promptInputFailure(err);
@@ -3764,6 +3771,19 @@ fn parsePromptInputWithFirstImageId(
     return result;
 }
 
+/// A file URI's path `/C:/x` without the slash before its drive letter, so it
+/// reads as the Windows path `C:/x`; any other path unchanged.
+fn uriPathWithoutDriveSlash(path: []const u8) []const u8 {
+    if (path.len >= 3 and path[0] == '/' and std.ascii.isAlphabetic(path[1]) and path[2] == ':') return path[1..];
+    return path;
+}
+
+test "a file URI's Windows drive path drops the slash before the drive" {
+    try std.testing.expectEqualStrings("C:/Users/Derek/a.png", uriPathWithoutDriveSlash("/C:/Users/Derek/a.png"));
+    try std.testing.expectEqualStrings("/tmp/a.png", uriPathWithoutDriveSlash("/tmp/a.png"));
+    try std.testing.expectEqualStrings("/C", uriPathWithoutDriveSlash("/C"));
+}
+
 fn localFileTargetPath(alloc: Allocator, uri_text: []const u8) Allocator.Error!?[]u8 {
     const uri = std.Uri.parse(uri_text) catch return null;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "file") or
@@ -3804,10 +3824,14 @@ fn localFileTargetPath(alloc: Allocator, uri_text: []const u8) Allocator.Error!?
         decoded_storage[write_index] = byte;
         write_index += 1;
     }
-    const decoded_path = decoded_storage[0..write_index];
+    // file:///C:/x names the Windows path C:/x.
+    const decoded_path = if (comptime @import("builtin").os.tag == .windows)
+        uriPathWithoutDriveSlash(decoded_storage[0..write_index])
+    else
+        decoded_storage[0..write_index];
     if (!std.Io.Dir.path.isAbsolute(decoded_path)) return null;
 
-    var components = std.mem.splitScalar(u8, decoded_path, '/');
+    var components = std.mem.splitAny(u8, decoded_path, "/\\");
     while (components.next()) |component| {
         if (std.mem.eql(u8, component, "..")) return null;
     }

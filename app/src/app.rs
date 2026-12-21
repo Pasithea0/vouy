@@ -175,6 +175,8 @@ pub struct VouyApp {
     pub popup_index: usize,
     pub popup_category: usize,
     pub attachments: Vec<String>,
+    pub media_viewer: Option<crate::media_viewer::MediaViewer>,
+    pub media_focus: gpui::FocusHandle,
     recent: Vec<String>,
     pub sidebar_anim: Option<(Instant, bool)>,
     pub hover_model: Option<String>,
@@ -212,6 +214,7 @@ fn attachment_image_mime(path: &std::path::Path) -> Option<&'static str> {
         "jpg" | "jpeg" => Some("image/jpeg"),
         "gif" => Some("image/gif"),
         "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
         _ => None,
     }
 }
@@ -225,15 +228,39 @@ fn normalize_attachment_image(bytes: &[u8]) -> Result<Vec<u8>, String> {
 
 pub(crate) fn local_file_uri(path: &std::path::Path) -> String {
     let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
+    let mut text = absolute.to_string_lossy().to_string();
+    if cfg!(windows) { text = text.replace('\\', "/"); }
+    // Windows: `\\?\C:\x` and `C:\x` both become `/C:/x`, so the URI reads file:///C:/x.
+    // `\\?\UNC\host\share` is the share `//host/share`.
+    if let Some(rest) = text.strip_prefix("//?/UNC/") { text = format!("//{rest}"); }
+    else if let Some(rest) = text.strip_prefix("//?/") { text = rest.to_string(); }
+    let drive = text.as_bytes().get(1) == Some(&b':') && text.as_bytes()[0].is_ascii_alphabetic();
+    if drive { text.insert(0, '/'); }
     let mut uri = String::from("file://");
-    for byte in absolute.to_string_lossy().bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+    for (i, byte) in text.bytes().enumerate() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') || (drive && i == 2 && byte == b':') {
             uri.push(byte as char);
         } else {
             uri.push_str(&format!("%{byte:02X}"));
         }
     }
     uri
+}
+
+#[cfg(test)]
+mod uri_tests {
+    #[test]
+    fn file_uris_round_trip_on_every_platform() {
+        let uri = super::local_file_uri(std::path::Path::new("/tmp/Screen shot.png"));
+        assert_eq!(uri, "file:///tmp/Screen%20shot.png");
+        assert_eq!(crate::markdown::local_file_path(&uri).as_deref(), Some("/tmp/Screen shot.png"));
+        #[cfg(windows)]
+        {
+            let uri = super::local_file_uri(std::path::Path::new(r"C:\Users\Derek\a b.png"));
+            assert_eq!(uri, "file:///C:/Users/Derek/a%20b.png");
+            assert_eq!(crate::markdown::local_file_path(&uri).as_deref(), Some("C:/Users/Derek/a b.png"));
+        }
+    }
 }
 
 impl VouyApp {
@@ -484,6 +511,8 @@ impl VouyApp {
             menu: None,
             menu_pos: None,
             open_tools: HashSet::new(),
+            media_viewer: None,
+            media_focus: cx.focus_handle(),
             update: Default::default(),
             nav_back: vec![],
             nav_fwd: vec![],
@@ -962,7 +991,8 @@ impl VouyApp {
         self.scroll = ScrollHandle::new();
         self.smooth_scroll = crate::ui::smooth_scroll::SmoothScroll::new(self.scroll.clone());
         self.scroll.scroll_to_bottom();
-        if self.sessions.get(&t.id).is_some_and(|s| !s.loaded && !s.running && matches!(s.items.last(), Some(Item::Error(_)))) {
+        // A task whose engine exited (or whose load failed) reloads on a fresh engine.
+        if self.sessions.get(&t.id).is_some_and(|s| !s.running && (!self.owners.contains_key(&s.engine.key) || (!s.loaded && matches!(s.items.last(), Some(Item::Error(_)))))) {
             if let Some(old) = self.sessions.remove(&t.id) { self.owners.remove(&old.engine.key); }
         }
         if self.sessions.contains_key(&t.id) {
@@ -1042,7 +1072,7 @@ impl VouyApp {
             return;
         }
         let Some(id) = self.active.clone().filter(|id| self.sessions.contains_key(id)) else {
-            self.engine_error.get_or_insert_with(|| "Getting your workspace ready — try sending again in a moment.".into());
+            self.engine_error.get_or_insert_with(|| "Getting your workspace ready. Send again in a moment.".into());
             if self.active.is_none() {
                 self.start_draft(cx);
             }
@@ -1052,6 +1082,20 @@ impl VouyApp {
         if !text.is_empty() && self.typed_setting(&text, cx) {
             return;
         }
+        // The engine behind this task exited. Start a fresh one and keep the
+        // composer as is, so the next send goes to a live session.
+        if self.sessions.get(&id).is_some_and(|s| !s.running && !self.owners.contains_key(&s.engine.key)) {
+            let draft = self.sessions.get(&id).is_some_and(|s| s.draft && s.items.is_empty());
+            let thread = self.projects.iter().flat_map(|p| p.threads.iter()).find(|t| t.id == id).cloned();
+            if draft {
+                self.reset_draft(cx);
+            } else if let Some(t) = thread {
+                self.open(&t, cx);
+            }
+            self.engine_error = Some(crate::i18n::tr("Reconnecting. Send again in a moment."));
+            cx.notify();
+            return;
+        }
 
         if self.sessions.get(&id).is_some_and(|s| !s.loaded && !s.draft) {
             self.engine_error = Some(crate::i18n::tr("Reopen this task to retry loading before sending."));
@@ -1059,7 +1103,8 @@ impl VouyApp {
             return;
         }
         let mut prompt = Vec::new();
-        let active_tags = std::mem::take(&mut self.composer_tags);
+        // Cleared only once the message is accepted, so a failed attachment keeps them.
+        let active_tags = self.composer_tags.clone();
         for tag in &active_tags {
             let directive = match tag.as_str() {
                 "/sites" => "Mode: /sites — Design, build, live-preview in the built-in Browser Preview, verify visually with zero console errors, and prepare the site for publishing.",
@@ -1118,6 +1163,13 @@ impl VouyApp {
                 prompt.push(json!({"type": "image", "mimeType": "image/png", "data": base64::engine::general_purpose::STANDARD.encode(bytes)}));
                 if !shown.is_empty() { shown.push('\n'); }
                 shown.push_str(&format!("![Image]({})", local_file_uri(file)));
+            } else if crate::media_viewer::kind_of(file) == Some(crate::media_viewer::Kind::Video) {
+                prompt.push(json!({"type": "resource", "resource": {
+                    "uri": local_file_uri(file),
+                    "text": format!("Attached video: {name} at {}. Inspect it as part of the request (for example extract frames with ffmpeg).", file.display())
+                }}));
+                if !shown.is_empty() { shown.push('\n'); }
+                shown.push_str(&format!("![Video]({})", local_file_uri(file)));
             } else {
                 prompt.push(json!({"type": "resource", "resource": {
                     "uri": local_file_uri(file),
@@ -1131,6 +1183,7 @@ impl VouyApp {
         self.save_draft(String::new());
         self.inputs.remove(&id);
         self.attachments.clear();
+        self.composer_tags.clear();
         let text = shown;
         let s = self.sessions.get_mut(&id).unwrap();
         if s.running {
@@ -1189,6 +1242,10 @@ impl VouyApp {
         cx.spawn(async move |this, cx| {
             let res = engine.request("session/prompt", json!({"sessionId": sid, "prompt": prompt.clone()})).await;
             let _ = this.update(cx, |app, cx| {
+                // The task may have been reloaded on another engine meanwhile.
+                if !app.sessions.get(&sid).is_some_and(|s| s.engine.key == engine.key) {
+                    return;
+                }
                 if let Err(e) = &res
                     && app.route_retry(&sid, e, prompt.clone(), cx)
                 {
@@ -1537,7 +1594,8 @@ impl VouyApp {
                     if p.is_dir() {
                         walk(root, &p, depth + 1, out);
                     } else if let Ok(rel) = p.strip_prefix(root) {
-                        out.push(rel.display().to_string());
+                        // Match `git ls-files`, which always uses `/`.
+                        out.push(rel.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"));
                     }
                 }
             }
@@ -1575,7 +1633,12 @@ impl VouyApp {
     }
 
     pub fn edit_message(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        let text: String = text.lines().filter(|l| !l.starts_with('@')).collect::<Vec<_>>().join(" ");
+        let (text, media) = crate::media_viewer::split_message(&text);
+        for item in media {
+            let p = item.path.display().to_string();
+            if item.path.is_file() && !self.attachments.contains(&p) { self.attachments.push(p); }
+        }
+        let text: String = text.lines().filter(|l| !l.starts_with('@') && !l.starts_with("📎 ")).collect::<Vec<_>>().join(" ");
         self.input.update(cx, |i, cx| i.set_text(text, cx));
         window.focus(&gpui::Focusable::focus_handle(self.input.read(cx), cx), cx);
         cx.notify();
@@ -1591,6 +1654,10 @@ impl VouyApp {
         if let Some(rel) = url.strip_prefix("vouy-file:") {
             let p = std::path::Path::new(rel);
             let full = if p.is_absolute() { p.to_path_buf() } else { std::path::Path::new(&self.cwd).join(p) };
+            if full.is_file() && let Some(kind) = crate::media_viewer::kind_of(&full) {
+                self.open_media(vec![crate::media_viewer::Attachment { path: full, kind }], 0, cx);
+                return;
+            }
             if full.is_file() {
                 self.show_file(full.display().to_string(), cx);
                 if !self.right_panel {
@@ -1604,7 +1671,12 @@ impl VouyApp {
         }
         if !crate::preview::supported() {
             if let Some(u) = crate::preview::normalize_url(&url) {
-                crate::config::reveal(std::path::Path::new(&u));
+                // A link in a reply must never launch a program: show it in its folder instead.
+                let local = crate::markdown::local_file_path(&u).map(std::path::PathBuf::from);
+                match local {
+                    Some(path) if crate::media_viewer::is_executable(&path) => crate::media_viewer::show_in_folder(&path),
+                    _ => crate::media_viewer::open_external(std::path::Path::new(&u)),
+                }
             }
             return;
         }
@@ -3142,14 +3214,14 @@ fn collect_git_changes(cwd: &str) -> Vec<GitChange> {
     if cwd.trim().is_empty() || !has_git_dir(cwd) {
         return vec![];
     }
-    let Ok(st) = crate::engine::silent_cmd("git").args(["--no-optional-locks", "-C", cwd, "-c", "status.relativePaths=true", "-c", "color.status=false", "status", "--short", "--", "."]).output() else {
+    let Ok(st) = crate::engine::silent_cmd("git").args(["--no-optional-locks", "-C", cwd, "-c", "core.quotepath=false", "-c", "status.relativePaths=true", "-c", "color.status=false", "status", "--short", "--", "."]).output() else {
         return vec![];
     };
     if !st.status.success() || st.stdout.is_empty() {
         return vec![];
     }
     let mut numstat: std::collections::HashMap<String, (usize, usize)> = Default::default();
-    for args in [vec!["-C", cwd, "diff", "--relative", "--numstat", "--", "."], vec!["-C", cwd, "diff", "--relative", "--cached", "--numstat", "--", "."]] {
+    for args in [vec!["-C", cwd, "-c", "core.quotepath=false", "diff", "--relative", "--numstat", "--", "."], vec!["-C", cwd, "-c", "core.quotepath=false", "diff", "--relative", "--cached", "--numstat", "--", "."]] {
         if let Ok(ns) = crate::engine::silent_cmd("git").args(args).output()
             && ns.status.success()
         {
@@ -3165,7 +3237,7 @@ fn collect_git_changes(cwd: &str) -> Vec<GitChange> {
         }
     }
     let mut diffs_by_path: std::collections::HashMap<String, Vec<String>> = Default::default();
-    if let Ok(d_out) = crate::engine::silent_cmd("git").args(["-C", cwd, "diff", "--relative", "HEAD", "--", "."]).output()
+    if let Ok(d_out) = crate::engine::silent_cmd("git").args(["-C", cwd, "-c", "core.quotepath=false", "diff", "--relative", "HEAD", "--", "."]).output()
         && d_out.status.success()
     {
         let mut current_path: Option<String> = None;

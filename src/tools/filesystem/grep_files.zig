@@ -100,6 +100,8 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     errdefer ctx.allocator.free(owned_path);
     const owned_include = if (include_string) |value| try ctx.allocator.dupe(u8, value) else null;
     errdefer if (owned_include) |include| ctx.allocator.free(include);
+    // A Windows-style `src\*.ts` glob means `src/*.ts`: globs have no escapes.
+    if (owned_include) |include| std.mem.replaceScalar(u8, include, '\\', '/');
 
     const input = try ctx.allocator.create(Input);
     errdefer ctx.allocator.destroy(input);

@@ -26,6 +26,9 @@ pub fn shellKind(path: []const u8) ?ShellKind {
     const basename = if (sep) |idx| trimmed[idx + 1 ..] else trimmed;
     if (std.mem.eql(u8, basename, "bash")) return .bash;
     if (std.mem.eql(u8, basename, "zsh")) return .zsh;
+    // Git for Windows and MSYS2 install bash.exe and zsh.exe.
+    if (std.ascii.eqlIgnoreCase(basename, "bash.exe")) return .bash;
+    if (std.ascii.eqlIgnoreCase(basename, "zsh.exe")) return .zsh;
     if (std.ascii.eqlIgnoreCase(basename, "powershell.exe") or
         std.ascii.eqlIgnoreCase(basename, "pwsh.exe") or
         std.ascii.eqlIgnoreCase(basename, "powershell") or
@@ -179,12 +182,65 @@ pub fn resolve(
     return result;
 }
 
+/// The Windows shell: PowerShell 7 when it is installed, since it runs the
+/// `a && b` and `a || b` lines models write, which Windows PowerShell 5.1
+/// refuses as a parse error; else the Windows PowerShell every Windows ships,
+/// under the system root rather than a fixed `C:` drive.
+fn windowsShellInto(
+    buffer: []u8,
+    program_files: ?[]const u8,
+    system_root: ?[]const u8,
+    exists: FallbackProbe,
+) ?[]const u8 {
+    if (windowsAbsoluteDir(program_files)) |dir| {
+        if (std.fmt.bufPrint(buffer, "{s}\\PowerShell\\7\\pwsh.exe", .{dir})) |pwsh| {
+            if (exists(pwsh)) return pwsh;
+        } else |_| {}
+    }
+    const root = windowsAbsoluteDir(system_root) orelse "C:\\Windows";
+    return std.fmt.bufPrint(buffer, "{s}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", .{root}) catch null;
+}
+
+/// `value` without trailing separators when it is a drive-rooted path.
+fn windowsAbsoluteDir(value: ?[]const u8) ?[]const u8 {
+    const raw = value orelse return null;
+    const dir = std.mem.trimEnd(u8, std.mem.trim(u8, raw, " \t"), "\\/");
+    if (dir.len < 2 or !std.ascii.isAlphabetic(dir[0]) or dir[1] != ':') return null;
+    return dir;
+}
+
+fn windowsFileExists(path: []const u8) bool {
+    std.Io.Dir.accessAbsolute(io_mod.getIo(), path, .{}) catch return false;
+    return true;
+}
+
+fn alwaysExists(_: []const u8) bool {
+    return true;
+}
+
+fn neverExists(_: []const u8) bool {
+    return false;
+}
+
+test "the Windows shell is PowerShell 7 when installed, else Windows PowerShell under the system root" {
+    var buffer: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+        windowsShellInto(&buffer, "C:\\Program Files\\", "D:\\Windows", alwaysExists).?,
+    );
+    try std.testing.expectEqualStrings(
+        "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        windowsShellInto(&buffer, "C:\\Program Files", "D:\\Windows", neverExists).?,
+    );
+    try std.testing.expectEqualStrings(
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        windowsShellInto(&buffer, null, "relative", neverExists).?,
+    );
+}
+
 pub fn configuredLoginShellInto(buffer: []u8) ?[]const u8 {
     if (comptime builtin.target.os.tag == .windows) {
-        const ps = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
-        if (ps.len > buffer.len) return null;
-        @memcpy(buffer[0..ps.len], ps);
-        return buffer[0..ps.len];
+        return windowsShellInto(buffer, io_mod.getenv("ProgramFiles"), io_mod.getenv("SystemRoot"), windowsFileExists);
     }
     if (comptime !builtin.link_libc or builtin.target.os.tag == .wasi) {
         return null;
@@ -284,6 +340,12 @@ const bash_unshadow_builtin = "\\unset -f builtin; ";
 /// snapshot replay have run.
 const zsh_command_prelude = zsh_unshadow_builtin ++ "\\builtin unsetopt equals; ";
 
+/// Windows PowerShell writes a pipe in the console's legacy code page, so
+/// any non-ASCII output (file names, compiler messages) reached vouy as
+/// mojibake. UTF-8 output, in a `try` since a process without a console can
+/// refuse the change.
+const powershell_command_prelude = "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; ";
+
 const runner_launch_shell = "/bin/sh";
 
 /// The runner launch kind (spec L3): `/bin/sh -c` without `-l`. A non-interactive
@@ -313,6 +375,8 @@ pub fn capturedInvocation(
             }
             invocation.setCommand(if (shellKind(path) == .zsh)
                 try std.mem.concat(alloc, u8, &.{ zsh_command_prelude, command })
+            else if (invocation.kind == .powershell)
+                try std.mem.concat(alloc, u8, &.{ powershell_command_prelude, command })
             else
                 command);
             return invocation;
@@ -321,13 +385,15 @@ pub fn capturedInvocation(
             var invocation = try resolve(path, .user_login);
             if (std.mem.eql(u8, std.Io.Dir.path.basename(path), "bash")) {
                 if (invocation.kind != .powershell) {
-                removeInteractiveFlag(&invocation);
-            }
+                    removeInteractiveFlag(&invocation);
+                }
                 invocation.append("-O");
                 invocation.append("expand_aliases");
             }
             const effective_command = if (shellKind(path) == .zsh)
                 try std.mem.concat(alloc, u8, &.{ zsh_command_prelude, captured_zsh_user_prelude, command })
+            else if (invocation.kind == .powershell)
+                try std.mem.concat(alloc, u8, &.{ powershell_command_prelude, command })
             else
                 command;
             invocation.setCommand(effective_command);
@@ -1207,6 +1273,8 @@ test "shell_resolver recognizes powershell and builds -Command argv" {
     try std.testing.expectEqual(@as(?ShellKind, .powershell), shellKind("C:\\Program Files\\PowerShell\\7\\PWSH.EXE"));
     try std.testing.expectEqual(@as(?ShellKind, .powershell), shellKind("/usr/local/bin/pwsh"));
     try std.testing.expectEqual(@as(?ShellKind, .powershell), shellKind("/usr/bin/PowerShell"));
+    try std.testing.expectEqual(@as(?ShellKind, .bash), shellKind("C:\\Program Files\\Git\\bin\\bash.exe"));
+    try std.testing.expectEqual(@as(?ShellKind, .zsh), shellKind("C:\\msys64\\usr\\bin\\ZSH.EXE"));
 
     var ps = try resolve("/usr/local/bin/pwsh", .user_login);
     try std.testing.expectEqualSlices(
@@ -1227,13 +1295,15 @@ test "shell_resolver recognizes powershell and builds -Command argv" {
     const clean = try capturedInvocation(arena, .{ .clean = "/usr/local/bin/pwsh" }, "Write-Output clean");
     try std.testing.expectEqualSlices(
         []const u8,
-        &.{ "/usr/local/bin/pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Write-Output clean" },
-        clean.argv(),
+        &.{ "/usr/local/bin/pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command" },
+        clean.argv()[0..5],
     );
+    try std.testing.expectEqualStrings(powershell_command_prelude ++ "Write-Output clean", clean.argv()[5]);
     const user = try capturedInvocation(arena, .{ .user = "/usr/local/bin/pwsh" }, "Write-Output user");
     try std.testing.expectEqualSlices(
         []const u8,
-        &.{ "/usr/local/bin/pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Write-Output user" },
-        user.argv(),
+        &.{ "/usr/local/bin/pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command" },
+        user.argv()[0..5],
     );
+    try std.testing.expectEqualStrings(powershell_command_prelude ++ "Write-Output user", user.argv()[5]);
 }

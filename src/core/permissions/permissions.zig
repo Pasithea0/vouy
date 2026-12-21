@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
@@ -453,10 +454,10 @@ fn insideControlRoot(alloc: std.mem.Allocator, target: []const u8) !bool {
         error.OutOfMemory => return error.OutOfMemory,
         else => root,
     };
-    const trimmed = std.mem.trimEnd(u8, resolved, "/");
+    const trimmed = std.mem.trimEnd(u8, resolved, std.Io.Dir.path.sep_str ++ "/");
     if (target.len < trimmed.len) return false;
     if (!std.ascii.eqlIgnoreCase(target[0..trimmed.len], trimmed)) return false;
-    return target.len == trimmed.len or target[trimmed.len] == '/';
+    return target.len == trimmed.len or std.Io.Dir.path.isSep(target[trimmed.len]);
 }
 
 pub fn prepareFileMutationTargets(
@@ -960,7 +961,8 @@ fn boundedResolutionValid(resolution: pathing.BoundedFileTargetResolution) bool 
     if (resolution.relative_components.len == 0) return false;
     if (resolution.relative_components.len > file_mutation_contract.max_file_target_components) return false;
 
-    var expected_start = if (resolution.anchor_path_end == 1)
+    // A root anchor ("/", or "C:\" on Windows) already ends in its separator.
+    var expected_start = if (std.Io.Dir.path.isSep(resolution.canonical_target_path[resolution.anchor_path_end - 1]))
         resolution.anchor_path_end
     else
         resolution.anchor_path_end + 1;
@@ -986,8 +988,8 @@ fn fileTargetRuleDecision(
 }
 
 fn workspaceRelativePermissionPath(workspace_root: []const u8, target_path: []const u8) []const u8 {
-    if (std.mem.eql(u8, workspace_root, target_path)) return ".";
-    if (std.mem.eql(u8, workspace_root, "/")) return target_path[1..];
+    if (workspace_root.len >= target_path.len) return ".";
+    if (std.Io.Dir.path.isSep(workspace_root[workspace_root.len - 1])) return target_path[workspace_root.len..];
     return target_path[workspace_root.len + 1 ..];
 }
 
@@ -2181,7 +2183,7 @@ fn directoryTreePatternMatches(pattern: []const u8, candidate: []const u8) bool 
     if (std.mem.eql(u8, candidate, dir)) return true;
     return candidate.len > dir.len and
         std.mem.startsWith(u8, candidate, dir) and
-        candidate[dir.len] == '/';
+        std.Io.Dir.path.isSep(candidate[dir.len]);
 }
 
 fn isGlobalTargetPattern(pattern: []const u8) bool {
@@ -2285,6 +2287,8 @@ fn displayPathTarget(alloc: std.mem.Allocator, workspace_root: []const u8, targe
             alloc.free(relative);
             return alloc.dupe(u8, ".");
         }
+        // Rules are written with '/', which Windows paths also accept.
+        if (comptime builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, relative, '\\', '/');
         return relative;
     }
     return alloc.dupe(u8, target_path);

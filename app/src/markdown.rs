@@ -33,7 +33,16 @@ pub(crate) fn local_file_path(url: &str) -> Option<String> {
     let path = url.strip_prefix("file://")?;
     let path = path.strip_prefix("localhost/").map_or_else(|| path.to_string(), |p| format!("/{p}"));
     let path = decode_file_uri_path(&path)?;
-    (path.starts_with('/') && !path.contains('\0')).then_some(path)
+    if path.contains('\0') { return None; }
+    // file:///C:/x names the Windows path C:/x.
+    let b = path.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        return Some(path[1..].to_string());
+    }
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return Some(path);
+    }
+    path.starts_with('/').then_some(path)
 }
 
 fn open_link(url: String, cx: &mut gpui::App) {
@@ -727,7 +736,7 @@ pub fn math_text(src: &str) -> String {
                     let a = math_text(&group(&chars, &mut i));
                     out.push_str(&if a.chars().count() > 1 { format!("√({a})") } else { format!("√{a}") });
                 } else if rest.starts_with("text") || rest.starts_with("mathrm") || rest.starts_with("operatorname") || rest.starts_with("mathbf") {
-                    i += rest.find('{').unwrap_or(rest.len());
+                    i += rest.chars().position(|ch| ch == '{').unwrap_or(chars.len() - i);
                     out.push_str(&group(&chars, &mut i));
                 } else if let Some((name, sym)) = SYMBOLS.iter().filter(|(n, _)| rest.starts_with(n) && !rest[n.len()..].starts_with(|ch: char| ch.is_ascii_alphabetic() && n.chars().all(|x| x.is_ascii_alphabetic()))).max_by_key(|(n, _)| n.len()) {
                     i += name.chars().count();
@@ -762,7 +771,7 @@ fn looks_like_path(s: &str) -> bool {
     if s.is_empty() || s.len() > 200 || s.contains(' ') || s.contains("://") {
         return false;
     }
-    let name = s.rsplit('/').next().unwrap_or(s);
+    let name = s.rsplit(['/', '\\']).next().unwrap_or(s);
     let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     (s.contains('/') || !ext.is_empty()) && !ext.is_empty() && ext.len() <= 6 && ext.chars().all(|c| c.is_ascii_alphanumeric()) && !name.starts_with('.') && name.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
@@ -780,7 +789,7 @@ fn file_chip(path: &str, t: &Theme) -> AnyElement {
 
 fn file_chip_labeled(path: &str, label: Option<&str>, t: &Theme) -> AnyElement {
     let blue = link_color(t);
-    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let title = label.unwrap_or(name).to_string();
     let detail = if title == name { String::new() } else { name.to_string() };
     let open = format!("vouy-file:{path}");
@@ -808,11 +817,20 @@ fn file_chip_labeled(path: &str, label: Option<&str>, t: &Theme) -> AnyElement {
 }
 
 fn image_block(url: &str, alt: &str, t: &Theme) -> AnyElement {
-    let local = url.strip_prefix("file://").unwrap_or(url);
-    let decoded = decode_file_uri_path(local);
-    let path = std::path::Path::new(decoded.as_deref().unwrap_or(local));
+    let decoded = local_file_path(url).or_else(|| decode_file_uri_path(url));
+    let path = std::path::Path::new(decoded.as_deref().unwrap_or(url));
     if path.is_absolute() && path.exists() {
-        return div().max_w(px(300.)).max_h(px(220.)).rounded(px(14.)).overflow_hidden().child(gpui::img(path.to_path_buf()).max_w(px(300.)).max_h(px(220.))).into_any_element();
+        let open = format!("vouy-file:{}", path.display());
+        return div()
+            .id(chip_id("img", &open))
+            .max_w(px(300.))
+            .max_h(px(220.))
+            .rounded(px(14.))
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_click(move |_, _, cx| open_link(open.clone(), cx))
+            .child(gpui::img(path.to_path_buf()).max_w(px(300.)).max_h(px(220.)))
+            .into_any_element();
     }
     link_chip(url, Some(alt), t)
 }

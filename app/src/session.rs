@@ -276,7 +276,7 @@ impl Session {
         for rel in ["index.html", "dist/index.html", "public/index.html", "out/index.html"] {
             let p = base.join(rel);
             if p.is_file() {
-                return Some(format!("file://{}", p.to_string_lossy()));
+                return Some(crate::app::local_file_uri(&p));
             }
         }
         None

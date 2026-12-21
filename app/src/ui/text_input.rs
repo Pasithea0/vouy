@@ -387,8 +387,9 @@ impl TextInput {
             }
         }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let pasted = if self.multiline { text.replace("\r\n", "\n") } else { text.replace('\n', " ") };
-            self.replace_text_in_range(None, pasted.trim_matches('\r'), window, cx);
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            let pasted = if self.multiline { text } else { text.replace('\n', " ") };
+            self.replace_text_in_range(None, &pasted, window, cx);
         }
     }
 

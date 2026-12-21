@@ -28,6 +28,11 @@ const install_skill_impl = @import("../tools/skills/install_skill.zig");
 const toolbox_impl = @import("../tools/capabilities/toolbox.zig");
 const web_fetch_impl = @import("../tools/web/fetch.zig");
 const web_search_impl = @import("../tools/web/search.zig");
+const file_outline_impl = @import("../tools/code/file_outline.zig");
+const regex_search_impl = @import("../tools/code/regex_search.zig");
+const json_query_impl = @import("../tools/code/json_query.zig");
+const diff_files_impl = @import("../tools/code/diff_files.zig");
+const update_plan_impl = @import("../tools/plan/update_plan.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -55,6 +60,16 @@ const write_file_description =
     "Create a file, or overwrite one, with the complete content given. Write complete, concise files cleanly in one call; only split truly huge files if needed.";
 const edit_file_description =
     "Edit an existing file. Pass old_string and new_string for one replacement (set replace_all=true to replace every match), or pass edits=[{old_string, new_string}, ...] to apply several non-overlapping replacements to the same file atomically in one call.";
+const file_outline_description =
+    "List the functions, types, and headings of one workspace file with their line numbers, to find what to read in a large file. Heuristic, by file extension.";
+const regex_search_description =
+    "Search workspace file contents with a regular expression, when literal text is not enough. Linear-time engine: no backreferences, lookaround, \\b, or {n} bounds.";
+const json_query_description =
+    "Read one value from a JSON file by path, such as scripts.build or items[0].name, or check that a file is valid JSON. Comments and trailing commas are accepted.";
+const diff_files_description =
+    "Show a unified diff between two workspace files, or between a file and given text.";
+const update_plan_description =
+    "Keep a short checklist for a multi-step task: send every step with its status (pending, in_progress, completed) each time, with at most one in_progress. Skip it for simple tasks.";
 const web_fetch_description =
     "Fetch a public http(s) URL the user named and return its text, which is untrusted. Not for local repository facts, or for GitHub metadata that gh can answer.";
 /// Sent as system guidance: the provider defines the search tool itself.
@@ -283,7 +298,62 @@ const packed_schemas = model_tool_schema.packMany(.{
         .properties = &read_tool_result_properties,
         .additional_properties = false,
     },
+    .file_outline = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "path", .json_type = .string, .description = "A file in the workspace." },
+        },
+        .required = &.{"path"},
+        .additional_properties = false,
+    },
+    .regex_search = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "pattern", .json_type = .string, .description = "Such as fn \\w+Alloc\\( or TODO|FIXME. Matched against each line." },
+            .{ .name = "path", .json_type = .string, .description = "File or folder in the workspace. Defaults to the workspace." },
+            .{ .name = "include", .json_type = .string, .description = "Only search files matching this glob, such as *.ts." },
+            .{ .name = "case_insensitive", .json_type = .boolean },
+            .{ .name = "mode", .json_type = .string, .shape = &.{ .enum_values = &.{ "matches", "files_with_matches", "count" } } },
+            .{ .name = "head_limit", .json_type = .integer, .description = "Maximum results." },
+            .{ .name = "offset", .json_type = .integer, .description = "Results to skip, for paging." },
+        },
+        .required = &.{"pattern"},
+        .additional_properties = false,
+    },
+    .json_query = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "path", .json_type = .string, .description = "A JSON file in the workspace." },
+            .{ .name = "query", .json_type = .string, .description = "Such as compilerOptions.paths, items[0].name, or [\"key.with.dots\"]. Empty for the whole file." },
+        },
+        .required = &.{"path"},
+        .additional_properties = false,
+    },
+    .diff_files = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "path", .json_type = .string, .description = "A file in the workspace." },
+            .{ .name = "other_path", .json_type = .string, .description = "A second workspace file to compare with." },
+            .{ .name = "text", .json_type = .string, .description = "Content to compare the file with, instead of other_path." },
+            .{ .name = "context_lines", .json_type = .integer, .description = "Unchanged lines around each change, 0 to 20. Defaults to 3." },
+        },
+        .required = &.{"path"},
+        .additional_properties = false,
+    },
+    .update_plan = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "plan", .json_type = .array, .bounds = &.{ .min_items = 1, .max_items = update_plan_impl.max_steps }, .shape = &.{ .array_objects = &update_plan_step_schema } },
+            .{ .name = "explanation", .json_type = .string, .description = "Optional: what changed in the plan, in one line." },
+        },
+        .required = &.{"plan"},
+        .additional_properties = false,
+    },
 });
+
+const update_plan_step_schema = model_tool_schema.ObjectSchemaSpec{
+    .properties = &.{
+        .{ .name = "step", .json_type = .string, .description = "A short action, such as Add the Windows path test." },
+        .{ .name = "status", .json_type = .string, .shape = &.{ .enum_values = &.{ "pending", "in_progress", "completed" } } },
+    },
+    .required = &.{ "step", "status" },
+    .additional_properties = false,
+};
 
 pub const toolbox = ToolSpec{
     .name = "toolbox",
@@ -820,6 +890,121 @@ pub const read_tool_result = ToolSpec{
     .irreversible_fn = read_tool_result_impl.isIrreversible,
 };
 
+pub const file_outline = ToolSpec{
+    .name = "file_outline",
+    .description = file_outline_description,
+    .model_schema = .{
+        .name = "file_outline",
+        .description = file_outline_description,
+        .input_schema = packed_schemas.file_outline,
+    },
+    .executor_kind = .read_file,
+    .activity_kind = .read,
+    .requires_approval = false,
+    .action_label = "Outlining",
+    .completed_action_label = "Outlined",
+    .label_arg_kind = .path,
+    .label_arg_default = "file",
+    .permission_target_kind = .path_existing,
+    .decode = file_outline_impl.decode,
+    .validate = file_outline_impl.validate,
+    .call = file_outline_impl.call,
+    .reads_only_fn = file_outline_impl.readsOnly,
+    .irreversible_fn = file_outline_impl.isIrreversible,
+};
+
+pub const regex_search = ToolSpec{
+    .name = "regex_search",
+    .description = regex_search_description,
+    .model_schema = .{
+        .name = "regex_search",
+        .description = regex_search_description,
+        .input_schema = packed_schemas.regex_search,
+    },
+    .executor_kind = .grep_files,
+    .activity_kind = .read,
+    .requires_approval = false,
+    .action_label = "Searching",
+    .completed_action_label = "Searched",
+    .label_arg_kind = .pattern,
+    .label_arg_default = "pattern",
+    .permission_target_kind = .path_optional_existing,
+    .decode = regex_search_impl.decode,
+    .validate = regex_search_impl.validate,
+    .call = regex_search_impl.call,
+    .reads_only_fn = regex_search_impl.readsOnly,
+    .irreversible_fn = regex_search_impl.isIrreversible,
+};
+
+pub const json_query = ToolSpec{
+    .name = "json_query",
+    .description = json_query_description,
+    .model_schema = .{
+        .name = "json_query",
+        .description = json_query_description,
+        .input_schema = packed_schemas.json_query,
+    },
+    .executor_kind = .read_file,
+    .activity_kind = .read,
+    .requires_approval = false,
+    .action_label = "Querying",
+    .completed_action_label = "Queried",
+    .label_arg_kind = .path,
+    .label_arg_default = "file",
+    .permission_target_kind = .path_existing,
+    .decode = json_query_impl.decode,
+    .validate = json_query_impl.validate,
+    .call = json_query_impl.call,
+    .reads_only_fn = json_query_impl.readsOnly,
+    .irreversible_fn = json_query_impl.isIrreversible,
+};
+
+pub const diff_files = ToolSpec{
+    .name = "diff_files",
+    .description = diff_files_description,
+    .model_schema = .{
+        .name = "diff_files",
+        .description = diff_files_description,
+        .input_schema = packed_schemas.diff_files,
+    },
+    .executor_kind = .read_file,
+    .activity_kind = .read,
+    .requires_approval = false,
+    .action_label = "Diffing",
+    .completed_action_label = "Diffed",
+    .label_arg_kind = .path,
+    .label_arg_default = "file",
+    .permission_target_kind = .path_existing,
+    .decode = diff_files_impl.decode,
+    .validate = diff_files_impl.validate,
+    .call = diff_files_impl.call,
+    .reads_only_fn = diff_files_impl.readsOnly,
+    .irreversible_fn = diff_files_impl.isIrreversible,
+};
+
+pub const update_plan = ToolSpec{
+    .name = "update_plan",
+    .description = update_plan_description,
+    .model_schema = .{
+        .name = "update_plan",
+        .description = update_plan_description,
+        .input_schema = packed_schemas.update_plan,
+    },
+    .executor_kind = .read_file,
+    .activity_kind = .read,
+    .requires_approval = false,
+    .action_label = "Planning",
+    .completed_action_label = "Planned",
+    .label_arg_kind = .none,
+    .label_arg_default = "plan",
+    .permission_target_kind = .none,
+    .decode = update_plan_impl.decode,
+    .validate = update_plan_impl.validate,
+    .call = update_plan_impl.call,
+    .reads_only_fn = update_plan_impl.readsOnly,
+    .irreversible_fn = update_plan_impl.isIrreversible,
+};
+
 pub const all = [_]tool_dispatch.Tool{
     glob_files,
     grep_files,
@@ -837,6 +1022,11 @@ pub const all = [_]tool_dispatch.Tool{
     vision,
     read_tool_result,
     toolbox,
+    file_outline,
+    regex_search,
+    json_query,
+    diff_files,
+    update_plan,
 };
 
 /// vouy's own tools. libvouy's Node-API addon never runs them, because its agents
@@ -922,12 +1112,17 @@ pub const advertisement_order = [_][]const u8{
     "read_file",
     "glob_files",
     "grep_files",
+    "regex_search",
+    "file_outline",
+    "json_query",
+    "diff_files",
     "edit_file",
     "write_file",
     "shell",
     "monitor",
     "subagent",
     "toolbox",
+    "update_plan",
     "ask_user_question",
     "web_fetch",
     "web_search",
@@ -937,6 +1132,11 @@ pub const read_only_tool_names = [_][]const u8{
     "read_file",
     "glob_files",
     "grep_files",
+    "regex_search",
+    "file_outline",
+    "json_query",
+    "diff_files",
+    "update_plan",
 };
 
 pub fn isReadOnlyToolName(name: []const u8) bool {
@@ -1002,9 +1202,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "f1bc270758a5643e532a74f9f9564e4f368a9711660c1611c2ba8a96c7d4ccbe"
+            "26d67286957ff8f4a9f7803f3915e4566796478678e90a95cb5a927132f2efc3"
         else
-            "976c2862ccd234c5d72be7f8fa39ce31d7ff34f2b1a4be5d6fc5b09fd51abd57",
+            "cc83f4ac07e6f5135ca0ee149f3d65f8602c449b2539de745d47de5c9e34ed8f",
         &actual_hex,
     );
 }
@@ -1119,6 +1319,11 @@ test "built-in tools register exact active local order" {
         "vision",
         "read_tool_result",
         "toolbox",
+        "file_outline",
+        "regex_search",
+        "json_query",
+        "diff_files",
+        "update_plan",
     };
 
     try std.testing.expectEqual(expected_names.len, all.len);
@@ -1838,6 +2043,11 @@ test "built-in read-only tool set matches plan inspection tools" {
         "read_file",
         "glob_files",
         "grep_files",
+        "regex_search",
+        "file_outline",
+        "json_query",
+        "diff_files",
+        "update_plan",
     };
 
     try std.testing.expectEqual(expected_names.len, read_only_tool_names.len);
@@ -1942,4 +2152,66 @@ test "intake unwraps a shell cwd written as a link to itself" {
     const outcome = try intakeRepair(arena_state.allocator(), shell, "{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"[sub](http://sub)\"}");
     try std.testing.expect(outcome == .repaired);
     try std.testing.expectEqualStrings("{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"sub\"}", outcome.repaired.arguments_json);
+}
+
+test "code insight tools and update_plan read only, need no approval, and confine paths to the workspace" {
+    inline for (.{ file_outline, regex_search, json_query, diff_files, update_plan }) |tool| {
+        try std.testing.expect(!tool.requires_approval);
+        try std.testing.expect(isReadOnlyToolName(tool.name));
+        try std.testing.expect(registry.lookup(tool.name) != null);
+        var unused: u8 = 0;
+        const input = tool_dispatch.ToolInput{ .ptr = &unused, .deinit_fn = noopInputDeinit };
+        try std.testing.expect(tool.reads_only_fn(input));
+        try std.testing.expect(!tool.irreversible_fn(input));
+        // Only the file tools listed in permissions may reach outside the
+        // workspace; these resolve their paths inside it.
+        try std.testing.expect(!@import("../core/permissions/permissions.zig").allowsExternalPath(tool.name));
+    }
+    try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.path_existing, file_outline.permission_target_kind);
+    try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.path_optional_existing, regex_search.permission_target_kind);
+    try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.path_existing, json_query.permission_target_kind);
+    try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.path_existing, diff_files.permission_target_kind);
+    try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.none, update_plan.permission_target_kind);
+}
+
+test "the new tools are sent in full and read-only projections, and can move behind toolbox" {
+    const tool_placement = @import("../core/config/tool_placement.zig");
+    const new_tools = [_][]const u8{ "file_outline", "regex_search", "json_query", "diff_files", "update_plan" };
+    var projection = try tool_projection.buildModelToolProjectionForSet(std.testing.allocator, advertisement_set, .{});
+    defer projection.deinit(std.testing.allocator);
+    var read_only = try tool_projection.buildReadOnlyModelToolProjectionForSet(std.testing.allocator, advertisement_set, .{});
+    defer read_only.deinit(std.testing.allocator);
+    for (new_tools) |name| {
+        try std.testing.expect(tool_projection.containsName(projection.advertised_names, name));
+        try std.testing.expect(tool_projection.containsName(read_only.advertised_names, name));
+        try std.testing.expect(tool_placement.Tool.parse(name) != null);
+    }
+    try std.testing.expect(!tool_projection.containsName(read_only.advertised_names, "write_file"));
+
+    var behind = try tool_projection.buildModelToolProjectionForSet(std.testing.allocator, advertisement_set, .{ .behind_toolbox = &.{ "json_query", "diff_files" } });
+    defer behind.deinit(std.testing.allocator);
+    try std.testing.expect(!tool_projection.containsName(behind.advertised_names, "json_query"));
+    try std.testing.expect(!tool_projection.containsName(behind.advertised_names, "diff_files"));
+    try std.testing.expect(tool_projection.containsName(behind.advertised_names, "file_outline"));
+}
+
+test "new built-in tools dispatch through the registry" {
+    const alloc = std.testing.allocator;
+    var result = try tool_dispatch.dispatchToolCall(.{ .allocator = alloc, .scratch_allocator = alloc }, registry, .{
+        .id = "plan_1",
+        .name = "update_plan",
+        .arguments_json = "{\"plan\":[{\"step\":\"Read the code\",\"status\":\"in_progress\"}]}",
+    });
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(.success, result.status);
+    try std.testing.expectEqualStrings("Plan updated: 0/1 done\n[>] Read the code\n", result.body);
+
+    var bad = try tool_dispatch.dispatchToolCall(.{ .allocator = alloc, .scratch_allocator = alloc }, registry, .{
+        .id = "rx_1",
+        .name = "regex_search",
+        .arguments_json = "{\"pattern\":\"(?i)x\"}",
+    });
+    defer bad.deinit(alloc);
+    try std.testing.expect(bad.status != .success);
+    try std.testing.expect(std.mem.find(u8, bad.body, "case_insensitive=true") != null);
 }

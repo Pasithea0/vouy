@@ -77,6 +77,98 @@ const FileTargetResolveError = error{
 const path_entry_whitespace = " \t\r\n";
 const max_symbolic_link_expansions: usize = 40;
 
+/// Path syntax the bounded resolver normalizes in. Native everywhere but the
+/// tests, which check the Windows rules on every host.
+const PathStyle = enum {
+    posix,
+    windows,
+
+    fn sep(comptime style: PathStyle) u8 {
+        return switch (style) {
+            .posix => '/',
+            .windows => '\\',
+        };
+    }
+
+    fn isSep(comptime style: PathStyle, byte: u8) bool {
+        return switch (style) {
+            .posix => byte == '/',
+            .windows => byte == '/' or byte == '\\',
+        };
+    }
+};
+
+const native_path_style: PathStyle = if (builtin_mod.target.os.tag == .windows) .windows else .posix;
+
+/// Bytes of the root prefix of `path` in `style`: 1 for POSIX "/", 3 for
+/// "C:\", the whole "\\server\share\" for UNC, 1 for a rooted "\x". 0 when
+/// the path has no root this resolver can walk from.
+fn rootPrefixLen(comptime style: PathStyle, path: []const u8) usize {
+    switch (style) {
+        .posix => return if (path.len > 0 and path[0] == '/') 1 else 0,
+        .windows => {
+            const parsed = std.Io.Dir.path.parsePathWindows(u8, path);
+            return switch (parsed.kind) {
+                .drive_absolute, .unc_absolute, .rooted => parsed.root.len,
+                else => 0,
+            };
+        },
+    }
+}
+
+/// Writes the root of absolute `raw_path` to `scratch` with native separators
+/// and a trailing separator, and returns how many bytes of `raw_path` it took.
+fn writeNormalizedRoot(
+    comptime style: PathStyle,
+    scratch: []u8,
+    path_len: *usize,
+    raw_path: []const u8,
+) FileTargetResolveError!usize {
+    const root_len = rootPrefixLen(style, raw_path);
+    if (root_len == 0) return error.InvalidPath;
+    const needs_sep = !style.isSep(raw_path[root_len - 1]);
+    const out_len = root_len + @intFromBool(needs_sep);
+    if (out_len > scratch.len) return error.InvalidPath;
+    for (raw_path[0..root_len], 0..) |byte, index| {
+        scratch[index] = if (style.isSep(byte)) style.sep() else byte;
+    }
+    if (needs_sep) scratch[root_len] = style.sep();
+    path_len.* = out_len;
+    return root_len;
+}
+
+/// The root prefix of absolute `path` ("/", "C:\", a UNC share), or "/" when
+/// it has none, for checks that accept any path on its volume.
+pub fn pathRoot(path: []const u8) []const u8 {
+    const root_len = rootPrefixLen(native_path_style, path);
+    return if (root_len == 0) std.Io.Dir.path.sep_str else path[0..root_len];
+}
+
+/// `path` without the slash a file URI leaves before a Windows drive
+/// ("/C:/x" is "C:/x"); unchanged on POSIX and for every other path.
+fn stripDriveSlash(comptime style: PathStyle, path: []const u8) []const u8 {
+    if (style != .windows or path.len < 3) return path;
+    if (!style.isSep(path[0]) or !std.ascii.isAlphabetic(path[1]) or path[2] != ':') return path;
+    if (path.len > 3 and !style.isSep(path[3])) return path;
+    return path[1..];
+}
+
+/// Byte equality of two paths, ASCII case-insensitive with either separator on
+/// Windows, where the file system treats them the same.
+pub fn pathEql(a: []const u8, b: []const u8) bool {
+    return pathEqlStyle(native_path_style, a, b);
+}
+
+fn pathEqlStyle(comptime style: PathStyle, a: []const u8, b: []const u8) bool {
+    if (style == .posix) return std.mem.eql(u8, a, b);
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (style.isSep(x) and style.isSep(y)) continue;
+        if (std.ascii.toLower(x) != std.ascii.toLower(y)) return false;
+    }
+    return true;
+}
+
 pub const FileIdentityError = error{
     Unexpected,
     SystemResources,
@@ -376,11 +468,12 @@ fn resolveInput(
     };
 }
 
-fn classifyExternalPathInput(cleaned: []const u8) error{InvalidPath}!ExternalPathInput {
-    if (cleaned.len == 0) return error.InvalidPath;
+fn classifyExternalPathInput(raw: []const u8) error{InvalidPath}!ExternalPathInput {
+    if (raw.len == 0) return error.InvalidPath;
+    const cleaned = stripDriveSlash(native_path_style, raw);
     if (std.Io.Dir.path.isAbsolute(cleaned)) return .{ .absolute = cleaned };
     if (std.mem.eql(u8, cleaned, "~")) return .{ .home_relative = "" };
-    if (std.mem.startsWith(u8, cleaned, "~/")) {
+    if (cleaned.len >= 2 and cleaned[0] == '~' and native_path_style.isSep(cleaned[1])) {
         return .{ .home_relative = cleaned[1..] };
     }
     if (cleaned[0] == '~') return error.InvalidPath;
@@ -501,17 +594,20 @@ fn traverseBoundedAbsoluteFileTarget(
     }
 
     const absolute = pending_scratch[0..pending_path_len];
-    path_scratch[0] = std.Io.Dir.path.sep;
-    var path_len: usize = 1;
+    // The pending path is normalized: its root ends in a separator.
+    const root_len = rootPrefixLen(native_path_style, absolute);
+    if (root_len == 0 or root_len > path_scratch.len) return error.InvalidPath;
+    @memcpy(path_scratch[0..root_len], absolute[0..root_len]);
+    var path_len: usize = root_len;
     var component_count: usize = 0;
     const workspace_target = pathInside(workspace_root, absolute);
-    var workspace_anchor_end: ?usize = if (workspace_target and std.mem.eql(u8, workspace_root, "/"))
-        1
+    var workspace_anchor_end: ?usize = if (workspace_target and pathEql(std.mem.trimEnd(u8, workspace_root, "/\\"), std.mem.trimEnd(u8, absolute[0..root_len], "/\\")))
+        root_len
     else
         null;
 
     const zio = io_mod.getIo();
-    var current_dir = std.Io.Dir.openDirAbsolute(zio, "/", .{ .follow_symlinks = false }) catch |err| {
+    var current_dir = std.Io.Dir.openDirAbsolute(zio, absolute[0..root_len], .{ .follow_symlinks = false }) catch |err| {
         return mapDirOpenError(err);
     };
     defer current_dir.close(zio);
@@ -547,7 +643,7 @@ fn traverseBoundedAbsoluteFileTarget(
                 else => |mapped| return mapped,
             };
 
-            if (workspace_target and std.mem.eql(u8, path_scratch[0..path_len], workspace_root)) {
+            if (workspace_target and pathEql(path_scratch[0..path_len], workspace_root)) {
                 return .{ .complete = .{
                     .path_len = path_len,
                     .anchor_path_end = path_len,
@@ -605,7 +701,7 @@ fn traverseBoundedAbsoluteFileTarget(
 
         if (workspace_target) {
             if (workspace_anchor_end == null) {
-                if (std.mem.eql(u8, path_scratch[0..path_len], workspace_root)) {
+                if (pathEql(path_scratch[0..path_len], workspace_root)) {
                     workspace_anchor_end = path_len;
                 }
             } else {
@@ -646,14 +742,15 @@ fn resolveBoundedIntermediateSymlink(
     if (link_len == 0) return error.InvalidPath;
 
     const link_target = pending_scratch[0..link_len];
-    var resolved_len: usize = if (std.Io.Dir.path.isAbsolute(link_target)) absolute: {
-        if (output_scratch.len == 0) return error.InvalidPath;
-        output_scratch[0] = std.Io.Dir.path.sep;
-        break :absolute 1;
-    } else parent_path_end;
+    var resolved_len: usize = parent_path_end;
+    var link_rest = link_target;
+    if (std.Io.Dir.path.isAbsolute(link_target)) {
+        const consumed = try writeNormalizedRoot(native_path_style, output_scratch, &resolved_len, link_target);
+        link_rest = link_target[consumed..];
+    }
 
     if (resolved_len > output_scratch.len) return error.InvalidPath;
-    try normalizeRelativePathPartInto(output_scratch, &resolved_len, link_target);
+    try normalizeRelativePathPartInto(output_scratch, &resolved_len, link_rest);
     try normalizeRelativePathPartInto(
         output_scratch,
         &resolved_len,
@@ -669,7 +766,7 @@ const PathComponentIterator = struct {
     fn init(path: []const u8) PathComponentIterator {
         return .{
             .path = path,
-            .index = if (path.len > 0 and path[0] == std.Io.Dir.path.sep) 1 else 0,
+            .index = rootPrefixLen(native_path_style, path),
         };
     }
 
@@ -709,12 +806,17 @@ fn boundedResolution(
 }
 
 fn normalizeAbsolutePathInto(scratch: []u8, raw_path: []const u8) FileTargetResolveError![]const u8 {
-    if (!std.Io.Dir.path.isAbsolute(raw_path)) return error.InvalidPath;
-    if (scratch.len == 0) return error.InvalidPath;
+    return normalizeAbsolutePathIntoStyle(native_path_style, scratch, raw_path);
+}
 
-    scratch[0] = std.Io.Dir.path.sep;
-    var len: usize = 1;
-    try normalizeRelativePathPartInto(scratch, &len, raw_path);
+fn normalizeAbsolutePathIntoStyle(
+    comptime style: PathStyle,
+    scratch: []u8,
+    raw_path: []const u8,
+) FileTargetResolveError![]const u8 {
+    var len: usize = 0;
+    const consumed = try writeNormalizedRoot(style, scratch, &len, raw_path);
+    try normalizeRelativePathPartIntoStyle(style, scratch, &len, raw_path[consumed..]);
     return scratch[0..len];
 }
 
@@ -723,13 +825,19 @@ fn normalizeBaseRelativePathInto(
     base_abs: []const u8,
     relative_path: []const u8,
 ) FileTargetResolveError![]const u8 {
-    if (!std.Io.Dir.path.isAbsolute(base_abs)) return error.InvalidPath;
-    if (scratch.len == 0) return error.InvalidPath;
+    return normalizeBaseRelativePathIntoStyle(native_path_style, scratch, base_abs, relative_path);
+}
 
-    scratch[0] = std.Io.Dir.path.sep;
-    var len: usize = 1;
-    try normalizeRelativePathPartInto(scratch, &len, base_abs);
-    try normalizeRelativePathPartInto(scratch, &len, relative_path);
+fn normalizeBaseRelativePathIntoStyle(
+    comptime style: PathStyle,
+    scratch: []u8,
+    base_abs: []const u8,
+    relative_path: []const u8,
+) FileTargetResolveError![]const u8 {
+    var len: usize = 0;
+    const consumed = try writeNormalizedRoot(style, scratch, &len, base_abs);
+    try normalizeRelativePathPartIntoStyle(style, scratch, &len, base_abs[consumed..]);
+    try normalizeRelativePathPartIntoStyle(style, scratch, &len, relative_path);
     return scratch[0..len];
 }
 
@@ -738,15 +846,24 @@ fn normalizeRelativePathPartInto(
     path_len: *usize,
     raw_path: []const u8,
 ) FileTargetResolveError!void {
+    return normalizeRelativePathPartIntoStyle(native_path_style, scratch, path_len, raw_path);
+}
+
+fn normalizeRelativePathPartIntoStyle(
+    comptime style: PathStyle,
+    scratch: []u8,
+    path_len: *usize,
+    raw_path: []const u8,
+) FileTargetResolveError!void {
     var index: usize = 0;
     while (index < raw_path.len) {
-        while (index < raw_path.len and raw_path[index] == std.Io.Dir.path.sep) {
+        while (index < raw_path.len and style.isSep(raw_path[index])) {
             index += 1;
         }
         if (index >= raw_path.len) return;
 
         const start = index;
-        while (index < raw_path.len and raw_path[index] != std.Io.Dir.path.sep) : (index += 1) {
+        while (index < raw_path.len and !style.isSep(raw_path[index])) : (index += 1) {
             if (raw_path[index] == 0) return error.InvalidPath;
         }
         const component = raw_path[start..index];
@@ -754,24 +871,37 @@ fn normalizeRelativePathPartInto(
         if (component.len == 0 or std.mem.eql(u8, component, ".")) {
             continue;
         } else if (std.mem.eql(u8, component, "..")) {
-            popNormalizedPathComponent(scratch, path_len);
+            popNormalizedPathComponentStyle(style, scratch, path_len);
         } else {
-            _ = try appendBoundedPathComponent(scratch, path_len, component);
+            _ = try appendBoundedPathComponentStyle(style, scratch, path_len, component);
         }
     }
 }
 
-fn popNormalizedPathComponent(path: []const u8, path_len: *usize) void {
-    if (path_len.* <= 1) return;
+/// Drops the last component of a normalized path, never its root.
+fn popNormalizedPathComponentStyle(comptime style: PathStyle, path: []const u8, path_len: *usize) void {
+    const root_len = rootPrefixLen(style, path[0..path_len.*]);
+    if (path_len.* <= root_len) return;
 
     var index = path_len.* - 1;
-    while (index > 0 and path[index] != std.Io.Dir.path.sep) {
+    while (index > root_len and path[index] != style.sep()) {
         index -= 1;
     }
-    path_len.* = if (index == 0) 1 else index;
+    path_len.* = @max(index, root_len);
 }
 
 fn appendBoundedPathComponent(
+    scratch: []u8,
+    path_len: *usize,
+    component: []const u8,
+) FileTargetResolveError!BoundedFileTargetComponent {
+    return appendBoundedPathComponentStyle(native_path_style, scratch, path_len, component);
+}
+
+/// Appends `component` to the normalized path in `scratch`, which already
+/// holds at least its root (always ending in a separator).
+fn appendBoundedPathComponentStyle(
+    comptime style: PathStyle,
     scratch: []u8,
     path_len: *usize,
     component: []const u8,
@@ -780,12 +910,12 @@ fn appendBoundedPathComponent(
         return error.InvalidPath;
     }
 
-    const needs_separator = path_len.* > 1;
+    const needs_separator = path_len.* > 0 and scratch[path_len.* - 1] != style.sep();
     const required_len = path_len.* + component.len + @intFromBool(needs_separator);
     if (required_len > scratch.len) return error.InvalidPath;
 
     if (needs_separator) {
-        scratch[path_len.*] = std.Io.Dir.path.sep;
+        scratch[path_len.*] = style.sep();
         path_len.* += 1;
     }
 
@@ -1098,16 +1228,23 @@ pub fn workspaceRelativePath(
     absolute: []const u8,
 ) ![]const u8 {
     if (!pathInside(workspace_root, absolute)) return arena.dupe(u8, absolute);
-    return std.Io.Dir.path.relativeAlloc(arena, "/", null, workspace_root, absolute);
+    const relative = try std.Io.Dir.path.relativeAlloc(arena, "/", null, workspace_root, absolute);
+    // Glob filters split on '/', so Windows results use it too; Windows file
+    // calls accept either separator.
+    if (comptime native_path_style == .windows) std.mem.replaceScalar(u8, relative, '\\', '/');
+    return relative;
 }
 
 pub fn ensureParentDirectories(path_abs: []const u8) !void {
     const parent = std.Io.Dir.path.dirname(path_abs) orelse return;
 
-    var root = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), "/", .{});
+    // Walk from the path's own root: "/" here, "C:\" or a UNC share on Windows.
+    const root_len = rootPrefixLen(native_path_style, parent);
+    const root_path = if (root_len == 0) std.Io.Dir.path.sep_str else parent[0..root_len];
+    var root = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), root_path, .{});
     defer root.close(io_mod.getIo());
 
-    const relative_to_root = std.mem.trimStart(u8, parent, "/");
+    const relative_to_root = std.mem.trimStart(u8, parent[root_len..], if (native_path_style == .windows) "/\\" else "/");
     if (relative_to_root.len == 0) return;
     try root.createDirPath(io_mod.getIo(), relative_to_root);
 }
@@ -1175,11 +1312,17 @@ pub fn repositoryRoot(alloc: std.mem.Allocator, start: []const u8) std.mem.Alloc
 }
 
 pub fn pathInside(root: []const u8, candidate: []const u8) bool {
-    if (std.mem.eql(u8, root, candidate)) return true;
-    if (!std.mem.startsWith(u8, candidate, root)) return false;
+    return pathInsideStyle(native_path_style, root, candidate);
+}
+
+/// On Windows the prefix test ignores ASCII case and accepts either separator,
+/// since `C:\Users\me` and `c:/users/me` name the same folder there.
+fn pathInsideStyle(comptime style: PathStyle, root: []const u8, candidate: []const u8) bool {
+    if (pathEqlStyle(style, root, candidate)) return true;
+    if (candidate.len < root.len or !pathEqlStyle(style, candidate[0..root.len], root)) return false;
     if (root.len == 0) return false;
-    if (root[root.len - 1] == std.Io.Dir.path.sep) return true;
-    return candidate.len > root.len and candidate[root.len] == std.Io.Dir.path.sep;
+    if (style.isSep(root[root.len - 1])) return true;
+    return candidate.len > root.len and style.isSep(candidate[root.len]);
 }
 
 /// The model-visible form of `path`: relative to `workspace_root` when it lies
@@ -1188,7 +1331,7 @@ pub fn pathInside(root: []const u8, candidate: []const u8) bool {
 pub fn workspaceRelative(workspace_root: []const u8, path: []const u8) []const u8 {
     if (workspace_root.len <= 1 or !std.Io.Dir.path.isAbsolute(workspace_root)) return path;
     if (!pathInside(workspace_root, path)) return path;
-    const start = if (workspace_root[workspace_root.len - 1] == std.Io.Dir.path.sep) workspace_root.len else workspace_root.len + 1;
+    const start = if (std.Io.Dir.path.isSep(workspace_root[workspace_root.len - 1])) workspace_root.len else workspace_root.len + 1;
     return if (start >= path.len) "." else path[start..];
 }
 
@@ -1203,6 +1346,67 @@ test "workspaceRelative shortens only paths inside the workspace" {
     try std.testing.expectEqualStrings("/etc/x", workspaceRelative("/", "/etc/x"));
     try std.testing.expectEqualStrings("/w/repo/a", workspaceRelative("", "/w/repo/a"));
     try std.testing.expectEqualStrings("/w/repo/a", workspaceRelative("w/repo", "/w/repo/a"));
+}
+
+test "rootPrefixLen reads POSIX and Windows roots" {
+    try std.testing.expectEqual(@as(usize, 1), rootPrefixLen(.posix, "/Users/me"));
+    try std.testing.expectEqual(@as(usize, 0), rootPrefixLen(.posix, "C:\\Users"));
+    try std.testing.expectEqual(@as(usize, 3), rootPrefixLen(.windows, "C:\\Users\\Derek"));
+    try std.testing.expectEqual(@as(usize, 3), rootPrefixLen(.windows, "c:/Users"));
+    try std.testing.expectEqual(@as(usize, 1), rootPrefixLen(.windows, "\\Users"));
+    try std.testing.expectEqual(@as(usize, "\\\\srv\\share\\".len), rootPrefixLen(.windows, "\\\\srv\\share\\dir"));
+    try std.testing.expectEqual(@as(usize, 0), rootPrefixLen(.windows, "C:Users"));
+    try std.testing.expectEqual(@as(usize, 0), rootPrefixLen(.windows, "Users"));
+}
+
+test "bounded normalization keeps a Windows drive root and accepts either separator" {
+    var scratch: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "C:\\Users\\Derek\\Downloads\\index.html",
+        try normalizeAbsolutePathIntoStyle(.windows, &scratch, "C:\\Users\\Derek\\Downloads\\index.html"),
+    );
+    try std.testing.expectEqualStrings(
+        "C:\\Users\\Derek\\index.html",
+        try normalizeAbsolutePathIntoStyle(.windows, &scratch, "C:/Users/Derek/./Downloads/../index.html"),
+    );
+    try std.testing.expectEqualStrings(
+        "C:\\x.txt",
+        try normalizeAbsolutePathIntoStyle(.windows, &scratch, "C:\\..\\..\\x.txt"),
+    );
+    try std.testing.expectEqualStrings(
+        "C:\\",
+        try normalizeAbsolutePathIntoStyle(.windows, &scratch, "C:\\Users\\.."),
+    );
+    try std.testing.expectEqualStrings(
+        "\\\\srv\\share\\a",
+        try normalizeAbsolutePathIntoStyle(.windows, &scratch, "\\\\srv\\share\\b\\..\\a"),
+    );
+    try std.testing.expectEqualStrings(
+        "C:\\Users\\Derek\\Downloads\\index.html",
+        try normalizeBaseRelativePathIntoStyle(.windows, &scratch, "C:\\Users\\Derek", "Downloads/index.html"),
+    );
+    try std.testing.expectError(error.InvalidPath, normalizeAbsolutePathIntoStyle(.windows, &scratch, "C:relative"));
+    try std.testing.expectEqualStrings("/a/c", try normalizeAbsolutePathIntoStyle(.posix, &scratch, "/a/b/../c"));
+    try std.testing.expectEqualStrings("/", try normalizeAbsolutePathIntoStyle(.posix, &scratch, "/a/../.."));
+    try std.testing.expectEqualStrings("/a\\b", try normalizeAbsolutePathIntoStyle(.posix, &scratch, "/a\\b"));
+}
+
+test "stripDriveSlash drops only a file URI's slash before a Windows drive" {
+    try std.testing.expectEqualStrings("C:/Users/x", stripDriveSlash(.windows, "/C:/Users/x"));
+    try std.testing.expectEqualStrings("c:", stripDriveSlash(.windows, "\\c:"));
+    try std.testing.expectEqualStrings("/C:x", stripDriveSlash(.windows, "/C:x"));
+    try std.testing.expectEqualStrings("/Users", stripDriveSlash(.windows, "/Users"));
+    try std.testing.expectEqualStrings("/C:/Users/x", stripDriveSlash(.posix, "/C:/Users/x"));
+}
+
+test "pathInside ignores case and separator style only on Windows" {
+    try std.testing.expect(pathInsideStyle(.windows, "C:\\Users\\Derek", "c:/users/derek/Downloads/index.html"));
+    try std.testing.expect(pathInsideStyle(.windows, "C:\\", "C:\\Users"));
+    try std.testing.expect(!pathInsideStyle(.windows, "C:\\Users\\Derek", "C:\\Users\\Derek2\\x"));
+    try std.testing.expect(!pathInsideStyle(.windows, "C:\\Users", "D:\\Users\\x"));
+    try std.testing.expect(!pathInsideStyle(.posix, "/Users/Derek", "/users/derek/x"));
+    try std.testing.expect(pathEqlStyle(.windows, "C:\\A/b", "c:/a\\B"));
+    try std.testing.expect(!pathEqlStyle(.posix, "/A", "/a"));
 }
 
 test "pathInside preserves exact child empty-root and prefix semantics" {

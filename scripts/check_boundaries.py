@@ -507,7 +507,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/main.zig", "expectCrashReportSkipsBusySubagent"),
     ("src/main.zig", "expectTraceSnapshotSkipsBusySubagent"),
     ("src/main.zig", "start"),
-    ("src/napi_core_main.zig", "createRuntime"),
     ("src/tools/shell/shell.zig", "caseBeforeSlotReserved"),
     ("src/tools/shell/shell.zig", "caseFailsAfterStart"),
     ("src/tools/shell/shell.zig", "caseNamesForgottenTerminal"),

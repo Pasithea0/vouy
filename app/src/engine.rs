@@ -83,7 +83,11 @@ fn environment() -> Vec<(String, String)> {
     }
     #[cfg(windows)]
     {
-        if std::env::var_os("HOME").is_none() {
+        // The engine keeps its settings and keys under $HOME/.vouy, and the app
+        // reads them from the user profile. Git Bash, MSYS and Cygwin often set
+        // HOME elsewhere, which split them into two folders: providers looked
+        // unset and every send failed. Give the engine the app's home.
+        if !home.as_os_str().is_empty() {
             env.push(("HOME".into(), home.to_string_lossy().into_owned()));
         }
         let path = std::env::var("PATH").unwrap_or_default();

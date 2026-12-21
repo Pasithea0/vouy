@@ -3,6 +3,8 @@ const test_env = @import("build_test_env.zig");
 
 const UpdateChannel = enum { stable, dev };
 
+// Engine sources still read `build_options.wasm_surface`; the WebAssembly
+// builds are gone, so every build sets it to `.none`.
 const WasmSurface = enum {
     none,
     core,
@@ -17,11 +19,6 @@ const PgsoArtifact = enum {
     unit_tests,
 };
 
-const NapiSurface = enum {
-    none,
-    core,
-};
-
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -30,22 +27,6 @@ pub fn build(b: *std.Build) void {
         "pgso-artifact",
         "Emit ReleaseSafe LLVM bitcode for one PGO/PGSO artifact",
     );
-    const wasm_surface = b.option(
-        WasmSurface,
-        "wasm-surface",
-        "Build a WASI WebAssembly surface for JavaScript hosts (core or term)",
-    ) orelse .none;
-    const napi_surface = b.option(
-        NapiSurface,
-        "napi-surface",
-        "Build a Node-API addon surface (core)",
-    ) orelse .none;
-    const libvouy_symbols = b.option(
-        bool,
-        "libvouy-symbols",
-        "Keep function names in the WebAssembly surfaces and the Node-API addon, for size reports",
-    ) orelse false;
-
     const sanitize_thread = b.option(
         bool,
         "sanitize-thread",
@@ -68,10 +49,9 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "libvouy", false);
     build_options.addOption(bool, "trace_log", true);
     build_options.addOption(bool, "builtin_tools", true);
-    // Whether this build runs libvouy's ACP kernel (vouy-core.wasm and the
-    // Node addon). Its switches are then constants, so the branches it
-    // never takes are not compiled in. `vouy acp` and vouy-term.wasm run the
-    // full kernel; unit tests set the switches per config
+    // Whether this build runs libvouy's minimal ACP kernel. Its switches are
+    // then constants, so the branches it never takes are not compiled in.
+    // `vouy acp` runs the full kernel; unit tests set the switches per config
     // (src/core/cli/acp_runner.zig).
     build_options.addOption(bool, "libvouy_kernel", false);
     build_options.addOption([]const u8, "google_oauth_client_secret", readGoogleOAuthClientSecret(b));
@@ -292,13 +272,6 @@ pub fn build(b: *std.Build) void {
         .vouy = fuzz_root,
         .session_manager = session_manager,
     });
-
-    if (wasm_surface != .none) {
-        addWasmArtifact(b, wasm_surface, git_commit, app_version, update_channel, libvouy_symbols);
-    }
-    if (napi_surface != .none) {
-        addNapiArtifact(b, napi_surface, target, git_commit, app_version, update_channel, libvouy_symbols);
-    }
 
     // --- file_index search benchmark ---
     const benchmark_exports_mod = b.createModule(.{
@@ -558,168 +531,6 @@ fn addTestCompileStep(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *s
             std.debug.panic("test-compile: no compile-only form for the test step's '{s}'", .{dependency.name});
         }
     }
-}
-
-fn addWasmArtifact(
-    b: *std.Build,
-    surface: WasmSurface,
-    git_commit: []const u8,
-    app_version: []const u8,
-    update_channel: UpdateChannel,
-    keep_symbols: bool,
-) void {
-    const wasm_target = b.resolveTargetQuery(.{
-        .cpu_arch = .wasm32,
-        .os_tag = .wasi,
-    });
-    const name = switch (surface) {
-        .core => "vouy-core",
-        .term => "vouy-term",
-        .none => unreachable,
-    };
-    const description = switch (surface) {
-        .core => "Build the headless vouy WebAssembly artifact",
-        .term => "Build the terminal vouy WebAssembly artifact",
-        .none => unreachable,
-    };
-
-    const wasm_options = b.addOptions();
-    wasm_options.addOption([]const u8, "git_commit", git_commit);
-    wasm_options.addOption([]const u8, "app_version", app_version);
-    wasm_options.addOption([]const u8, "update_channel", @tagName(update_channel));
-    wasm_options.addOption(WasmSurface, "wasm_surface", surface);
-    wasm_options.addOption(bool, "libvouy", true);
-    // The core surface starts with `minimal_kernel`, which never reads
-    // `VOUY_TRACE*`; only the term surface runs the full app, and the SDK tests
-    // turn tracing on there through `env:`.
-    wasm_options.addOption(bool, "trace_log", surface == .term);
-    wasm_options.addOption(bool, "builtin_tools", surface == .term);
-    wasm_options.addOption(bool, "libvouy_kernel", surface == .core);
-    // libvouy has no Google plan sign-in, so it never carries the secret.
-    wasm_options.addOption([]const u8, "google_oauth_client_secret", "");
-
-    const wasm_root = switch (surface) {
-        .core => "src/wasm_core_main.zig",
-        .term => "src/wasm_term_main.zig",
-        .none => unreachable,
-    };
-    const wasm_exe = b.addExecutable(.{
-        .name = name,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path(wasm_root),
-            .target = wasm_target,
-            .optimize = .small,
-            .single_threaded = true,
-            .link_libc = true,
-            .stack_check = false,
-            .stack_protector = false,
-            .omit_frame_pointer = true,
-            .unwind_tables = .none,
-            .error_tracing = false,
-            .strip = !keep_symbols,
-        }),
-    });
-    if (surface == .core) wasm_exe.stack_size = 1024 * 1024;
-    wasm_exe.root_module.addImport("build_options", wasm_options.createModule());
-    _ = addSessionManager(b, wasm_exe.root_module, wasm_target, .small, true, &.{});
-
-    const install_wasm = b.addInstallArtifact(wasm_exe, .{});
-    attachColdBlobs(b, wasm_exe.root_module);
-    const wasm_step = b.step(name ++ "-wasm", description);
-    wasm_step.dependOn(&install_wasm.step);
-    b.getInstallStep().dependOn(&install_wasm.step);
-}
-
-/// The Node addon's mode, whatever `-Doptimize` says. It parses untrusted
-/// JavaScript and protocol input, so it keeps every safety check;
-/// scripts/pgso/addon.py makes it smaller with a profile, not with ReleaseSmall.
-const napi_optimize: std.lang.Optimize = .safe;
-
-fn addNapiArtifact(
-    b: *std.Build,
-    surface: NapiSurface,
-    target: std.Build.ResolvedTarget,
-    git_commit: []const u8,
-    app_version: []const u8,
-    update_channel: UpdateChannel,
-    keep_symbols: bool,
-) void {
-    const napi_options = b.addOptions();
-    napi_options.addOption([]const u8, "git_commit", git_commit);
-    napi_options.addOption([]const u8, "app_version", app_version);
-    napi_options.addOption([]const u8, "update_channel", @tagName(update_channel));
-    napi_options.addOption(NapiSurface, "napi_surface", surface);
-    napi_options.addOption(bool, "libvouy", true);
-    // The addon starts with `minimal_kernel`, so startup never calls
-    // `configureFromEnv` and nothing sets a log file
-    // (`sdk/tests/test-native-core-misuse.mjs` holds that). The trace log
-    // would only add its formatting at every call site.
-    napi_options.addOption(bool, "trace_log", false);
-    // libvouy agents run only the host's tools, so the addon leaves vouy's out.
-    napi_options.addOption(bool, "builtin_tools", false);
-    napi_options.addOption(bool, "libvouy_kernel", true);
-    napi_options.addOption([]const u8, "google_oauth_client_secret", "");
-
-    const root = switch (surface) {
-        .core => "src/napi_core_main.zig",
-        .none => unreachable,
-    };
-    const lib = b.addLibrary(.{
-        .name = "libvouy",
-        .linkage = .dynamic,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path(root),
-            .target = target,
-            .optimize = napi_optimize,
-            .link_libc = true,
-            // Node never unwinds C++ exceptions through the addon, and its Zig
-            // code already bounds-checks in ReleaseSafe, so unwind tables and
-            // stack canaries only add size. Unlike the vouy executable, the
-            // addon keeps frame pointers: Apple's arm64 ABI requires them,
-            // crash reports and profilers of the app walk them through the
-            // addon, and on x86-64 they make it about 0.2 MB smaller.
-            .stack_check = false,
-            .stack_protector = false,
-            .omit_frame_pointer = false,
-            .unwind_tables = .none,
-            .error_tracing = false,
-            .strip = !keep_symbols,
-        }),
-    });
-    lib.root_module.addImport("build_options", napi_options.createModule());
-    _ = addSessionManager(b, lib.root_module, target, napi_optimize, null, &.{});
-    const node_include = b.option(
-        []const u8,
-        "node-include-dir",
-        "Directory containing node_api.h for the N-API addon",
-    ) orelse discoverNodeIncludeDir(b);
-    const node_api = b.addTranslateC(.{
-        .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ node_include, "node_api.h" }) },
-        .target = target,
-        .optimize = napi_optimize,
-    });
-    node_api.addSystemIncludePath(.{ .cwd_relative = node_include });
-    lib.root_module.addImport("node_api", node_api.createModule());
-    lib.linker_allow_shlib_undefined = true;
-    attachColdBlobs(b, lib.root_module);
-
-    const install = b.addInstallArtifact(lib, .{ .dest_sub_path = "libvouy.node" });
-    const step = b.step("libvouy-napi", "Build the libvouy Node-API core addon");
-    step.dependOn(&install.step);
-    b.getInstallStep().dependOn(&install.step);
-}
-
-fn discoverNodeIncludeDir(b: *std.Build) []const u8 {
-    const out = switch (b.runFallible(
-        &.{ "node", "-p", "require('node:path').join(require('node:path').dirname(process.execPath), '..', 'include', 'node')" },
-        .{ .stderr_behavior = .ignore },
-    )) {
-        .success => |stdout| stdout,
-        .spawn_failed, .crashed => std.process.fatal("Node.js is required to locate node_api.h; pass -Dnode-include-dir=<path>", .{}),
-        .bad_exit_code => std.process.fatal("could not locate node_api.h; pass -Dnode-include-dir=<path>", .{}),
-    };
-    const trimmed = std.mem.trim(u8, out, " \t\r\n");
-    return b.allocator.dupe(u8, trimmed) catch std.process.fatal("could not allocate Node include path", .{});
 }
 
 fn readGitCommit(b: *std.Build) []const u8 {

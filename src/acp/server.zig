@@ -1613,8 +1613,37 @@ fn answerDispatchFailure(state: *ServerState, alloc: Allocator, id: ?jsonrpc.Req
         .message = "Request cancelled",
     } else .{
         .code = if (auth_notice != null) ErrorCode.invalid_request else ErrorCode.internal_error,
-        .message = auth_notice orelse @errorName(err),
+        .message = auth_notice orelse readableFailureMessage(err),
     });
+}
+
+/// What a client shows for a request that failed with `err`: a sentence for
+/// the file-system errors a person can act on, with the error name kept at
+/// the end for support, and the bare name for anything else. A bare
+/// `FileNotFound` alone told a Windows user nothing.
+pub fn readableFailureMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.FileNotFound => "A file or folder Vouy needed was not found (FileNotFound)",
+        error.NotDir => "A path Vouy expected to be a folder is a file (NotDir)",
+        error.IsDir => "A path Vouy expected to be a file is a folder (IsDir)",
+        error.AccessDenied => "Vouy was denied access to a file or folder (AccessDenied)",
+        error.PermissionDenied => "Vouy was denied permission to a file or folder (PermissionDenied)",
+        error.PathAlreadyExists => "A file or folder Vouy tried to create already exists (PathAlreadyExists)",
+        error.BadPathName => "A path Vouy used is not valid on this system (BadPathName)",
+        error.NameTooLong => "A path Vouy used is too long for this system (NameTooLong)",
+        error.FileBusy => "A file Vouy needed is in use by another program (FileBusy)",
+        error.NoSpaceLeft => "The disk is full (NoSpaceLeft)",
+        error.ReadOnlyFileSystem => "The disk is read-only (ReadOnlyFileSystem)",
+        else => @errorName(err),
+    };
+}
+
+test "a request failure reads as a sentence for file-system errors and keeps other names" {
+    try std.testing.expectEqualStrings(
+        "A file or folder Vouy needed was not found (FileNotFound)",
+        readableFailureMessage(error.FileNotFound),
+    );
+    try std.testing.expectEqualStrings("SessionBusy", readableFailureMessage(error.SessionBusy));
 }
 
 /// The reader's last step, once the client's input ends.
@@ -3424,9 +3453,9 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             .code = ErrorCode.internal_error,
             // A storage fault is named (D29); the wasm host keeps the error name.
             .message = if (active.state.sessions_v2 != null)
-                sessions.v2StorageFaultMessage("Session could not be saved", err) orelse @errorName(err)
+                sessions.v2StorageFaultMessage("Session could not be saved", err) orelse readableFailureMessage(err)
             else
-                @errorName(err),
+                readableFailureMessage(err),
         },
     };
     const finished_steering: ?libvouy_steering.Finished = if (active.state.active_session) |*session| blk: {

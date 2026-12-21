@@ -262,7 +262,12 @@ fn loadResolvedImageAttachment(
 }
 
 pub fn createTempSnapshotDir(alloc: std.mem.Allocator) ![]u8 {
-    const temp_root = try io_mod.realpathAlloc(alloc, "/tmp");
+    // `/tmp` on POSIX; Windows has none, so its user temp folder there.
+    const temp_dir = io_mod.defaultTempDir();
+    const temp_root = io_mod.realpathAlloc(alloc, temp_dir) catch |err| {
+        debug_trace.logf("images", "event=snapshot_temp_root_unavailable path={s} err={s}", .{ temp_dir, @errorName(err) });
+        return err;
+    };
     defer alloc.free(temp_root);
     for (0..16) |_| {
         var suffix: u64 = undefined;
@@ -270,7 +275,7 @@ pub fn createTempSnapshotDir(alloc: std.mem.Allocator) ![]u8 {
         // Fixed width, so the model's note naming a snapshot here is the
         // same length in every process.
         const path = try alloc.print(
-            "{s}/vouy-image-snapshots-{x:0>16}",
+            "{s}" ++ std.Io.Dir.path.sep_str ++ "vouy-image-snapshots-{x:0>16}",
             .{ temp_root, suffix },
         );
         errdefer alloc.free(path);

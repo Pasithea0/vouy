@@ -103,6 +103,11 @@ pub const Tool = enum {
     subagent,
     ask_user_question,
     read_tool_result,
+    file_outline,
+    regex_search,
+    json_query,
+    diff_files,
+    update_plan,
 
     pub fn parse(name: []const u8) ?Tool {
         return std.meta.stringToEnum(Tool, name);

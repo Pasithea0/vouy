@@ -558,7 +558,7 @@ fn resolveSavedDirectory(
             const arena = arena_state.allocator();
             const identity = pathing.resolveCreateTargetFromNearestExisting(
                 arena,
-                "/",
+                pathing.pathRoot(normalized),
                 normalized,
             ) catch |resolve_err| switch (resolve_err) {
                 error.OutOfMemory => return error.OutOfMemory,

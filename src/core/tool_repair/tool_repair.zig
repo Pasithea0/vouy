@@ -63,8 +63,21 @@ pub const Problem = struct {
 
 /// The repairs, in the order they are tried at a failing field.
 pub const Kind = enum {
+    /// The whole arguments object was sent as one JSON string.
+    object_as_text,
+    /// The arguments were sent inside one wrapper field, such as
+    /// `{"arguments":{...}}` or `{"input":{...}}`.
+    wrapped_arguments,
+    /// A field sent under a name other models use for it, such as
+    /// `file_path` for `path` or `old_str` for `old_string`.
+    field_alias,
     null_for_optional,
+    /// A note about the call, such as Claude Code's `description` on a shell
+    /// command, in a tool that does not take one.
+    commentary_field,
     text_as_type,
+    /// An integer written with a zero fraction, such as `40.0`.
+    integral_number_for_integer,
     empty_object_for_array,
     bare_string_for_array,
     markdown_autolink_path,
@@ -123,12 +136,31 @@ pub fn validateThenRepair(
         error.OutOfMemory => return error.OutOfMemory,
         else => return .invalid,
     };
-    if (value != .object) return .invalid;
-    if (try accepts(arena, contract, rules, arguments_json, value.object)) return .valid;
-
     var applied: std.ArrayList(Applied) = .empty;
+    if (value == .string) {
+        // Some models encode the arguments object twice, as a string.
+        value = (try textAsType(arena, value.string, .object)) orelse return .invalid;
+        try applied.append(arena, .{ .field = "", .kind = .object_as_text });
+        const unwrapped = try writeCompact(arena, value);
+        if (try accepts(arena, contract, rules, unwrapped, value.object)) {
+            return .{ .repaired = .{ .arguments_json = unwrapped, .applied = applied.items } };
+        }
+    } else {
+        if (value != .object) return .invalid;
+        if (try accepts(arena, contract, rules, arguments_json, value.object)) return .valid;
+    }
+    if (try unwrapArguments(arena, contract, value.object)) |inner| {
+        value = .{ .object = inner };
+        try applied.append(arena, .{ .field = "", .kind = .wrapped_arguments });
+        const unwrapped = try writeCompact(arena, value);
+        if (try accepts(arena, contract, rules, unwrapped, value.object)) {
+            return .{ .repaired = .{ .arguments_json = unwrapped, .applied = applied.items } };
+        }
+    }
+
     for (0..max_repair_rounds) |_| {
         const before = applied.items.len;
+        try renameAliases(arena, contract, &value.object, &applied);
         var problems: std.ArrayList(Problem) = .empty;
         try findProblems(arena, contract, rules, value.object, &problems);
         for (problems.items) |problem| {
@@ -142,14 +174,157 @@ pub fn validateThenRepair(
         }
         if (applied.items.len == before) return .invalid;
 
-        var out: std.Io.Writer.Allocating = .init(arena);
-        text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
-        const repaired_json = out.written();
+        const repaired_json = try writeCompact(arena, value);
         if (try accepts(arena, contract, rules, repaired_json, value.object)) {
             return .{ .repaired = .{ .arguments_json = repaired_json, .applied = applied.items } };
         }
     }
     return .invalid;
+}
+
+/// The object inside a call whose only field is a wrapper the contract
+/// does not list, such as `arguments`, `input`, or `parameters`, holding an
+/// object or that object written as JSON text. Null for any other call.
+fn unwrapArguments(arena: Allocator, contract: Contract, object: std.json.ObjectMap) Allocator.Error!?std.json.ObjectMap {
+    if (object.count() != 1) return null;
+    const name = object.keys()[0];
+    if (contract.field(name) != null) return null;
+    inline for (.{ "arguments", "args", "input", "parameters", "params", "tool_input" }) |wrapper| {
+        if (std.mem.eql(u8, name, wrapper)) {
+            const inner = object.values()[0];
+            if (inner == .object) return inner.object;
+            if (inner == .string) {
+                if (try textAsType(arena, inner.string, .object)) |decoded| return decoded.object;
+            }
+            return null;
+        }
+    }
+    return null;
+}
+
+fn writeCompact(arena: Allocator, value: std.json.Value) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
+    return out.written();
+}
+
+/// Names other models' tools use for a field, each with the fields it may
+/// stand for, first match wins. An alias moves only to a field the tool's
+/// contract lists and the call left out, and only when no other alias for
+/// that field was sent, so a call whose intent is unclear stays as sent.
+const FieldAlias = struct { alias: []const u8, targets: []const []const u8 };
+
+const field_aliases = [_]FieldAlias{
+    // A file or folder.
+    .{ .alias = "file_path", .targets = &.{"path"} },
+    .{ .alias = "filepath", .targets = &.{"path"} },
+    .{ .alias = "filePath", .targets = &.{"path"} },
+    .{ .alias = "filename", .targets = &.{"path"} },
+    .{ .alias = "file_name", .targets = &.{"path"} },
+    .{ .alias = "fileName", .targets = &.{"path"} },
+    .{ .alias = "file", .targets = &.{"path"} },
+    .{ .alias = "target_file", .targets = &.{"path"} },
+    .{ .alias = "targetFile", .targets = &.{"path"} },
+    .{ .alias = "absolute_path", .targets = &.{"path"} },
+    .{ .alias = "relative_path", .targets = &.{"path"} },
+    .{ .alias = "directory", .targets = &.{"path"} },
+    .{ .alias = "dir", .targets = &.{"path"} },
+    .{ .alias = "dir_path", .targets = &.{"path"} },
+    .{ .alias = "directory_path", .targets = &.{"path"} },
+    .{ .alias = "folder", .targets = &.{"path"} },
+    .{ .alias = "search_path", .targets = &.{"path"} },
+    // A whole file's text.
+    .{ .alias = "contents", .targets = &.{"content"} },
+    .{ .alias = "file_content", .targets = &.{"content"} },
+    .{ .alias = "file_contents", .targets = &.{"content"} },
+    .{ .alias = "file_text", .targets = &.{"content"} },
+    .{ .alias = "fileContent", .targets = &.{"content"} },
+    .{ .alias = "text", .targets = &.{ "content", "pattern" } },
+    // One replacement.
+    .{ .alias = "old_str", .targets = &.{"old_string"} },
+    .{ .alias = "old_text", .targets = &.{"old_string"} },
+    .{ .alias = "oldString", .targets = &.{"old_string"} },
+    .{ .alias = "oldText", .targets = &.{"old_string"} },
+    .{ .alias = "original_text", .targets = &.{"old_string"} },
+    .{ .alias = "new_str", .targets = &.{"new_string"} },
+    .{ .alias = "new_text", .targets = &.{"new_string"} },
+    .{ .alias = "newString", .targets = &.{"new_string"} },
+    .{ .alias = "newText", .targets = &.{"new_string"} },
+    .{ .alias = "replacement", .targets = &.{"new_string"} },
+    .{ .alias = "replacement_text", .targets = &.{"new_string"} },
+    .{ .alias = "replaceAll", .targets = &.{"replace_all"} },
+    // Which lines to read: Claude Code's Read takes offset and limit.
+    .{ .alias = "offset", .targets = &.{"start_line"} },
+    .{ .alias = "line_start", .targets = &.{"start_line"} },
+    .{ .alias = "startLine", .targets = &.{"start_line"} },
+    .{ .alias = "start", .targets = &.{"start_line"} },
+    .{ .alias = "limit", .targets = &.{ "line_count", "head_limit" } },
+    .{ .alias = "lineCount", .targets = &.{"line_count"} },
+    .{ .alias = "num_lines", .targets = &.{"line_count"} },
+    .{ .alias = "max_lines", .targets = &.{"line_count"} },
+    .{ .alias = "max_results", .targets = &.{"head_limit"} },
+    .{ .alias = "max_count", .targets = &.{"head_limit"} },
+    // What to search for.
+    .{ .alias = "query", .targets = &.{"pattern"} },
+    .{ .alias = "search", .targets = &.{"pattern"} },
+    .{ .alias = "search_pattern", .targets = &.{"pattern"} },
+    .{ .alias = "search_term", .targets = &.{ "pattern", "query" } },
+    .{ .alias = "glob_pattern", .targets = &.{"pattern"} },
+    .{ .alias = "glob", .targets = &.{ "include", "pattern" } },
+    .{ .alias = "file_pattern", .targets = &.{ "include", "pattern" } },
+    .{ .alias = "include_pattern", .targets = &.{"include"} },
+    .{ .alias = "ignore_case", .targets = &.{"case_insensitive"} },
+    .{ .alias = "ignoreCase", .targets = &.{"case_insensitive"} },
+    .{ .alias = "caseInsensitive", .targets = &.{"case_insensitive"} },
+    .{ .alias = "-i", .targets = &.{"case_insensitive"} },
+    .{ .alias = "context", .targets = &.{"context_lines"} },
+    .{ .alias = "-C", .targets = &.{"context_lines"} },
+    .{ .alias = "q", .targets = &.{"query"} },
+    .{ .alias = "search_query", .targets = &.{"query"} },
+    .{ .alias = "uri", .targets = &.{"url"} },
+    .{ .alias = "link", .targets = &.{"url"} },
+    .{ .alias = "href", .targets = &.{"url"} },
+    .{ .alias = "cmd", .targets = &.{"command"} },
+};
+
+/// Moves each field sent under an alias to the contract field it names.
+fn renameAliases(
+    arena: Allocator,
+    contract: Contract,
+    object: *std.json.ObjectMap,
+    applied: *std.ArrayList(Applied),
+) Allocator.Error!void {
+    for (contract.fields) |field| {
+        if (object.get(field.name)) |existing| {
+            if (!isAbsentPlaceholder(existing)) continue;
+        }
+        var found: ?[]const u8 = null;
+        var ambiguous = false;
+        for (field_aliases) |entry| {
+            if (contract.field(entry.alias) != null) continue;
+            const value = object.get(entry.alias) orelse continue;
+            if (isAbsentPlaceholder(value)) continue;
+            const target = aliasTarget(contract, entry) orelse continue;
+            if (!std.mem.eql(u8, target, field.name)) continue;
+            if (found != null) ambiguous = true;
+            found = entry.alias;
+        }
+        const alias = found orelse continue;
+        if (ambiguous) continue;
+        const value = object.get(alias).?;
+        _ = object.orderedRemove(alias);
+        _ = object.orderedRemove(field.name);
+        try object.put(arena, field.name, value);
+        try applied.append(arena, .{ .field = alias, .kind = .field_alias });
+    }
+}
+
+/// The first of `entry`'s targets that the contract lists.
+fn aliasTarget(contract: Contract, entry: FieldAlias) ?[]const u8 {
+    for (entry.targets) |target| {
+        if (contract.field(target) != null) return target;
+    }
+    return null;
 }
 
 /// A tool's own repair can uncover a problem at another field, such as a
@@ -240,11 +415,34 @@ fn repairAt(arena: Allocator, object: *std.json.ObjectMap, problem: Problem) All
         _ = object.orderedRemove(problem.field);
         return .null_for_optional;
     }
-    const expected = problem.expected orelse return null;
+    const expected = problem.expected orelse {
+        if (value.* == .string and isCommentaryName(problem.field)) {
+            _ = object.orderedRemove(problem.field);
+            return .commentary_field;
+        }
+        return null;
+    };
     if (value.* == .string) {
         if (try textAsType(arena, value.string, expected)) |decoded| {
-            value.* = decoded;
+            value.* = if (expected == .integer and decoded == .number_string)
+                .{ .number_string = integralText(decoded.number_string) orelse decoded.number_string }
+            else
+                decoded;
             return .text_as_type;
+        }
+        // Python-trained models write True and False.
+        if (expected == .boolean) {
+            const trimmed = std.mem.trim(u8, value.string, &std.ascii.whitespace);
+            if (std.ascii.eqlIgnoreCase(trimmed, "true") or std.ascii.eqlIgnoreCase(trimmed, "false")) {
+                value.* = .{ .bool = std.ascii.eqlIgnoreCase(trimmed, "true") };
+                return .text_as_type;
+            }
+        }
+    }
+    if (expected == .integer and value.* == .number_string) {
+        if (integralText(value.number_string)) |whole| {
+            value.* = .{ .number_string = whole };
+            return .integral_number_for_integer;
         }
     }
     if ((expected == .array or expected == .string_array) and value.* == .object and value.object.count() == 0) {
@@ -264,6 +462,29 @@ fn repairAt(arena: Allocator, object: *std.json.ObjectMap, problem: Problem) All
         }
     }
     return null;
+}
+
+/// The whole number `text` writes with a zero fraction, such as `40` for
+/// `40.0`, or null for any other text.
+fn integralText(text: []const u8) ?[]const u8 {
+    const dot = std.mem.findScalar(u8, text, '.') orelse return null;
+    const whole = text[0..dot];
+    const digits = if (std.mem.startsWith(u8, whole, "-")) whole[1..] else whole;
+    if (digits.len == 0) return null;
+    for (digits) |byte| if (!std.ascii.isDigit(byte)) return null;
+    const fraction = text[dot + 1 ..];
+    if (fraction.len == 0) return null;
+    for (fraction) |byte| if (byte != '0') return null;
+    return whole;
+}
+
+/// Fields other agents' tools take to explain a call, which change nothing
+/// about what it does.
+fn isCommentaryName(name: []const u8) bool {
+    inline for (.{ "description", "explanation", "reason", "rationale", "purpose", "thought", "thoughts", "summary", "prompt", "comment", "intent" }) |commentary| {
+        if (std.mem.eql(u8, name, commentary)) return true;
+    }
+    return false;
 }
 
 /// A null, or text a model writes to mean no value.
@@ -373,6 +594,7 @@ fn expectOutcome(arguments: []const u8, expected: ?[]const u8, kinds: []const Ki
     if (std.mem.eql(u8, wanted, arguments)) return std.testing.expect(outcome == .valid);
     try std.testing.expect(outcome == .repaired);
     try std.testing.expectEqualStrings(wanted, outcome.repaired.arguments_json);
+    if (kinds.len != outcome.repaired.applied.len) std.debug.print("applied: {any}\n", .{outcome.repaired.applied});
     try std.testing.expectEqual(kinds.len, outcome.repaired.applied.len);
     for (kinds, outcome.repaired.applied) |kind, applied| try std.testing.expectEqual(kind, applied.kind);
 }
@@ -396,6 +618,37 @@ test "each repair applies only at the field the check named" {
     try expectOutcome("{\"path\":\"[a](https://a)/[b.md](http://b.md)\"}", "{\"path\":\"a/b.md\"}", &.{.markdown_autolink_path});
     // A field the contract does not take is left out only when it holds no value.
     try expectOutcome("{\"path\":\"a\",\"other\":null}", "{\"path\":\"a\"}", &.{.null_for_optional});
+}
+
+test "other models' names for a field move to the field the contract lists" {
+    try expectOutcome("{\"file_path\":\"a.md\"}", "{\"path\":\"a.md\"}", &.{.field_alias});
+    try expectOutcome("{\"filePath\":\"a.md\",\"contents\":\"x\"}", "{\"path\":\"a.md\",\"content\":\"x\"}", &.{ .field_alias, .field_alias });
+    try expectOutcome("{\"path\":\"a\",\"file_text\":\"x\",\"verbose\":\"True\"}", "{\"path\":\"a\",\"verbose\":true,\"content\":\"x\"}", &.{ .field_alias, .text_as_type });
+    // A null placeholder for the field gives way to the alias.
+    try expectOutcome("{\"path\":null,\"filename\":\"a\"}", "{\"path\":\"a\"}", &.{.field_alias});
+    // Two aliases for one field leave the call as sent.
+    try expectOutcome("{\"file_path\":\"a\",\"filename\":\"b\"}", null, &.{});
+    // A note the tool does not take is left out.
+    try expectOutcome("{\"path\":\"a\",\"description\":\"Read a\"}", "{\"path\":\"a\"}", &.{.commentary_field});
+    try expectOutcome("{\"path\":\"a\",\"description\":3}", null, &.{});
+    // A field the call already holds is never replaced.
+    try expectOutcome("{\"path\":\"a\",\"file_path\":\"b\"}", null, &.{});
+}
+
+test "an integer written with a zero fraction is that integer" {
+    try expectOutcome("{\"path\":\"a\",\"limit\":40.0}", "{\"path\":\"a\",\"limit\":40}", &.{.integral_number_for_integer});
+    try expectOutcome("{\"path\":\"a\",\"limit\":\"40.00\"}", "{\"path\":\"a\",\"limit\":40}", &.{.text_as_type});
+    try expectOutcome("{\"path\":\"a\",\"limit\":40.5}", null, &.{});
+}
+
+test "arguments sent as one JSON string are read as their object" {
+    try expectOutcome("\"{\\\"path\\\":\\\"a\\\"}\"", "{\"path\":\"a\"}", &.{.object_as_text});
+    try expectOutcome("\"{\\\"file_path\\\":\\\"a\\\"}\"", "{\"path\":\"a\"}", &.{ .object_as_text, .field_alias });
+    try expectOutcome("\"not json\"", null, &.{});
+    try expectOutcome("{\"arguments\":{\"path\":\"a\"}}", "{\"path\":\"a\"}", &.{.wrapped_arguments});
+    try expectOutcome("{\"input\":\"{\\\"file_path\\\":\\\"a\\\"}\"}", "{\"path\":\"a\"}", &.{ .wrapped_arguments, .field_alias });
+    // A wrapper next to other fields is not one.
+    try expectOutcome("{\"input\":{\"path\":\"a\"},\"verbose\":true}", null, &.{});
 }
 
 test "a string array holds only strings" {

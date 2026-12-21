@@ -2183,15 +2183,15 @@ pub fn formatShortSafeTarget(alloc: Allocator, input: ToolActionInput) ![]const 
 
 fn abbreviateWorkspacePath(workspace_root_input: []const u8, value: []const u8) []const u8 {
     var workspace_root_end = workspace_root_input.len;
-    while (workspace_root_end > 1 and workspace_root_input[workspace_root_end - 1] == '/') {
+    while (workspace_root_end > 1 and std.Io.Dir.path.isSep(workspace_root_input[workspace_root_end - 1])) {
         workspace_root_end -= 1;
     }
     const workspace_root = workspace_root_input[0..workspace_root_end];
-    if (workspace_root.len <= 1 or workspace_root[0] != '/') return value;
+    if (workspace_root.len <= 1 or !std.Io.Dir.path.isAbsolute(workspace_root)) return value;
     if (!std.mem.startsWith(u8, value, workspace_root)) return value;
     if (value.len == workspace_root.len) return ".";
-    if (value[workspace_root.len] != '/') return value;
-    const rel = std.mem.trimStart(u8, value[workspace_root.len..], "/");
+    if (!std.Io.Dir.path.isSep(value[workspace_root.len])) return value;
+    const rel = std.mem.trimStart(u8, value[workspace_root.len..], std.Io.Dir.path.sep_str ++ "/");
     return if (rel.len > 0) rel else ".";
 }
 

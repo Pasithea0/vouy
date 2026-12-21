@@ -678,12 +678,7 @@ fn applyWithTestControls(
     // The fresh descriptor binds the final entry checks and rename to the
     // revalidated parent. The platform cannot freeze its namespace after
     // these checks, so a competing move can still win the remaining window.
-    commit_parent.rename(
-        temp_name,
-        commit_parent,
-        target_name,
-        io_mod.getIo(),
-    ) catch return resources.reject(.io_failure);
+    renameOverTarget(commit_parent, temp_name, target_name) catch return resources.reject(.io_failure);
     resources.temp_name = null;
     resources.temp_identity = null;
     resources.closeParent();
@@ -691,6 +686,29 @@ fn applyWithTestControls(
     handoff.tracker.committed_at_ms = io_mod.milliTimestamp();
     handoff_owned = false;
     return .{ .committed = handoff };
+}
+
+/// Moves the staged file over the target. On Windows an antivirus scan, the
+/// search indexer, or an editor that just saved can hold the target open for
+/// a moment, and the rename fails with a sharing error that passes on its
+/// own, so it is tried a few more times before the edit fails.
+fn renameOverTarget(parent: std.Io.Dir, temp_name: []const u8, target_name: []const u8) std.Io.Dir.RenameError!void {
+    const io = io_mod.getIo();
+    if (comptime builtin.target.os.tag != .windows) return parent.rename(temp_name, parent, target_name, io);
+    var delay_ms: u64 = 15;
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        parent.rename(temp_name, parent, target_name, io) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied, error.FileBusy, error.AntivirusInterference => {
+                if (attempt >= 6) return err;
+                io_mod.sleep(delay_ms * std.time.ns_per_ms);
+                delay_ms *= 2;
+                continue;
+            },
+            else => return err,
+        };
+        return;
+    }
 }
 
 fn preparedCommitClaim(prepared: PreparedFileMutation) *CommitClaim {
@@ -1591,6 +1609,26 @@ fn applyOneEdit(
             }
         }
     }
+    // A CRLF file (common on Windows) read back as lines gives the model
+    // `\n` line ends. An old_string that matches only once its bare `\n`
+    // become `\r\n` means those lines, and the new text keeps the file's
+    // line ends too.
+    var crlf_old: ?[]u8 = null;
+    defer if (crlf_old) |text| alloc.free(text);
+    var crlf_new: ?[]u8 = null;
+    defer if (crlf_new) |text| alloc.free(text);
+    if (occurrence_count == 0 and std.mem.find(u8, before, "\r\n") != null) {
+        crlf_old = try withCrlfLineEnds(alloc, old_string);
+        if (crlf_old) |converted| {
+            const crlf_count = countOccurrences(before, converted);
+            if (crlf_count > 0) {
+                crlf_new = try withCrlfLineEnds(alloc, new_string);
+                old_string = converted;
+                new_string = crlf_new orelse new_string;
+                occurrence_count = crlf_count;
+            }
+        }
+    }
     if (replace_all) {
         if (occurrence_count == 0) {
             return .{ .semantic_failure = try matchFailureMessage(alloc, failure_detail, before, old_string, 0) };
@@ -1643,8 +1681,19 @@ fn derivePostimage(
     failure_detail: file_mutation_contract.EditFailureDetail,
 ) error{OutOfMemory}!PostimageResult {
     return switch (input) {
-        .write => |write| .{
-            .content = try alloc.dupe(u8, write.content),
+        .write => |write| blk: {
+            // Rewriting a CRLF file with the `\n` lines a model writes would
+            // turn every line of it into a change, so the new text keeps the
+            // file's line ends.
+            if (preimage == .present and usesCrlfOnly(preimage.present.content) and
+                std.mem.findScalar(u8, write.content, '\r') == null)
+            {
+                if (try withCrlfLineEnds(alloc, write.content)) |converted| {
+                    if (converted.len <= max_content_bytes) break :blk .{ .content = converted };
+                    alloc.free(converted);
+                }
+            }
+            break :blk .{ .content = try alloc.dupe(u8, write.content) };
         },
         .edit => |edit| blk: {
             const before = switch (preimage) {
@@ -1674,6 +1723,58 @@ fn derivePostimage(
             break :blk try applyOneEdit(alloc, before, edit.old_string, edit.new_string, edit.replace_all, failure_detail);
         },
     };
+}
+
+/// Whether `content` has line ends and every one is `\r\n`.
+fn usesCrlfOnly(content: []const u8) bool {
+    var lines: usize = 0;
+    for (content, 0..) |byte, index| {
+        if (byte != '\n') continue;
+        if (index == 0 or content[index - 1] != '\r') return false;
+        lines += 1;
+    }
+    return lines > 0;
+}
+
+/// `text` with each `\n` that has no `\r` before it written as `\r\n`, or
+/// null when it has none.
+fn withCrlfLineEnds(alloc: Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
+    var bare: usize = 0;
+    for (text, 0..) |byte, index| {
+        if (byte == '\n' and (index == 0 or text[index - 1] != '\r')) bare += 1;
+    }
+    if (bare == 0) return null;
+    const out = try alloc.alloc(u8, text.len + bare);
+    var at: usize = 0;
+    for (text, 0..) |byte, index| {
+        if (byte == '\n' and (index == 0 or text[index - 1] != '\r')) {
+            out[at] = '\r';
+            at += 1;
+        }
+        out[at] = byte;
+        at += 1;
+    }
+    return out;
+}
+
+test "an edit written with LF line ends applies to a CRLF file and keeps its CRLF" {
+    const alloc = std.testing.allocator;
+    const before = "a = 1\r\nb = 2\r\nc = 3\r\n";
+    const result = try applyOneEdit(alloc, before, "a = 1\nb = 2\n", "a = 1\nb = 20\nd = 4\n", false, .plain);
+    switch (result) {
+        .content => |after| {
+            defer alloc.free(after);
+            try std.testing.expectEqualStrings("a = 1\r\nb = 20\r\nd = 4\r\nc = 3\r\n", after);
+        },
+        .semantic_failure => |message| {
+            std.debug.print("unexpected failure: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+    // An exact match is used as sent.
+    const exact = try applyOneEdit(alloc, before, "b = 2", "b = 3", false, .plain);
+    defer alloc.free(exact.content);
+    try std.testing.expectEqualStrings("a = 1\r\nb = 3\r\nc = 3\r\n", exact.content);
 }
 
 fn countOccurrences(haystack: []const u8, needle: []const u8) usize {
@@ -2580,6 +2681,26 @@ test "prepare computes one exact edit occurrence" {
     try std.testing.expectEqualStrings("alpha\nBETA\ngamma\n", prepared.after_content);
     try std.testing.expectEqual(@as(usize, 1), prepared.preview.additions);
     try std.testing.expectEqual(@as(usize, 1), prepared.preview.deletions);
+}
+
+test "a write over a CRLF file keeps its CRLF line ends, and an LF file keeps LF" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try createFile(&tmp, "crlf.txt", "a\r\nb\r\n");
+    try createFile(&tmp, "lf.txt", "a\nb\n");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try workspaceRoot(arena, tmp);
+    inline for (.{ .{ "crlf.txt", "x\r\ny\r\n" }, .{ "lf.txt", "x\ny\n" } }) |case| {
+        const call: types.ToolCall = .{
+            .id = "write-" ++ case[0],
+            .name = "write_file",
+            .arguments_json = try writeArgumentsJson(arena, case[0], "x\ny\n"),
+        };
+        const prepared = try expectPrepared(arena, call, try evaluatePolicy(arena, root, call));
+        try std.testing.expectEqualStrings(case[1], prepared.after_content);
+    }
 }
 
 test "prepare preserves exact edit semantic failures" {

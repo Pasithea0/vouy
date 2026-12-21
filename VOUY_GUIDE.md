@@ -44,7 +44,6 @@ Vouy ships as one executable containing both the desktop interface and the full 
   2. Rust-specific subcommands (`copilot-token`, `kimi-token`, `provider-key`, `login openrouter`, `import`, `memory`, `remote-serve`) run directly in Rust.
   3. `core_engine::run_if_requested_with` checks whether arguments request the GUI (no args, `--gui`, or macOS `-psn_*`/`-NS*` flags when not invoked as `vouy`).
   4. Otherwise, `tides::run_if_requested` handles `tides serve` and `tides run`, and all remaining CLI invocations enter Zig via `vouy_entry(argc, argv)`.
-- **Additional Zig Build Surfaces (`build.zig`, `sdk/`):** Beyond the native CLI (`vouy`) and desktop static library (`libvouy_app`), `build.zig` also supports WASI WebAssembly builds (`vouy-core.wasm` and `vouy-term.wasm`) and a native Node-API addon (`libvouy.node`) for the `libvouy` JavaScript SDK.
 
 ### ACP JSON-RPC 2.0 Bridge
 
@@ -729,11 +728,6 @@ zig build app-lib -Doptimize=ReleaseFast
 
 # Build and run the Zig CLI directly
 zig build run -- --version
-
-# Build WASI WebAssembly and Node-API SDK surfaces
-zig build -Dwasm-surface=core
-zig build -Dwasm-surface=term
-zig build -Dnapi-surface=core
 ```
 
 ### Testing & Benchmarks

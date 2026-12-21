@@ -29,9 +29,11 @@ pub fn norm_path(p: &str) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    let stripped = if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    // `get` keeps a non-ASCII character in the first 8 bytes from panicking.
+    let head = raw.get(..8).unwrap_or_default();
+    let stripped = if head.eq_ignore_ascii_case(r"\\?\UNC\") {
         format!("//{}", &raw[8..])
-    } else if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("//?/UNC/") {
+    } else if head.eq_ignore_ascii_case("//?/UNC/") {
         format!("//{}", &raw[8..])
     } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
         rest.to_string()
@@ -534,6 +536,7 @@ mod tests {
         assert_eq!(norm_path(r"\\?\UNC\Server\Share\Dir\"), "//server/share/dir");
         assert_eq!(norm_path(r"\\?\unc\SERVER\share\dir "), "//server/share/dir");
         assert_eq!(norm_path(""), "");
+        assert_eq!(norm_path("/home/jörg/repo/"), "/home/jörg/repo");
     }
 
     #[test]

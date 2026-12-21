@@ -10,11 +10,6 @@ license notices when sharing copies. Consult sections 4–6 and 13 for
 the terms governing distribution, corresponding source and modified
 versions used over a network.
 
-JavaScript SDK
-
-The SDK in sdk/ is licensed under Apache License 2.0. See
-LICENSES/Apache-2.0.txt and the notices accompanying the SDK.
-
 Separate components
 
 Third-party software, fonts and artwork retain their own licenses.

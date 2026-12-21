@@ -1356,7 +1356,9 @@ pub fn absolutePath(value: ?[]const u8) ?[]const u8 {
 /// The environment array libc holds now, valid only until the process next
 /// changes its environment.
 fn liveLibcEnviron() ?RawEnviron {
-    if (comptime !builtin.link_libc) return null;
+    // MinGW's C runtime exports `_environ`, not `environ`, so the reference
+    // would fail the Windows link; Windows reads its environment block instead.
+    if (comptime !builtin.link_libc or builtin.target.os.tag == .windows) return null;
     return @ptrCast(std.c.environ);
 }
 
@@ -1365,6 +1367,57 @@ fn liveLibcEnviron() ?RawEnviron {
 pub const no_home_dir_reason = "HOME is not set to an absolute path";
 
 threadlocal var windows_home_drive_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+threadlocal var windows_temp_dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+
+/// The system folder for temporary files, ignoring `TMPDIR`: `/tmp` on POSIX.
+/// Windows has no `/tmp` (it resolves to `C:\tmp`, which rarely exists), so
+/// there it is `TMP`, `TEMP`, `%LOCALAPPDATA%\Temp` or `%SystemRoot%\Temp`,
+/// the order `GetTempPath` uses, each only when absolute.
+pub fn defaultTempDir() []const u8 {
+    if (comptime builtin.target.os.tag != .windows) return "/tmp";
+    return windowsTempDir(getenv("TMP"), getenv("TEMP"), getenv("LOCALAPPDATA"), getenv("SystemRoot"), &windows_temp_dir_buf);
+}
+
+/// `TMPDIR` when it is set to an absolute path, else `defaultTempDir`.
+pub fn tempDir() []const u8 {
+    if (absolutePath(getenv("TMPDIR"))) |dir| return dir;
+    return defaultTempDir();
+}
+
+fn windowsTempDir(
+    tmp: ?[]const u8,
+    temp: ?[]const u8,
+    local_app_data: ?[]const u8,
+    system_root: ?[]const u8,
+    buf: []u8,
+) []const u8 {
+    if (windowsAbsolute(tmp)) |dir| return dir;
+    if (windowsAbsolute(temp)) |dir| return dir;
+    if (windowsAbsolute(local_app_data)) |dir| {
+        if (std.fmt.bufPrint(buf, "{s}\\Temp", .{std.mem.trimEnd(u8, dir, "\\/")})) |joined| return joined else |_| {}
+    }
+    if (windowsAbsolute(system_root)) |dir| {
+        if (std.fmt.bufPrint(buf, "{s}\\Temp", .{std.mem.trimEnd(u8, dir, "\\/")})) |joined| return joined else |_| {}
+    }
+    return "C:\\Windows\\Temp";
+}
+
+fn windowsAbsolute(value: ?[]const u8) ?[]const u8 {
+    const path = value orelse return null;
+    return if (std.Io.Dir.path.isAbsoluteWindows(path)) path else null;
+}
+
+test "windowsTempDir follows GetTempPath order and skips relative values" {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("C:\\T1", windowsTempDir("C:\\T1", "C:\\T2", null, null, &buf));
+    try std.testing.expectEqualStrings("C:\\T2", windowsTempDir("rel", "C:\\T2", null, null, &buf));
+    try std.testing.expectEqualStrings(
+        "C:\\Users\\Derek\\AppData\\Local\\Temp",
+        windowsTempDir(null, "", "C:\\Users\\Derek\\AppData\\Local\\", null, &buf),
+    );
+    try std.testing.expectEqualStrings("C:\\WINDOWS\\Temp", windowsTempDir(null, null, null, "C:\\WINDOWS", &buf));
+    try std.testing.expectEqualStrings("C:\\Windows\\Temp", windowsTempDir(null, null, null, null, &buf));
+}
 
 fn windowsHomeDrivePath() ?[]const u8 {
     const drive = getenv("HOMEDRIVE") orelse return null;

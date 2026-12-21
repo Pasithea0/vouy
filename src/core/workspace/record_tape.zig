@@ -223,7 +223,7 @@ fn configureAutomatic(
     const root = if (home) |value|
         try profile_paths.recordingsDir(alloc, value)
     else
-        try std.Io.Dir.path.join(alloc, &.{ io_mod.getenv("TMPDIR") orelse "/tmp", "vouy-recordings" });
+        try std.Io.Dir.path.join(alloc, &.{ io_mod.tempDir(), "vouy-recordings" });
     defer alloc.free(root);
     try io_mod.makeDirRecursive(root);
 

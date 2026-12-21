@@ -120,8 +120,30 @@ fn stamp(t: &Theme) -> i32 {
     (t.canvas.l * 1000.) as i32
 }
 
+/// Path relative to `cwd` with `/` separators. Windows paths may arrive with
+/// either separator and any drive-letter case, so both are normalized there.
+fn rel_to(path: &str, cwd: &str) -> String {
+    rel_to_for(path, cwd, cfg!(windows))
+}
+
+fn rel_to_for(path: &str, cwd: &str, windows: bool) -> String {
+    let (path, cwd) = if windows { (path.replace('\\', "/"), cwd.replace('\\', "/")) } else { (path.to_string(), cwd.to_string()) };
+    let cwd = cwd.trim_end_matches('/');
+    let rest = if cwd.is_empty() {
+        None
+    } else if windows {
+        path.get(..cwd.len()).filter(|head| head.eq_ignore_ascii_case(cwd)).map(|_| &path[cwd.len()..])
+    } else {
+        path.strip_prefix(cwd)
+    };
+    match rest {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => rest.trim_start_matches('/').to_string(),
+        _ => path,
+    }
+}
+
 fn split_rel(path: &str, cwd: &str) -> (String, String) {
-    let rel = path.strip_prefix(cwd).map(|s| s.trim_start_matches('/')).unwrap_or(path);
+    let rel = rel_to(path, cwd);
     match rel.rsplit_once('/') {
         Some((dir, file)) => (file.to_string(), dir.to_string()),
         None => (rel.to_string(), String::new()),
@@ -144,7 +166,7 @@ fn merge_files(session_files: Vec<EditedFile>, git_files: &[GitChange], cwd: &st
     let mut out: Vec<MergedFile> = vec![];
     let mut seen: HashSet<String> = HashSet::new();
     for f in session_files {
-        let rel = f.path.strip_prefix(cwd).map(|s| s.trim_start_matches('/').to_string()).unwrap_or_else(|| f.path.clone());
+        let rel = rel_to(&f.path, cwd);
         seen.insert(rel.clone());
         let mut lines: Vec<(char, String)> = f.diffs.iter().flat_map(diff_lines).collect();
         if lines.is_empty()
@@ -373,6 +395,9 @@ impl VouyApp {
                         }
                     }
                     app.right_tab = RightTab::Files;
+                    if !app.open_tabs.contains(&RightTab::Files) {
+                        app.open_tabs.push(RightTab::Files);
+                    }
                     cx.notify();
                 });
             } else {
@@ -386,6 +411,9 @@ impl VouyApp {
                     app.viewing_office = None;
                     app.viewing_file = Some((path, text));
                     app.right_tab = RightTab::Files;
+                    if !app.open_tabs.contains(&RightTab::Files) {
+                        app.open_tabs.push(RightTab::Files);
+                    }
                     cx.notify();
                 });
             }
@@ -2060,7 +2088,7 @@ impl VouyApp {
                                     )
                                     .child(crate::ui::button("fl-open-sandbox", tr("Open Preview"), true, cx).on_click(cx.listener(move |this, _, _, cx| {
                                         if let Ok(path) = crate::folios::write_sandbox_html(&pf) {
-                                            let url = format!("file://{}", path.display());
+                                            let url = crate::app::local_file_uri(&path);
                                             this.open_link(url, cx);
                                         }
                                     }))),
@@ -2126,7 +2154,7 @@ impl VouyApp {
                         d.child(
                             icon_button("fl-preview", "globe", 13., cx, cx.listener(move |this, _, _, cx| {
                                 if let Ok(path) = crate::folios::write_sandbox_html(&pf) {
-                                    this.open_link(format!("file://{}", path.display()), cx);
+                                    this.open_link(crate::app::local_file_uri(&path), cx);
                                 }
                             }))
                             .size(px(26.))
@@ -2373,4 +2401,20 @@ fn bounded_browser_context() {
     let rows = inspection_logs(&logs);
     assert!(rows.last().unwrap().starts_with("249 "));
     assert_eq!(rows.iter().map(String::len).sum::<usize>(), 4096);
+}
+
+#[cfg(test)]
+mod rel_tests {
+    use super::rel_to_for;
+
+    #[test]
+    fn relative_paths_on_each_platform() {
+        assert_eq!(rel_to_for("/p/app/src/a.rs", "/p/app", false), "src/a.rs");
+        assert_eq!(rel_to_for("/p/app/src/a.rs", "/p/app/", false), "src/a.rs");
+        assert_eq!(rel_to_for("/p/application/a.rs", "/p/app", false), "/p/application/a.rs");
+        assert_eq!(rel_to_for("src/a.rs", "/p/app", false), "src/a.rs");
+        assert_eq!(rel_to_for(r"C:\Users\D\app\src\a.rs", r"C:\Users\D\app", true), "src/a.rs");
+        assert_eq!(rel_to_for("c:/users/d/app/src/a.rs", r"C:\Users\D\app", true), "src/a.rs");
+        assert_eq!(rel_to_for(r"src\a.rs", r"C:\app", true), "src/a.rs");
+    }
 }

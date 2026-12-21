@@ -3932,7 +3932,7 @@ const stale_partial_trace_age_ms: i64 = 10 * 60 * 1000;
 /// Writes `contents` to a new private `vouy-trace-<UTC time>-<random>.jsonl.partial` in the temp folder. The caller
 /// publishes it with `publishTrace` or removes it with `discardTrace`.
 pub fn writeTrace(alloc: std.mem.Allocator, contents: []const u8) !WrittenTrace {
-    const tmp_dir = io_mod.getenv("TMPDIR") orelse "/tmp";
+    const tmp_dir = io_mod.tempDir();
     return writeTraceIn(alloc, std.mem.trimEnd(u8, tmp_dir, "/"), contents);
 }
 

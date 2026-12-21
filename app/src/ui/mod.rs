@@ -280,7 +280,7 @@ pub fn creative_status(
             .split_whitespace()
             .next()
             .unwrap_or("")
-            .rsplit('/')
+            .rsplit(['/', '\\'])
             .next()
             .unwrap_or("")
             .chars()

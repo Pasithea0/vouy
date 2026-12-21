@@ -7,8 +7,8 @@ This module holds the rule for the file an import path names (`import_path`,
 rule to the same file Zig reads, and `display`, which every check uses to
 print outside text safely.
 
-The module boundary checks (scripts/check_boundaries.py), the libvouy boundary
-check, the unit test shards, and the unused import check import it.
+The module boundary checks (scripts/check_boundaries.py), the unit test
+shards, and the unused import check import it.
 """
 
 from __future__ import annotations

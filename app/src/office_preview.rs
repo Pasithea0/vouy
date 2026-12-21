@@ -817,7 +817,7 @@ fn load_pdf(path: &Path, title: &str) -> Result<PdfDoc, String> {
     }
 
     let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let file_url = format!("file://{}", abs.to_string_lossy().replace('\\', "/"));
+    let file_url = crate::app::local_file_uri(&abs);
 
     Ok(PdfDoc {
         title: title.to_string(),
