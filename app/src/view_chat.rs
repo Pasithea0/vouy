@@ -2565,62 +2565,42 @@ impl VouyApp {
                             ),
                     ),
             ))
-            .when(self.is_empty_thread() || self.git_branch.is_some(), |d| {
-                let empty_thread = self.is_empty_thread();
-                let left_controls = if empty_thread {
-                    let open_inst = self.menu.as_deref() == Some("instance");
-                    let active_inst = crate::remote_server::active_instance();
-                    let inst_label = active_inst.as_ref().map(|i| i.name.clone()).unwrap_or_else(|| tr("Local"));
-                    let inst_menu = if open_inst {
-                        let mut items: Vec<AnyElement> = vec![
-                            menu_item("inst-local", tr("Local"), active_inst.is_none(), cx)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let _ = crate::remote_server::set_active_instance(None);
+            .when(self.is_empty_thread(), |d| {
+                let open_inst = self.menu.as_deref() == Some("instance");
+                let active_inst = crate::remote_server::active_instance();
+                let inst_label = active_inst.as_ref().map(|i| i.name.clone()).unwrap_or_else(|| tr("Local"));
+                let inst_menu = if open_inst {
+                    let mut items: Vec<AnyElement> = vec![
+                        menu_item("inst-local", tr("Local"), active_inst.is_none(), cx)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = crate::remote_server::set_active_instance(None);
+                                this.menu = None;
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    ];
+                    for inst in crate::remote_server::instances() {
+                        let id = inst.id.clone();
+                        let on = active_inst.as_ref().is_some_and(|a| a.id == inst.id);
+                        items.push(
+                            menu_item(SharedString::from(format!("inst-{}", inst.id)), inst.name.clone(), on, cx)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let _ = crate::remote_server::set_active_instance(Some(&id));
                                     this.menu = None;
                                     cx.notify();
                                 }))
                                 .into_any_element(),
-                        ];
-                        for inst in crate::remote_server::instances() {
-                            let id = inst.id.clone();
-                            let on = active_inst.as_ref().is_some_and(|a| a.id == inst.id);
-                            items.push(
-                                menu_item(SharedString::from(format!("inst-{}", inst.id)), inst.name.clone(), on, cx)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = crate::remote_server::set_active_instance(Some(&id));
-                                        this.menu = None;
-                                        cx.notify();
-                                    }))
-                                    .into_any_element(),
-                            );
-                        }
-                        items.push(
-                            menu_item("inst-manage", tr("Remote server & tunnels…"), false, cx)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.menu = None;
-                                    this.show_settings(Section::General, cx);
-                                }))
-                                .into_any_element(),
                         );
-                        Some(self.popover("instance", items, cx))
-                    } else {
-                        None
-                    };
-                    Some(
-                        div()
-                            .flex()
-                            .items_center()
-                            .child(self.project_chip(cx))
-                            .child(
-                                div()
-                                    .relative()
-                                    .child(chip("chip-instance", inst_label, open_inst, cx).on_click(cx.listener(|this, _, _, cx| {
-                                        this.menu = if this.menu.as_deref() == Some("instance") { None } else { Some("instance".into()) };
-                                        cx.notify();
-                                    })))
-                                    .children(inst_menu),
-                            ),
-                    )
+                    }
+                    items.push(
+                        menu_item("inst-manage", tr("Remote server & tunnels…"), false, cx)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.menu = None;
+                                this.show_settings(Section::General, cx);
+                            }))
+                            .into_any_element(),
+                    );
+                    Some(self.popover("instance", items, cx))
                 } else {
                     None
                 };
@@ -2629,7 +2609,21 @@ impl VouyApp {
                         .flex()
                         .items_center()
                         .px(px(6.))
-                        .children(left_controls)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .child(self.project_chip(cx))
+                                .child(
+                                    div()
+                                        .relative()
+                                        .child(chip("chip-instance", inst_label, open_inst, cx).on_click(cx.listener(|this, _, _, cx| {
+                                            this.menu = if this.menu.as_deref() == Some("instance") { None } else { Some("instance".into()) };
+                                            cx.notify();
+                                        })))
+                                        .children(inst_menu),
+                                ),
+                        )
                         .child(spacer())
                         .children(self.branch_chip(cx)),
                 )

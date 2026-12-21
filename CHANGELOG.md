@@ -4,6 +4,11 @@ All notable changes to Vouy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.36] - 2026-12-20
+
+### Fixed
+- **Hide Branch Selector Inside Active Tasks** (`app/src/view_chat.rs`): Only show the bottom-right Git branch selector on the new-task composer screen, keeping active conversation composers clean with no branch row underneath.
+
 ## [0.1.35] - 2026-12-20
 
 ### Added
