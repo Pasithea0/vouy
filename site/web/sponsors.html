@@ -33,22 +33,29 @@
 .sp-ask{display:grid;grid-template-columns:1fr 1.05fr;gap:32px 6vw;padding-block:clamp(48px,7vw,110px) clamp(64px,9vw,140px)}
 .sp-ask h2{margin:0;font-size:clamp(38px,4.6vw,78px);font-weight:660;line-height:1;letter-spacing:-.06em;text-wrap:balance}
 .sp-ask>div>p{max-width:34ch;margin:20px 0 0;color:var(--body);font-size:clamp(17px,1.4vw,22px);line-height:1.42;letter-spacing:-.025em}
-.sp-form{display:grid;grid-template-columns:1fr 1fr;gap:20px 16px}
-.sp-form label{display:grid;gap:8px;font-size:15px;font-weight:600;letter-spacing:-.015em}
+.sp-more a{color:#0a0a0a;font-weight:600;text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:3px}
+.sp-form{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .sp-form .full{grid-column:1/-1}
-.sp-form i{font-style:normal;font-weight:500;color:#6b6b6b}
-.sp-form input,.sp-form textarea{width:100%;box-sizing:border-box;padding:14px 16px;border:0;border-radius:12px;background:#f3f3f1;color:#0a0a0a;font:inherit;font-size:17px;font-weight:500;letter-spacing:-.015em;box-shadow:inset 0 0 0 1px #8a8a86;transition:box-shadow .15s cubic-bezier(.23,1,.32,1),background .15s cubic-bezier(.23,1,.32,1)}
-.sp-form textarea{min-height:148px;resize:vertical;line-height:1.4}
-.sp-form input:focus,.sp-form textarea:focus{outline:0;background:#fff;box-shadow:inset 0 0 0 2px #0a0a0a}
-.sp-form [aria-invalid=true]{box-shadow:inset 0 0 0 2px #c4160a}
-.sp-form em{font-style:normal;font-size:14px;font-weight:500;color:#b01208}
+.sp-tile{display:block;padding:16px 24px 17px;border-radius:28px;background:var(--mist,#f4f4f4);cursor:text;transition:background-color .2s cubic-bezier(.23,1,.32,1)}
+.sp-tile label{display:block;font-size:14px;font-weight:500;letter-spacing:-.015em;color:#666;cursor:text}
+.sp-tile:hover{background:#ededed}
+.sp-tile:focus-within{background:#dfe3ff}
+.sp-tile:focus-within label{color:#3d4270}
+.sp-tile:has([aria-invalid=true]){background:#ffe6e1}
+.sp-tile:has([aria-invalid=true]) label{color:#8c1a0c}
+.sp-tile input,.sp-tile textarea{display:block;width:100%;margin:4px 0 0;padding:0;border:0;outline:0;border-radius:0;background:none;box-shadow:none;color:#0a0a0a;font:inherit;font-size:19px;font-weight:500;line-height:1.4;letter-spacing:-.03em;caret-color:#0a0a0a}
+.landing .sp-tile input:focus-visible,.landing .sp-tile textarea:focus-visible{outline:0;border-radius:0}
+.sp-tile textarea{min-height:112px;max-height:320px;resize:none;field-sizing:content}
+.sp-form em{display:block;margin-top:6px;font-style:normal;font-size:14px;font-weight:500;letter-spacing:-.015em;color:#a3150a}
 .sp-form em:empty{display:none}
 .sp-form .trap{position:absolute;left:-9999px}
-.sp-end{display:flex;align-items:center;flex-wrap:wrap;gap:14px 20px}
-.sp-end p{flex:1 1 220px;margin:0;font-size:14px;line-height:1.4;color:#5c5c5c}
-.landing .sp-form button.btn{color:#fff;padding:0;border:0;background:none;cursor:pointer;font-family:inherit}
-.sp-form button[disabled]{opacity:.55;cursor:default}
-.sp-form button:focus-visible{outline:2px solid #0a0a0a;outline-offset:4px;border-radius:12px}
+.sp-end{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:14px -10px -3px 0}
+.sp-end p{margin:0;font-size:14px;line-height:1.4;letter-spacing:-.015em;color:#5c5c5c}
+.landing .sp-send{display:flex;flex:none;align-items:center;gap:8px;height:48px;padding:0 18px 0 22px;border:0;border-radius:999px;background:#0a0a0a;color:#fff;font-size:17px;font-weight:600;letter-spacing:-.02em;cursor:pointer;transition:background-color .2s cubic-bezier(.23,1,.32,1),transform .2s cubic-bezier(.23,1,.32,1)}
+.landing .sp-send:hover{background:#2b2b2b}
+.landing .sp-send:active{transform:scale(.97)}
+.landing .sp-send[disabled]{opacity:.5;cursor:default}
+.landing .sp-send:focus-visible{outline:2px solid #0a0a0a;outline-offset:3px}
 .sp-done{align-self:center}
 .sp-done h3{margin:0;font-size:clamp(30px,3vw,48px);font-weight:650;line-height:1.05;letter-spacing:-.05em}
 .sp-done p{margin:14px 0 0;color:var(--body);font-size:clamp(17px,1.4vw,22px);line-height:1.42}
@@ -71,6 +78,7 @@
 <a href="/download">Download</a>
 <a href="/docs">Wiki</a>
 <a href="/docs/crew">Crew</a>
+<a href="/about">About</a>
 <a href="/sponsors" aria-current="page">Sponsors</a>
 <a href="https://github.com/mohameodo/vouy" target="_blank" rel="noopener noreferrer">GitHub</a>
 </nav>
@@ -89,14 +97,15 @@
 <div>
 <h2>Tell us about you.</h2>
 <p>Say who you are and what you have in mind. We read every message.</p>
+<p class="sp-more">Or email <a href="mailto:contact@vo.uy">contact@vo.uy</a>. See <a href="/about">who makes Vouy</a>.</p>
 </div>
 <form class="sp-form" action="/api/sponsor" method="post" novalidate>
-<label for="sp-name">Your name<input id="sp-name" name="name" autocomplete="name" maxlength="100" required aria-describedby="e-name"><em id="e-name"></em></label>
-<label for="sp-email">Email<input id="sp-email" name="email" type="email" autocomplete="email" maxlength="200" required aria-describedby="e-email"><em id="e-email"></em></label>
-<label class="full" for="sp-site"><span>Company or website <i>optional</i></span><input id="sp-site" name="site" autocomplete="organization" maxlength="200"></label>
-<label class="full" for="sp-message">Message<textarea id="sp-message" name="message" maxlength="3000" required aria-describedby="e-message"></textarea><em id="e-message"></em></label>
+<div class="sp-tile"><label for="sp-name">Your name</label><input id="sp-name" name="name" autocomplete="name" maxlength="100" required aria-describedby="e-name"><em id="e-name"></em></div>
+<div class="sp-tile"><label for="sp-email">Email</label><input id="sp-email" name="email" type="email" autocomplete="email" maxlength="200" required aria-describedby="e-email"><em id="e-email"></em></div>
+<div class="sp-tile full"><label for="sp-site">Company or website (optional)</label><input id="sp-site" name="site" autocomplete="organization" maxlength="200"></div>
+<div class="sp-tile full"><label for="sp-message">Message</label><textarea id="sp-message" name="message" maxlength="3000" required aria-describedby="e-message"></textarea><em id="e-message"></em>
+<div class="sp-end"><p>We save what you send so we can reply. See <a href="/privacy">Privacy</a>.</p><button class="sp-send" type="submit">Send<svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M11.885 9.853H2.848V8.147H11.885L7.783 4.045L9 2.848L15.152 9L9 15.152L7.783 13.954L11.885 9.853Z" fill="currentColor"></path></svg></button></div></div>
 <label class="trap" aria-hidden="true">Leave this empty<input name="fax" tabindex="-1" autocomplete="off"></label>
-<div class="full sp-end"><button class="btn dark" type="submit"><span class="btn-l">Send</span><span class="btn-a"><svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M11.885 9.853H2.848V8.147H11.885L7.783 4.045L9 2.848L15.152 9L9 15.152L7.783 13.954L11.885 9.853Z" fill="currentColor"></path></svg></span></button><p>We save what you send so we can reply. See <a href="/privacy">Privacy</a>.</p></div>
 <em class="full" role="alert" id="e-form"></em>
 </form>
 <div class="sp-done" tabindex="-1" hidden><h3>Got it. Thank you.</h3><p>Your message is in. We will reply by email.</p></div>
@@ -117,7 +126,7 @@
 <div class="foot-wrap">
 <div class="foot-grid">
 <div>
-<h3>Vouy</h3><a href="/">Home</a><a href="/download">Download</a><a href="/docs">Wiki</a><a href="/sponsors" aria-current="page">Sponsors</a>
+<h3>Vouy</h3><a href="/">Home</a><a href="/download">Download</a><a href="/docs">Wiki</a><a href="/about">About</a><a href="/sponsors" aria-current="page">Sponsors</a><a href="mailto:contact@vo.uy">contact@vo.uy</a>
 </div>
 <div>
 <h3>Explore</h3><a href="/docs/models">Models</a><a href="/docs/crew">Crew</a><a href="/docs/glide">Glide</a>
@@ -183,6 +192,12 @@ for (const name of Object.keys(rules)) {
   form.elements[name].addEventListener("blur", (event) => event.target.value && check(name));
   form.elements[name].addEventListener("input", (event) => event.target.getAttribute("aria-invalid") === "true" && check(name));
 }
+// A click anywhere on a tile lands in its field.
+form.addEventListener("mousedown", (event) => {
+  if (event.target.closest("input,textarea,button,a,label")) return;
+  const field = event.target.closest(".sp-tile")?.querySelector("input,textarea");
+  if (field) event.preventDefault(), field.focus();
+});
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const wrong = Object.keys(rules).filter((name) => !check(name));

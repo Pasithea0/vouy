@@ -1,7 +1,8 @@
 import { cp } from "node:fs/promises";
 import { join } from "node:path";
 import { Glob } from "bun";
-import { addSponsorsToMenu } from "./menu";
+import { patchCompany } from "./company";
+import { addPagesToMenu } from "./menu";
 
 const here = import.meta.dir;
 const out = join(here, "../../wiki/out");
@@ -42,12 +43,13 @@ function patchFlight(text: string, q: string): string {
 let changed = 0;
 let linked = 0;
 for await (const name of new Glob("**/*.{html,txt}").scan(out)) {
-  if (name === "sponsors.html") continue;
+  if (name === "sponsors.html" || name === "about.html") continue;
   const file = Bun.file(join(out, name));
   const before = await file.text();
-  const after = name.endsWith(".html") ? patchFlight(patchMarkup(before), '\\"') : patchFlight(before, '"');
+  const linkedPage = name.endsWith(".html") ? patchFlight(patchMarkup(before), '\\"') : patchFlight(before, '"');
+  const after = patchCompany(name, linkedPage);
   if (after.includes("foot-grid")) {
-    if (!after.includes("/sponsors")) throw new Error(`No footer link added to ${name}`);
+    if (!after.includes("/sponsors") || !after.includes("/about")) throw new Error(`No footer link added to ${name}`);
     linked++;
   }
   if (after === before) continue;
@@ -64,12 +66,15 @@ for await (const name of new Glob("_next/static/css/*.css").scan(out)) {
 
 const sitemap = Bun.file(join(out, "sitemap.xml"));
 const map = await sitemap.text();
-if (!map.includes("https://vo.uy/sponsors")) {
-  await Bun.write(sitemap, map.replace("</urlset>", "<url>\n<loc>https://vo.uy/sponsors</loc>\n</url>\n</urlset>"));
+const missing = ["about", "sponsors"].filter((page) => !map.includes(`https://vo.uy/${page}<`));
+if (missing.length) {
+  await Bun.write(sitemap, map.replace("</urlset>", missing.map((page) => `<url>\n<loc>https://vo.uy/${page}</loc>\n</url>\n`).join("") + "</urlset>"));
 }
 
-await addSponsorsToMenu(out);
+await addPagesToMenu(out);
 await cp(join(here, "sponsors.html"), join(out, "sponsors.html"));
+await cp(join(here, "about.html"), join(out, "about.html"));
+await cp(join(here, "about"), join(out, "about"), { recursive: true });
 await cp(join(here, "sponsors"), join(out, "sponsors"), { recursive: true });
 await cp(join(here, "landing"), join(out, "landing"), { recursive: true });
 console.log(`${linked} files carry the footer link, ${changed} changed`);

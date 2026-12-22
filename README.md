@@ -1,7 +1,7 @@
 <div align="center">
 
 <a href="https://vo.uy">
-  <img src="site/og.png" alt="Vouy: one AI agent for everything you design, build, and ship" width="100%" />
+  <img src="site/og.png" alt="Vouy, an AI desktop agent for building apps, launching sites and getting everyday work done" width="100%" />
 </a>
 
 <br /><br />
@@ -187,6 +187,14 @@ vouy pr --create
 ```
 
 The [complete guide](VOUY_GUIDE.md) covers every feature, tool and command.
+
+---
+
+## About
+
+Vouy is an AI desktop agent for building apps, launching sites and getting everyday work done. It runs on macOS, Windows and Linux.
+
+Woozlit makes and owns Vouy. Read more on the [about page](https://vo.uy/about), or email [contact@vo.uy](mailto:contact@vo.uy). For help with the app, email [support@vo.uy](mailto:support@vo.uy).
 
 ---
 
