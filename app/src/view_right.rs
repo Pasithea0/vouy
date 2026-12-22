@@ -2254,7 +2254,7 @@ impl VouyApp {
                         .child(div().h(px(18.)).flex().items_center().child(if live {
                             spinner(SharedString::from(format!("tkp-{i}")), 12., t.muted).into_any_element()
                         } else if fin {
-                            icon("check", 12., t.faint).into_any_element()
+                            icon("circle", 12., t.faint).into_any_element()
                         } else {
                             icon("circle", 12., t.faint).into_any_element()
                         }))

@@ -172,7 +172,7 @@ pub fn menu_item(id: impl Into<ElementId>, label: impl Into<SharedString>, selec
         .text_size(px(13.))
         .text_color(if selected { t.text } else { t.soft })
         .child(div().flex_1().min_w_0().truncate().child(label.into()))
-        .when(selected, |d| d.child(icon("check", 12., t.text)))
+        .when(selected, |d| d.bg(t.selected))
 }
 
 pub fn menu_title(label: impl Into<SharedString>, cx: &App) -> AnyElement {

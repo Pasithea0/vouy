@@ -14,7 +14,7 @@ mod model_view;
 mod sheet_view;
 mod table;
 mod text_view;
-mod ui;
+pub(crate) mod ui;
 
 use std::path::{Path, PathBuf};
 

@@ -48,7 +48,14 @@ case "$(uname -s)" in
 </dict>
 </plist>
 PLIST
-    codesign --force --deep --sign - "$BUNDLE" >/dev/null 2>&1 || true
+    # Synced folders such as Desktop tag files in a way codesign refuses, so sign a clean copy.
+    CLEAN="$(mktemp -d)/Vouy.app"
+    ditto --norsrc --noextattr --noacl "$BUNDLE" "$CLEAN"
+    codesign --force --deep --sign - "$CLEAN"
+    codesign --verify --deep "$CLEAN"
+    rm -rf "$BUNDLE"
+    ditto "$CLEAN" "$BUNDLE"
+    rm -rf "$(dirname "$CLEAN")"
     echo "Done: $BUNDLE"
     ;;
   Linux)

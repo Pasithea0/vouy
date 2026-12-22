@@ -15,6 +15,7 @@ pub enum Section {
     Appearance,
     Memory,
     Extras,
+    Pet,
     Import,
     Providers,
     Runtime,
@@ -434,7 +435,6 @@ impl VouyApp {
                 .p(px(5.))
                 .rounded(px(16.))
                 .bg(t.menu)
-                .shadow_sm()
                 .occlude()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.menu = None;
@@ -945,7 +945,7 @@ impl VouyApp {
             .items_center()
             .justify_center()
             .hover(|s| s.opacity(0.85))
-            .when(on, |d| d.child(icon("check", size * 0.55, mark)))
+            .when(on, |d| d.child(div().size(px(size * 0.4)).rounded_full().bg(mark)))
     }
 
     pub(crate) fn theme_tile(&self, key: &'static str, label: String, colors: (bool, u32, u32, u32), on: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -991,8 +991,7 @@ impl VouyApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(12.5)).font_weight(if on { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL }).text_color(if on { t.text } else { t.muted }).child(label))
-                    .when(on, |d| d.child(icon("check", 13., t.text))),
+                    .child(div().text_size(px(12.5)).font_weight(if on { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::NORMAL }).text_color(if on { t.text } else { t.muted }).child(label)),
             )
     }
 
@@ -1136,11 +1135,11 @@ impl VouyApp {
         }
         let presets_grid = div()
             .py(px(10.))
-            .flex()
-            .flex_wrap()
+            .grid()
+            .grid_cols(4)
             .gap(px(8.))
             .children(crate::theme::PRESETS.iter().map(|p| {
-                self.theme_tile(p.key, tr(p.label), (p.dark, p.bg, p.text, p.accent), current == p.key, cx)
+                self.theme_tile(p.key, tr(p.label), (p.dark, p.bg, p.text, p.accent), current == p.key, cx).w_full()
             }));
         out.push(self.group(
             "Theme",
@@ -2719,6 +2718,7 @@ impl VouyApp {
             Section::Appearance => self.page_appearance(cx),
             Section::Memory => self.page_memory(cx),
             Section::Extras => self.page_extras(cx),
+            Section::Pet => self.page_pet(cx),
             Section::Import => self.page_import(cx),
             Section::Providers => self.page_providers(cx),
             Section::Runtime => self.page_runtime(cx),

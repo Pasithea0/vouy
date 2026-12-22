@@ -28,7 +28,7 @@ pub struct WorktreeUi {
     pub picked: bool,
     /// The last look at a project folder: its path and what git said.
     pub probe: Option<(String, Probe)>,
-    creating: usize,
+    pub(crate) creating: usize,
     notes: HashMap<String, Note>,
     checks: HashMap<String, Check>,
 }
@@ -177,7 +177,7 @@ impl VouyApp {
     }
 
     /// Sends to `id` without disturbing what is in the composer. With `stay`, the current view stays too.
-    fn send_as(&mut self, id: &str, text: String, attachments: Vec<String>, tags: Vec<String>, stay: bool, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn send_as(&mut self, id: &str, text: String, attachments: Vec<String>, tags: Vec<String>, stay: bool, cx: &mut Context<Self>) -> bool {
         let count = |app: &Self| app.sessions.get(id).map(|s| s.items.len() + s.queue.len()).unwrap_or(0);
         let before = count(self);
         let kept_text = self.input.read(cx).text().to_string();
@@ -615,7 +615,6 @@ impl VouyApp {
             .p(px(5.))
             .rounded(px(14.))
             .bg(t.menu)
-            .shadow_lg()
             .occlude()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {

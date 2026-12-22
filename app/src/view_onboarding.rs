@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use gpui::{Animation, AnimationExt, AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div, prelude::*, px, rgb, Focusable};
+use gpui::{Animation, AnimationExt, AnyElement, Context, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, Window, div, prelude::*, px, Focusable};
 
 use crate::app::VouyApp;
 use crate::config::{self, Provider};
@@ -13,7 +13,16 @@ const CONNECT: usize = 1;
 const LOOK: usize = 2;
 const PROFILE: usize = 3;
 const LAST: usize = 4;
-const SETUP: [(usize, &str, &str); 3] = [(CONNECT, "plug", "Connect"), (LOOK, "s-appearance", "Appearance"), (PROFILE, "user", "You")];
+/// Where characters stand, as a share of the window's height, and where their
+/// feet and their hair are inside a frame.
+const GROUND: f32 = 0.83;
+const FEET: f32 = 0.85;
+const ROLES: [(&str, &str, &str); 4] = [
+    ("developer", "Software developer", "Code, bugs, builds"),
+    ("designer", "Product designer", "Screens and motion"),
+    ("founder", "Founder or indie maker", "Idea to launch"),
+    ("researcher", "Student or researcher", "Sources and answers"),
+];
 
 enum How {
     Cli(&'static str),
@@ -41,15 +50,40 @@ fn rise<E: Styled + IntoElement + 'static>(id: impl Into<SharedString>, el: E, d
     })
 }
 
-/// A provider's logo on its own brand colour.
-pub(crate) fn logo_tile(name: &str, model: &str, size: f32, t: &Theme) -> gpui::Div {
-    let glyph = crate::brand::provider_icon(name, model);
-    let (bg, ink) = match glyph.and_then(crate::brand::color) {
-        Some(c) => (rgb(c).into(), gpui::white()),
-        None => (t.text, t.canvas),
-    };
-    let path = glyph.map(crate::brand::icon_path).unwrap_or_else(|| "cube".into());
-    div().size(px(size)).flex().flex_none().items_center().justify_center().rounded(px(size * 0.29)).bg(bg).child(icon(&path, size * 0.54, ink))
+/// A provider's logo on its own: one ink, no tile behind it.
+fn logo(name: &str, model: &str, size: f32, ink: Hsla) -> gpui::Svg {
+    let path = crate::brand::provider_icon(name, model).map(crate::brand::icon_path).unwrap_or_else(|| "cube".into());
+    icon(&path, size, ink)
+}
+
+/// Rough width of a headline in letters. Chinese, Japanese and Korean ones are twice as wide.
+fn width(s: &str) -> f32 {
+    s.chars().map(|c| if c as u32 > 0x2e80 { 1.8 } else { 1. }).sum()
+}
+
+/// Splits a headline where its two lines come out most even.
+fn two_lines(s: &str) -> Vec<String> {
+    let cut = s.match_indices(' ').map(|(i, _)| i).min_by_key(|i| width(&s[..*i]).max(width(&s[i + 1..])) as u32);
+    match cut {
+        Some(i) => vec![s[..i].to_string(), s[i + 1..].to_string()],
+        None => vec![s.to_string()],
+    }
+}
+
+/// Fades a full-window layer in without moving what is placed inside it.
+fn layer(id: String, inner: gpui::Div, delay: f32) -> gpui::Div {
+    div().absolute().inset_0().child(rise(id, div().size_full().child(inner), delay))
+}
+
+/// Text that sits straight on the landscape.
+fn ink(t: &Theme) -> Hsla {
+    if t.is_dark() { gpui::white() } else { t.text }
+}
+
+/// A character standing on the ground, centred on `x`.
+fn standing(key: impl Into<SharedString>, clip: impl Into<SharedString>, x: f32, ground: f32, size: f32, still: bool) -> gpui::Div {
+    let s = sprite(key, clip, size);
+    div().absolute().left(px(x - size / 2.)).top(px(ground - size * FEET)).child(if still { s.still() } else { s })
 }
 
 fn wide_button(id: &'static str, glyph: &str, label: String, primary: bool, cx: &gpui::App) -> gpui::Stateful<gpui::Div> {
@@ -93,30 +127,21 @@ impl VouyApp {
         cx.notify();
     }
 
-    fn stepper(&self, step: usize, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
-        let mut row = div().flex().items_center().gap(px(4.));
-        for (n, glyph, label) in SETUP {
-            let on = n == step;
-            let done = n < step;
-            row = row.child(
+    fn progress(&self, step: usize, cx: &mut Context<Self>) -> AnyElement {
+        let on = ink(Theme::get(cx));
+        div()
+            .flex()
+            .items_center()
+            .children([CONNECT, LOOK, PROFILE].map(|n| {
                 div()
                     .id(("ob-rail", n))
-                    .h(px(34.))
-                    .px(px(if on { 13. } else { 10. }))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .rounded_full()
+                    .px(px(3.))
+                    .py(px(12.))
                     .cursor_pointer()
-                    .when(on, |d| d.bg(t.accent))
-                    .when(!on, |d| d.hover(|s| s.bg(t.hover)))
-                    .child(icon(if done { "check" } else { glyph }, 16., if on { t.on_accent } else { t.muted }))
-                    .when(on, |d| d.child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.on_accent).child(tr(label))))
-                    .on_click(cx.listener(move |this, _, _, cx| this.onboarding_step(n, cx))),
-            );
-        }
-        row.into_any_element()
+                    .child(div().w(px(if n == step { 44. } else { 22. })).h(px(5.)).rounded_full().bg(on.opacity(if n <= step { 1. } else { 0.28 })))
+                    .on_click(cx.listener(move |this, _, _, cx| this.onboarding_step(n, cx)))
+            }))
+            .into_any_element()
     }
 
     fn connect_choices(&self) -> Vec<Choice> {
@@ -171,9 +196,10 @@ impl VouyApp {
         }
     }
 
-    fn connect_step(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn connect_step(&self, columns: u16, roomy: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
-        let mut grid = div().w_full().grid().grid_cols(2).gap(px(8.));
+        let on = ink(&t);
+        let mut grid = div().w_full().grid().grid_cols(columns).gap(px(4.));
         let mut editor = None;
         for c in self.connect_choices() {
             let busy = self.prefs.signing_in.as_deref() == Some(c.name.as_str());
@@ -194,29 +220,27 @@ impl VouyApp {
                 div()
                     .id(SharedString::from(format!("ob-p-{}", c.name)))
                     .min_w_0()
-                    .h(px(68.))
-                    .px(px(12.))
+                    .h(px(if roomy { 88. } else { 70. }))
+                    .px(px(14.))
                     .flex()
                     .items_center()
-                    .gap(px(12.))
-                    .rounded(px(18.))
-                    .bg(if connected || editing { t.selected } else { t.hover })
+                    .gap(px(14.))
+                    .rounded(px(20.))
+                    .when(connected || editing, |d| d.bg(on.opacity(0.16)))
                     .when(!connected && !busy && !editing, |d| {
-                        d.cursor_pointer().hover(|s| s.bg(t.selected)).on_click(cx.listener(move |this, _, window, cx| this.connect_choice(&how, window, cx)))
+                        d.cursor_pointer().hover(|s| s.bg(on.opacity(0.10))).on_click(cx.listener(move |this, _, window, cx| this.connect_choice(&how, window, cx)))
                     })
-                    .child(logo_tile(&c.name, &c.model, 42., &t))
+                    .child(if busy { spinner("ob-busy", 30., on) .into_any_element() } else { logo(&c.name, &c.model, if roomy { 38. } else { 32. }, on).into_any_element() })
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
-                            .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(c.label))
-                            .child(div().truncate().text_size(px(12.)).text_color(t.muted).child(action)),
-                    )
-                    .when(busy, |d| d.child(spinner("ob-busy", 15., t.soft)))
-                    .when(connected, |d| d.child(icon("check-circle", 18., t.text))),
+                            .gap(px(1.))
+                            .child(div().truncate().text_size(px(if roomy { 16.5 } else { 15. })).font_weight(FontWeight::SEMIBOLD).text_color(on).child(c.label))
+                            .child(div().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(on.opacity(0.74)).child(action)),
+                    ),
             );
         }
         let note = self.prefs.status.clone().or_else(|| self.engine_error.clone().map(|e| (false, e)));
@@ -225,16 +249,20 @@ impl VouyApp {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .children(note.map(|(ok, msg)| div().flex().items_center().gap(px(8.)).text_size(px(13.)).line_height(px(19.)).text_color(if ok { t.muted } else { t.danger }).child(icon(if ok { "info" } else { "alert" }, 15., if ok { t.muted } else { t.danger })).child(div().flex_1().min_w_0().child(tr(&msg)))))
+            .children(note.map(|(ok, msg)| {
+                div().px(px(14.)).py(px(10.)).flex().items_center().gap(px(9.)).rounded(px(16.)).bg(t.menu).text_size(px(13.5)).line_height(px(19.)).text_color(if ok { t.text } else { t.danger })
+                    .child(icon(if ok { "info" } else { "alert" }, 16., if ok { t.soft } else { t.danger }))
+                    .child(div().flex_1().min_w_0().child(tr(&msg)))
+            }))
             .children(editor.map(|label| {
                 div()
-                    .p(px(12.))
+                    .p(px(14.))
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .rounded(px(18.))
-                    .bg(t.selected)
-                    .child(div().flex().items_center().gap(px(8.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(icon("key", 15., t.soft)).child(crate::tf!("API key for {name}", name = label)))
+                    .rounded(px(22.))
+                    .bg(t.menu)
+                    .child(div().px(px(2.)).text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(crate::tf!("API key for {name}", name = label)))
                     .child(
                         div()
                             .flex()
@@ -249,104 +277,132 @@ impl VouyApp {
                             }))),
                     )
             }))
-            .child(grid)
+            .child(div().mx(px(-14.)).child(grid))
             .into_any_element()
     }
 
-    fn look_step(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Picking a theme repaints the whole window.
+    fn look_step(&self, columns: u16, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
+        let on = ink(&t);
         let current = Theme::pref();
-        let system = current == "system";
-        let mut themes = div().w_full().flex().flex_wrap().gap(px(8.));
-        for p in crate::theme::PRESETS.iter() {
-            themes = themes.child(self.theme_tile(p.key, tr(p.label), (p.dark, p.bg, p.text, p.accent), current == p.key, cx).flex_grow(1.));
-        }
-        themes = themes.child(
+        // A tiny copy of the app: sidebar, two lines of text and the composer.
+        let view = |bg: u32, text: u32, accent: u32| {
+            let line = |w: f32, a: f32| div().w(gpui::relative(w)).h(px(5.)).rounded_full().bg(Hsla::from(gpui::rgb(text)).opacity(a));
             div()
-                .id("ob-th-system")
-                .w(px(128.))
-                .flex_grow(1.)
-                .min_h(px(84.))
+                .flex_1()
+                .h_full()
+                .bg(gpui::rgb(bg))
+                .p(px(12.))
                 .flex()
                 .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(8.))
-                .rounded(px(16.))
+                .gap(px(6.))
+                .child(line(0.55, 0.9))
+                .child(line(0.36, 0.45))
+                .child(div().flex_1())
+                .child(div().w_full().h(px(16.)).pr(px(4.)).flex().items_center().justify_end().rounded_full().bg(Hsla::from(gpui::rgb(text)).opacity(0.10)).child(div().size(px(9.)).rounded_full().bg(gpui::rgb(accent))))
+        };
+        let card = |key: &'static str, label: String, view: gpui::Div| {
+            let picked = current == key;
+            div()
+                .id(SharedString::from(format!("ob-th-{key}")))
+                .min_w_0()
+                .p(px(4.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .rounded(px(20.))
                 .cursor_pointer()
-                .bg(if system { t.selected } else { t.hover })
-                .hover(|s| s.bg(t.selected))
-                .child(icon(if system { "check" } else { "laptop" }, 20., t.soft))
-                .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.soft).child(tr("System")))
-                .on_click(cx.listener(|_, _, _, cx| Theme::apply("system", cx))),
-        );
-        let active = config::language().unwrap_or_else(|| i18n::code().into());
-        let mut langs = div().w_full().flex().flex_wrap().gap(px(6.));
-        for (code, name) in i18n::LANGS.iter() {
-            let code: &'static str = code;
-            let on = active == code;
-            langs = langs.child(
-                div()
-                    .id(SharedString::from(format!("ob-l-{code}")))
-                    .h(px(30.))
-                    .px(px(12.))
-                    .flex()
-                    .items_center()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(if on { t.accent } else { t.hover })
-                    .text_color(if on { t.on_accent } else { t.soft })
-                    .when(!on, |d| d.hover(|s| s.bg(t.selected)))
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(name.to_string())
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_language(Some(code), cx))),
-            );
+                .when(picked, |d| d.bg(on.opacity(0.22)))
+                .when(!picked, |d| d.hover(|s| s.bg(on.opacity(0.12))))
+                .child(view.rounded(px(16.)).h(px(74.)).flex_none().w_full())
+                .child(div().pb(px(4.)).text_center().truncate().text_size(px(13.)).font_weight(if picked { FontWeight::BOLD } else { FontWeight::MEDIUM }).text_color(on.opacity(if picked { 1. } else { 0.82 })).child(label))
+                .on_click(cx.listener(move |_, _, _, cx| Theme::apply(key, cx)))
+        };
+        let mut themes = div().w_full().grid().grid_cols(columns).gap(px(4.));
+        for p in crate::theme::PRESETS.iter() {
+            themes = themes.child(card(p.key, tr(p.label), view(p.bg, p.text, p.accent)));
         }
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(themes)
-            .child(div().pt(px(12.)).flex().items_center().gap(px(8.)).text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(icon("globe", 16., t.soft)).child(tr("Language")))
-            .child(langs)
-            .into_any_element()
+        let pair = div().flex().gap(px(3.)).child(view(0xffffff, 0x111111, 0x111111).rounded_l(px(16.))).child(view(0x111111, 0xf2f2f2, 0xf2f2f2).rounded_r(px(16.)));
+        themes = themes.child(card("system", tr("System"), pair));
+
+        let active = config::language().unwrap_or_else(|| i18n::code().into());
+        let name = i18n::LANGS.iter().find(|(c, _)| *c == active).map_or("English", |(_, n)| *n);
+        let open = self.setup_langs;
+        let chip = |id: String, label: String, picked: bool| {
+            div()
+                .id(SharedString::from(id))
+                .h(px(34.))
+                .px(px(14.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(on.opacity(if picked { 0.24 } else { 0.10 }))
+                .hover(|s| s.bg(on.opacity(0.20)))
+                .text_size(px(13.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(on)
+                .child(label)
+        };
+        let mut langs = div().w_full().flex().flex_wrap().gap(px(6.)).child(
+            chip("ob-lang".into(), format!("{}: {name}", tr("Language")), false)
+                .child(icon(if open { "chevron-left" } else { "chevron-right" }, 12., on))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.setup_langs = !this.setup_langs;
+                    cx.notify();
+                })),
+        );
+        if open {
+            for (code, label) in i18n::LANGS.iter() {
+                let code: &'static str = code;
+                langs = langs.child(chip(format!("ob-l-{code}"), label.to_string(), active == code).on_click(cx.listener(move |this, _, _, cx| {
+                    this.setup_langs = false;
+                    this.set_language(Some(code), cx);
+                })));
+            }
+        }
+        div().w_full().flex().flex_col().gap(px(14.)).child(div().mx(px(-6.)).child(themes)).child(langs).into_any_element()
     }
 
-    fn profile_step(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
+    /// The four characters stand in a row. Click one to be it.
+    fn role_row(&self, w: f32, h: f32, cx: &mut Context<Self>) -> AnyElement {
+        let on = ink(Theme::get(cx));
         let role = saved_role();
-        let mut grid = div().w_full().grid().grid_cols(2).gap(px(8.));
-        for (key, glyph, title, sub) in [
-            ("developer", "code", "Software developer", "Code, bugs, builds"),
-            ("designer", "s-appearance", "Product designer", "Screens and motion"),
-            ("founder", "task-run", "Founder or indie maker", "Idea to launch"),
-            ("researcher", "book", "Student or researcher", "Sources and answers"),
-        ] {
-            let on = role == key;
-            grid = grid.child(
+        let col = (w * 0.94 / 4.).min(330.);
+        let left = (w - col * 4.) / 2.;
+        let ground = h * 0.735;
+        let mut row = div().absolute().inset_0();
+        for (i, (key, title, sub)) in ROLES.into_iter().enumerate() {
+            let picked = role == key;
+            let size = (col * 1.12).min(h * 0.50) * if picked { 1.12 } else { 0.94 };
+            let look = role_look(key);
+            row = row.child(
                 div()
                     .id(SharedString::from(format!("ob-role-{key}")))
-                    .min_w_0()
-                    .px(px(14.))
-                    .pt(px(8.))
-                    .pb(px(14.))
-                    .flex()
-                    .flex_col()
-                    .rounded(px(20.))
+                    .absolute()
+                    .left(px(left + col * i as f32))
+                    .top(px(ground - size * 0.66))
+                    .w(px(col))
+                    .h(px(size * 0.66 + 74.))
                     .cursor_pointer()
-                    .bg(if on { t.selected } else { t.hover })
-                    .hover(|s| s.bg(t.selected))
+                    .child(standing(format!("ob-face-{key}"), format!("{look}-{}", if picked { "work" } else { "idle" }), col / 2., size * 0.66, size, !picked))
                     .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .child(sprite(format!("ob-face-{key}"), format!("{}-idle", role_look(key)), 138.).still().ml(px(-16.)).mt(px(-12.)).mb(px(-10.)))
-                            .child(div().pt(px(8.)).child(icon(if on { "check-circle" } else { glyph }, 18., if on { t.text } else { t.muted }))),
+                        div().absolute().bottom_0().left_0().right_0().flex().justify_center().child(
+                            div()
+                                .max_w_full()
+                                .px(px(16.))
+                                .py(px(8.))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .rounded(px(20.))
+                                .when(picked, |d| d.bg(on))
+                                .child(div().max_w_full().truncate().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).text_color(if picked { Theme::get(cx).canvas.alpha(1.) } else { on }).child(tr(title)))
+                                .child(div().max_w_full().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(if picked { Theme::get(cx).canvas.alpha(0.78) } else { on.opacity(0.76) }).child(tr(sub))),
+                        ),
                     )
-                    .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(tr(title)))
-                    .child(div().truncate().pt(px(2.)).text_size(px(12.5)).text_color(t.muted).child(tr(sub)))
                     .on_click(cx.listener(move |_, _, _, cx| {
                         let _ = crate::db::set_pref("profile_role", serde_json::json!(key));
                         let _ = crate::memory::upsert_role(title);
@@ -354,267 +410,182 @@ impl VouyApp {
                     })),
             );
         }
+        row.into_any_element()
+    }
+
+    fn notify_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let on = ink(Theme::get(cx));
         let notify = config::notifications();
         div()
-            .w_full()
+            .id("ob-notify")
             .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(grid)
+            .items_center()
+            .gap(px(12.))
+            .cursor_pointer()
+            .child(toggle("ob-notify-t", notify, cx))
+            .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(on).child(tr("A quiet ping when a task is done")))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                let _ = config::set_notifications(!notify);
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// A small copy of the app in the picked theme, with Vouy looking over it.
+    fn preview_card(&self, mw: f32, mh: f32, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let bar = |w: f32, c: Hsla| div().w(px(w)).h(px(7.)).rounded_full().bg(c);
+        let nav = |g: &str, w: f32| div().h(px(24.)).flex().items_center().gap(px(8.)).child(icon(g, 14., t.soft)).child(bar(w, t.line_strong));
+        div()
+            .w(px(mw))
+            .h(px(mh))
+            .flex()
+            .rounded(px(20.))
+            .overflow_hidden()
+            .bg(t.canvas.alpha(1.))
             .child(
                 div()
-                    .id("ob-notify")
-                    .h(px(62.))
-                    .px(px(14.))
+                    .w(px(mw * 0.30))
+                    .h_full()
+                    .flex_none()
+                    .rounded_l(px(20.))
+                    .bg(t.sidebar.alpha(1.))
+                    .p(px(14.))
                     .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .rounded(px(18.))
-                    .bg(t.hover)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.selected))
-                    .child(icon("bell", 19., t.soft))
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(div().pb(px(10.)).child(mark(30., t.text)))
+                    .child(nav("compose", mw * 0.10))
+                    .child(nav("search", mw * 0.08))
+                    .child(nav("tides", mw * 0.09))
+                    .child(nav("crew", mw * 0.07)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .p(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.))
+                    .child(div().flex().justify_end().child(div().px(px(12.)).py(px(8.)).rounded(px(14.)).bg(t.bubble).text_size(px(12.)).text_color(t.text).child(tr("Make the button feel alive"))))
+                    .child(div().pt(px(4.)).flex().items_center().gap(px(8.)).child(icon("file-edit", 14., t.muted)).child(bar(mw * 0.22, t.line_strong)))
+                    .child(div().flex().items_center().gap(px(8.)).child(icon("terminal", 14., t.muted)).child(bar(mw * 0.30, t.line_strong)))
+                    .child(bar(mw * 0.52, t.selected))
+                    .child(div().flex_1())
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(tr("Notify me")))
-                            .child(div().truncate().text_size(px(12.5)).text_color(t.muted).child(tr("A quiet ping when a task is done"))),
-                    )
-                    .child(toggle("ob-notify-t", notify, cx))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        let _ = config::set_notifications(!notify);
-                        cx.notify();
-                    })),
+                            .h(px(44.))
+                            .pl(px(14.))
+                            .pr(px(8.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(16.))
+                            .bg(t.composer)
+                            .child(bar(70., t.line_strong))
+                            .child(div().size(px(28.)).flex().items_center().justify_center().rounded_full().bg(t.accent).child(icon("arrow-up", 14., t.on_accent))),
+                    ),
             )
             .into_any_element()
     }
 
-    /// The scene beside the form. It reacts to what is being set up.
-    fn setup_stage(&self, step: usize, w: f32, h: f32, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
-        let clock = if self.pixel_active { self.wave_clock.elapsed().as_secs_f32() } else { 0. };
-        let stage = div().relative().w(px(w)).h_full().flex_none();
-        match step {
-            CONNECT => {
-                let mut choices = self.connect_choices();
-                let connected = choices.iter().any(|c| c.connected);
-                choices.sort_by_key(|c| !c.connected);
-                choices.truncate(9);
-                let size = (w * 0.86).min(h * 0.56);
-                let (cx0, cy0) = (w / 2., h * 0.58);
-                let n = choices.len().max(2) as f32;
-                let (rx, ry) = ((w * 0.42).min(size * 0.72), (h * 0.40).min(size * 0.74));
-                let body = if connected { sprite("ob-buddy", "vouy-happy", size).once_then("vouy-idle") } else { sprite("ob-buddy", "vouy-idle", size) };
-                stage
-                    .child(div().absolute().left(px(cx0 - size / 2.)).top(px(cy0 - size / 2.)).child(body))
-                    .children(choices.into_iter().enumerate().map(|(i, c)| {
-                        let a = std::f32::consts::PI * (1.06 + 0.88 * i as f32 / (n - 1.));
-                        let bob = (clock * 1.3 + i as f32 * 1.7).sin() * 5.;
-                        let s = if c.connected { 62. } else { 52. };
-                        div()
-                            .absolute()
-                            .left(px(cx0 + a.cos() * rx - s / 2.))
-                            .top(px(cy0 + a.sin() * ry + bob - s / 2.))
-                            .child(logo_tile(&c.name, &c.model, s, &t).shadow_lg())
-                    }))
-                    .into_any_element()
-            }
-            LOOK => {
-                let (mw, mh) = ((w * 0.84).min(520.), (h * 0.52).min(380.));
-                let buddy = mh * 0.62;
-                let bar = |w: f32, c: gpui::Hsla| div().w(px(w)).h(px(7.)).rounded_full().bg(c);
-                let nav = |g: &str, w: f32| div().h(px(24.)).flex().items_center().gap(px(8.)).child(icon(g, 14., t.soft)).child(bar(w, t.line_strong));
-                stage
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .relative()
-                            .mt(px(buddy * 0.42))
-                            .w(px(mw))
-                            .h(px(mh))
-                            .child(div().absolute().top(px(-buddy * 0.76)).right(px(18.)).child(sprite("ob-buddy", "vouy-idle", buddy)))
-                            .child(
-                                div()
-                                    .relative()
-                                    .size_full()
-                                    .flex()
-                                    .rounded(px(20.))
-                                    .bg(t.canvas)
-                                    .border_1()
-                                    .border_color(t.line_strong)
-                                    .shadow_xl()
-                                    .child(
-                                        div()
-                                            .w(px(mw * 0.30))
-                                            .h_full()
-                                            .flex_none()
-                                            .rounded_l(px(20.))
-                                            .bg(t.sidebar)
-                                            .p(px(14.))
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(5.))
-                                            .child(div().pb(px(10.)).child(mark(30., t.text)))
-                                            .child(nav("compose", 48.))
-                                            .child(nav("search", 38.))
-                                            .child(nav("tides", 44.))
-                                            .child(nav("crew", 34.)),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .p(px(16.))
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(9.))
-                                            .child(div().flex().justify_end().child(div().px(px(12.)).py(px(8.)).rounded(px(14.)).bg(t.bubble).text_size(px(12.)).text_color(t.text).child(tr("Make the button feel alive"))))
-                                            .child(div().pt(px(4.)).flex().items_center().gap(px(8.)).child(icon("file-edit", 14., t.muted)).child(bar(mw * 0.22, t.line_strong)))
-                                            .child(div().flex().items_center().gap(px(8.)).child(icon("terminal", 14., t.muted)).child(bar(mw * 0.30, t.line_strong)))
-                                            .child(bar(mw * 0.52, t.selected))
-                                            .child(bar(mw * 0.44, t.selected))
-                                            .child(div().flex_1())
-                                            .child(
-                                                div()
-                                                    .h(px(44.))
-                                                    .pl(px(14.))
-                                                    .pr(px(8.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .rounded(px(16.))
-                                                    .bg(t.composer)
-                                                    .child(bar(70., t.line_strong))
-                                                    .child(div().size(px(28.)).flex().items_center().justify_center().rounded_full().bg(t.accent).child(icon("arrow-up", 14., t.on_accent))),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    .into_any_element()
-            }
-            _ => {
-                let role = saved_role();
-                let look = role_look(&role);
-                let clip = if look.is_empty() { "vouy-idle".to_string() } else { format!("{look}-work") };
-                let size = (w * 0.74).min(h * 0.48);
-                let asks: [(&str, &str); 3] = match role.as_str() {
-                    "designer" => [("sliders", "Tighten the spacing on this page"), ("play", "Add a soft hover to the cards"), ("phone", "Check it on a small screen")],
-                    "founder" => [("home", "Build a landing page for my idea"), ("usage", "Add sign-ups and a dashboard"), ("globe", "Get it ready to launch")],
-                    "researcher" => [("book", "Summarize these papers"), ("list", "Compare the three methods"), ("usage", "Chart the results")],
-                    _ => [("alert", "Find why this test fails"), ("code", "Clean up the auth module"), ("branch", "Review my branch")],
-                };
-                stage
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .child(sprite("ob-role", clip, size))
-                    .child(div().flex().flex_col().gap(px(8.)).items_center().children(asks.into_iter().enumerate().map(|(i, (g, text))| {
-                        div()
-                            .ml(px([-36., 34., -10.][i]))
-                            .h(px(42.))
-                            .px(px(16.))
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .rounded(px(21.))
-                            .bg(t.menu)
-                            .shadow_lg()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text)
-                            .child(icon(g, 16., t.soft))
-                            .child(tr(text))
-                    })))
-                    .into_any_element()
-            }
-        }
-    }
-
     fn setup_page(&mut self, step: usize, w: f32, h: f32, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
+        let on = ink(Theme::get(cx));
         let (title, hint) = match step {
             CONNECT => (tr("Pick your model"), tr("Use an account you already have. You can add more later.")),
             LOOK => (tr("Make it look right"), tr("Click a theme to try it on.")),
             _ => (tr("What do you make?"), tr("Saved only on this computer.")),
         };
-        let content = match step {
-            CONNECT => self.connect_step(cx),
-            LOOK => self.look_step(cx),
-            _ => self.profile_step(cx),
-        };
-        let skip = step == CONNECT && !self.prefs.providers.iter().any(|p| p.connected);
+        let connected = self.prefs.providers.iter().any(|p| p.connected);
+        let skip = step == CONNECT && !connected;
         let next = if skip { tr("Skip for now") } else { tr("Continue") };
         let staged = w >= 1000.;
-        let sheet = if staged { (w * 0.5).clamp(540., 640.) } else { w - 20. };
+        let edge = (w * 0.055).clamp(32., 90.);
+        let form = if staged { w * 0.56 - edge } else { w - edge * 2. };
+        let content = match step {
+            CONNECT => Some(self.connect_step(if form > 560. { 3 } else { 2 }, h > 700., cx)),
+            LOOK => Some(self.look_step(4, cx)),
+            _ => None,
+        };
+        let size = (w * 0.046).clamp(36., 62.);
+        let ground = h * GROUND;
+        let (sx, sw) = (w * 0.79, w * 0.38);
+        let stage = match step {
+            CONNECT if staged => {
+                let s = (sw * 1.12).min(h * 0.68);
+                Some(standing("ob-buddy", if connected { "vouy-happy" } else { "vouy-idle" }, sx, ground, s, false).into_any_element())
+            }
+            LOOK if staged => {
+                let (mw, mh) = (sw * 0.92, (h * 0.40).min(sw * 0.72));
+                let s = mh * 0.86;
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(standing("ob-buddy", "vouy-idle", sx, ground - mh + s * 0.14, s, false))
+                        .child(div().absolute().left(px(sx - mw / 2.)).top(px(ground - mh)).child(self.preview_card(mw, mh, cx)))
+                        .into_any_element(),
+                )
+            }
+            PROFILE => Some(self.role_row(w, h, cx)),
+            _ => None,
+        };
         let backdrop = self.render_dither_backdrop(w, h, (px(0.), px(0.)), cx);
+        let page = Theme::get(cx).canvas.alpha(1.);
         div()
             .relative()
             .size_full()
-            .bg(t.canvas)
+            .bg(page)
             .child(backdrop)
+            // Calms the letters where the text sits.
+            .child(div().absolute().left_0().top_0().bottom_0().w(px(if staged { w * 0.72 } else { w })).bg(gpui::linear_gradient(90., gpui::linear_color_stop(page.opacity(0.74), if staged { 0.45 } else { 0.8 }), gpui::linear_color_stop(page.opacity(if staged { 0. } else { 0.6 }), 1.))))
+            .children(stage.map(|s| layer(format!("ob-st-{step}"), div().absolute().inset_0().child(s), 0.05)))
             .child(
                 div()
-                    .relative()
-                    .size_full()
+                    .absolute()
+                    .top(px(60.))
+                    .left(px(edge))
+                    .w(px(form))
+                    .when(step != PROFILE, |d| d.bottom(px(84.)))
                     .flex()
-                    .child(
+                    .flex_col()
+                    .child(rise(
+                        format!("ob-q-{step}"),
                         div()
-                            .w(px(sheet))
                             .flex_none()
-                            .my(px(10.))
-                            .ml(px(10.))
+                            .pb(px(20.))
                             .flex()
                             .flex_col()
-                            .rounded(px(24.))
-                            .bg(if t.is_dark() { t.composer } else { t.canvas })
-                            .shadow_xl()
-                            .child(div().flex_none().pt(px(38.)).px(px(28.)).flex().items_center().justify_between().child(mark(46., t.text)).child(self.stepper(step, cx)))
-                            .child(
-                                div()
-                                    .id(("ob-scroll", step))
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scroll()
-                                    .px(px(28.))
-                                    .pt(px(26.))
-                                    .pb(px(12.))
-                                    .child(rise(
-                                        format!("ob-q-{step}"),
-                                        div()
-                                            .pb(px(18.))
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(5.))
-                                            .child(div().text_size(px(34.)).line_height(px(42.)).child(crate::view_chat::greeting_type(title, t.text)))
-                                            .child(div().text_size(px(14.5)).line_height(px(21.)).text_color(t.muted).child(hint)),
-                                        0.,
-                                    ))
-                                    .child(rise(format!("ob-c-{step}"), div().child(content), 0.04)),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px(px(28.))
-                                    .pt(px(12.))
-                                    .pb(px(20.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(wide_button("ob-back", "arrow-left", String::new(), false, cx).px(px(13.)).gap(px(0.)).on_click(cx.listener(move |this, _, _, cx| this.onboarding_step(step - 1, cx))))
-                                    .child(wide_button("ob-next", "arrow-right", next, !skip, cx).on_click(cx.listener(move |this, _, _, cx| this.onboarding_step(step + 1, cx)))),
-                            ),
-                    )
-                    .when(staged, |d| d.child(self.setup_stage(step, w - sheet - 10., h, cx))),
+                            .gap(px(4.))
+                            .child(div().text_size(px(size)).line_height(px(size * 1.16)).child(crate::view_chat::greeting_type(title, on)))
+                            .child(div().text_size(px(16.)).line_height(px(23.)).font_weight(FontWeight::MEDIUM).text_color(on.opacity(0.84)).child(hint))
+                            .when(step == PROFILE, |d| d.child(div().pt(px(14.)).child(self.notify_row(cx)))),
+                        0.,
+                    ))
+                    .children(content.map(|c| {
+                        div().id(("ob-scroll", step)).flex_1().min_h_0().overflow_y_scroll().mx(px(-16.)).px(px(16.)).child(rise(format!("ob-c-{step}"), div().child(c), 0.04))
+                    })),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(edge))
+                    .right(px(edge))
+                    .bottom(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(wide_button("ob-back", "arrow-left", String::new(), false, cx).px(px(13.)).gap(px(0.)).on_click(cx.listener(move |this, _, _, cx| this.onboarding_step(step - 1, cx))))
+                    .child(self.progress(step, cx))
+                    .child(wide_button("ob-next", "arrow-right", next, !skip, cx).on_click(cx.listener(move |this, _, _, cx| this.onboarding_step(step + 1, cx)))),
             )
             .into_any_element()
     }
 
+    /// The first and last page: a poster with the headline behind the characters.
     fn cover_page(&mut self, step: usize, w: f32, h: f32, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
+        let on = ink(Theme::get(cx));
         let done = step == LAST;
         let (title, sub) = if done {
             (tr("Ready to build"), tr("Open a folder and tell Vouy what you want."))
@@ -630,46 +601,76 @@ impl VouyApp {
             wide_button("ob-start", "arrow-right", tr("Set up Vouy"), true, cx).on_click(cx.listener(|this, _, _, cx| this.onboarding_step(CONNECT, cx)))
         };
         let other = button("ob-cover-later", if done { tr("Start building") } else { tr("Set up later") }, false, cx).h(px(42.)).px(px(20.)).text_size(px(14.5)).on_click(cx.listener(|this, _, _, cx| this.finish_onboarding(cx)));
-        let ink = if t.is_dark() { gpui::white() } else { t.text };
-        let buddy = (h * 0.74).min(w * 0.47).clamp(260., 640.);
-        let size = (w * 0.058).clamp(42., 80.);
+
+        // The headline fills the width, on one line at the end and two at the start.
+        let rows = if done { vec![title] } else { two_lines(&title) };
+        let letters = rows.iter().map(|r| width(r)).fold(8., f32::max);
+        let size = (w * 0.88 / (letters * 0.56)).min(w * 0.118).min(h * 0.2).max(36.);
+        let edge = (w * 0.055).clamp(32., 90.);
+        let ground = h * GROUND;
+        let mut cast = div().absolute().inset_0();
+        if done {
+            // The whole crew came along.
+            let s = (w * 0.24).min(h * 0.40);
+            for (i, who) in ["scout", "writer", "tester", "maker", "critic", "keeper"].into_iter().enumerate() {
+                let x = [0.10, 0.90, 0.215, 0.785, 0.33, 0.67][i];
+                cast = cast.child(standing(format!("ob-end-{who}"), format!("{who}-idle"), w * x, ground - h * [0.03, 0.03, 0.015, 0.015, 0., 0.][i], s * [0.88, 0.88, 0.94, 0.94, 1., 1.][i], true));
+            }
+            cast = cast.child(standing("ob-vouy", "vouy-happy", w / 2., ground + h * 0.03, (h * 0.56).min(w * 0.36), false));
+        } else {
+            let s = (h * 0.70).min(w * 0.50);
+            cast = cast.child(div().absolute().left(px((w - s) / 2.)).top(px(h * 0.90 - s * FEET)).child(sprite("ob-vouy", "vouy-wave", s).once_then("vouy-idle")));
+        }
         let backdrop = self.render_dither_backdrop(w, h, (px(0.), px(0.)), cx);
+        let page = Theme::get(cx).canvas.alpha(1.);
         div()
             .relative()
             .size_full()
-            .bg(t.canvas)
+            .bg(page)
             .child(backdrop)
-            .child(
+            .child(layer(
+                format!("ob-t-{step}"),
                 div()
-                    .relative()
-                    .size_full()
-                    .pl(px(w * 0.065))
-                    .pr(px(w * 0.025))
+                    .absolute()
+                    .top(px(h * if done { 0.13 } else { 0.095 }))
+                    .left(px(edge))
+                    .right(px(edge))
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(rise(format!("ob-m-{step}"), div().pb(px(26.)).child(mark(74., ink)), 0.))
-                            .child(rise(format!("ob-t-{step}"), div().max_w(px(size * 7.6)).text_size(px(size)).line_height(px(size * 1.12)).child(crate::view_chat::greeting_type(title, ink)), 0.03))
-                            .child(rise(format!("ob-s-{step}"), div().pt(px(16.)).max_w(px(420.)).text_size(px(17.)).line_height(px(26.)).text_color(ink.opacity(0.86)).child(sub), 0.06))
-                            .child(rise(format!("ob-b-{step}"), div().pt(px(30.)).flex().flex_wrap().gap(px(10.)).child(primary).child(other), 0.1))
-                            .when(!done && h > 600., |d| {
-                                d.child(rise(
-                                    "ob-f",
-                                    div().pt(px(44.)).flex().flex_wrap().gap_x(px(26.)).gap_y(px(12.)).children([("plug", "60 model providers"), ("retry", "Undo any turn"), ("tides", "Works on a schedule")].map(|(g, l)| {
-                                        div().flex().items_center().gap(px(9.)).text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(ink.opacity(0.86)).child(icon(g, 18., ink)).child(tr(l))
-                                    })),
-                                    0.14,
-                                ))
-                            }),
-                    )
-                    .child(div().flex_none().pt(px(h * 0.10)).child(sprite("ob-vouy", if done { "vouy-happy" } else { "vouy-wave" }, buddy).once_then("vouy-idle"))),
-            )
+                    .children(rows.into_iter().map(|r| div().text_center().text_size(px(size)).line_height(px(size * 0.98)).child(crate::view_chat::greeting_type(r, on))))
+                    .when(done, |d| d.child(div().pt(px(12.)).text_center().text_size(px(18.)).line_height(px(26.)).font_weight(FontWeight::MEDIUM).text_color(on.opacity(0.88)).child(sub.clone()))),
+                0.,
+            ))
+            .child(layer(format!("ob-v-{step}"), cast, 0.04))
+            .child(layer(
+                format!("ob-b-{step}"),
+                div()
+                    .absolute()
+                    .left(px(edge))
+                    .right(px(edge))
+                    .bottom(px(if done { 26. } else { h * 0.06 }))
+                    .flex()
+                    .items_end()
+                    .map(|d| if done { d.justify_center() } else { d.justify_between() })
+                    .when(!done, |d| {
+                        d.child(
+                            div()
+                                .w(px(w * 0.21))
+                                .flex()
+                                .flex_col()
+                                .gap(px(9.))
+                                .child(div().text_size(px(17.)).line_height(px(25.)).font_weight(FontWeight::SEMIBOLD).text_color(on).child(sub))
+                                .when(h > 640. && w > 1000., |d| {
+                                    d.child(div().pt(px(6.)).flex().flex_col().gap(px(9.)).children([("plug", "60 model providers"), ("retry", "Undo any turn"), ("tides", "Works on a schedule")].map(|(g, l)| {
+                                        div().flex().items_center().gap(px(10.)).text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(on.opacity(0.88)).child(icon(g, 18., on)).child(tr(l))
+                                    })))
+                                }),
+                        )
+                    })
+                    .child(div().flex().gap(px(10.)).map(|d| if done { d } else { d.flex_col().items_end() }).child(primary).child(other)),
+                0.08,
+            ))
             .into_any_element()
     }
 
@@ -684,5 +685,16 @@ impl VouyApp {
             .font_family("Geist")
             .child(page)
             .child(div().absolute().top_0().left_0().right_0().h(px(44.)).map(crate::ui::window_drag))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::two_lines;
+
+    #[test]
+    fn headline_splits_evenly() {
+        assert_eq!(two_lines("Let’s make something good"), ["Let’s make", "something good"]);
+        assert_eq!(two_lines("一起做点好东西"), ["一起做点好东西"]);
     }
 }

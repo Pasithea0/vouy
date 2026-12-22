@@ -1119,7 +1119,6 @@ impl SheetView {
                 .items_center()
                 .bg(t.menu)
                 .rounded(px(4.))
-                .shadow_md()
                 .occlude()
                 .capture_action(cx.listener(|this, _: &Submit, window, cx| {
                     cx.stop_propagation();

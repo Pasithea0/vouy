@@ -312,6 +312,10 @@ pub const ActiveSessionState = struct {
     session_grants: []types.PermissionGrant = &.{},
     session_rt: session_runtime.SessionRuntime,
     title_task: ?*session_title_generation.Task = null,
+    /// A title request already ran for this session, so no later prompt starts one.
+    title_started: bool = false,
+    /// The client already has the running task's title.
+    title_announced: bool = false,
     /// The session's MCP servers; null when it has none.
     mcp_host: ?*mcp_host.Host = null,
     /// Session-scoped client system prompt, appended after vouy's instructions.

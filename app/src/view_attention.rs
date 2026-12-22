@@ -466,7 +466,7 @@ impl AttentionState {
             .gap(px(10.))
             .pb(px(56.))
             .child(
-                crate::ui::mark(64., t.faint),
+                crate::sprite::sprite("attn-vouy", "vouy-idle", 150.).still(),
             )
             .child(
                 div()
@@ -475,12 +475,7 @@ impl AttentionState {
                     .text_color(t.text)
                     .child(title),
             )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(t.muted)
-                    .child(subtitle),
-            )
+            .when(!subtitle.is_empty(), |d| d.child(div().text_size(px(13.)).text_color(t.muted).child(subtitle)))
             .when_some(input, |d, inp| {
                 d.child(
                     div()
@@ -533,13 +528,9 @@ impl AttentionState {
                 if show_done {
                     tr("No history yet")
                 } else {
-                    tr("Nothing needs your attention")
-                },
-                if show_done {
-                    tr("Completed items will appear here")
-                } else {
                     tr("Enjoy the present :)")
                 },
+                if show_done { tr("Completed items will appear here") } else { String::new() },
                 if show_done {
                     None
                 } else {
@@ -814,7 +805,7 @@ impl AttentionState {
                                             cx.stop_propagation();
                                         }))
                                         .when(done, |d| {
-                                            d.child(crate::ui::icon("check", 10., t.canvas))
+                                            d.child(div().size(px(6.)).rounded(px(2.)).bg(t.canvas))
                                         }),
                                 )
                                 .child(
@@ -927,7 +918,7 @@ impl AttentionState {
                 .justify_center()
                 .gap(px(10.))
                 .pb(px(56.))
-                .child(crate::ui::mark(64., t.faint))
+                .child(crate::sprite::sprite("attn-vouy", "vouy-idle", 150.).still())
                 .child(
                     div()
                         .text_size(px(14.5))
@@ -1631,7 +1622,7 @@ impl AttentionState {
                                     cx.notify();
                                 }))
                                 .when(checked, |d| {
-                                    d.child(crate::ui::icon("check", 9., t.canvas))
+                                    d.child(div().size(px(6.)).rounded(px(2.)).bg(t.canvas))
                                 }),
                         );
 
@@ -1956,11 +1947,12 @@ impl Render for AttentionState {
             .size_full()
             .bg(t.canvas)
             .px(px(36.))
-            .pt(px(32.))
+            .pt(px(48.))
             .pb(px(24.))
             .flex()
             .flex_col()
-            .gap(px(22.))
+            .items_center()
+            .child(div().w_full().max_w(px(if self.tab == AttentionTab::Tables { 1080. } else { 700. })).flex_1().min_h_0().flex().flex_col().gap(px(22.))
             // Calm editorial header with the 2 stacked rounded cards inline for the handled count
             .child(
                 div()
@@ -1969,9 +1961,9 @@ impl Render for AttentionState {
                     .gap(px(6.))
                     .child(
                         div()
-                            .text_size(px(21.))
-                            .line_height(px(28.))
-                            .font_weight(FontWeight::NORMAL)
+                            .text_size(px(24.))
+                            .line_height(px(32.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.text)
                             .child(headline),
                     )
@@ -1980,9 +1972,8 @@ impl Render for AttentionState {
                             .flex()
                             .items_center()
                             .gap(px(7.))
-                            .text_size(px(20.))
-                            .line_height(px(28.))
-                            .font_weight(FontWeight::NORMAL)
+                            .text_size(px(14.5))
+                            .line_height(px(24.))
                             .text_color(t.muted)
                             .child(tr("Handled"))
                             .child(stacked_count_card(done_count, t))
@@ -2013,6 +2004,6 @@ impl Render for AttentionState {
                         Animation::new(Duration::from_millis(190)).with_easing(ease_out_quint()),
                         |el, d| el.opacity(0.3 + d * 0.7),
                     ),
-            )
+            ))
     }
 }

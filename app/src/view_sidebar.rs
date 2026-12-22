@@ -66,9 +66,15 @@ struct ThreadTitleTooltip(String);
 impl gpui::Render for ThreadTitleTooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = crate::theme::sidebar_palette(cx);
-        div().max_w(px(360.)).px(px(10.)).py(px(6.)).rounded(px(7.)).bg(t.menu).shadow_md()
+        div().max_w(px(360.)).px(px(10.)).py(px(6.)).rounded(px(7.)).bg(t.menu)
             .text_size(px(13.)).text_color(t.text).child(self.0.clone())
     }
+}
+
+/// The filled version of an icon, for the page that is open. Icons are outlines otherwise.
+fn active_icon(name: &str) -> String {
+    let filled = format!("{name}-active");
+    if crate::assets::Assets::get(&format!("icons/{filled}.svg")).is_some() { filled } else { name.to_string() }
 }
 
 impl VouyApp {
@@ -87,7 +93,7 @@ impl VouyApp {
             .cursor_pointer()
             .when(active, |d| d.bg(t.selected))
             .when(!active, |d| d.hover(|s| s.bg(t.hover)))
-            .child(icon(ic, if ic == "settings" { 21. } else { 18. }, if active { t.text } else { t.soft }).group_hover(group.clone(), |s| s.text_color(t.text)))
+            .child(icon(&if active { active_icon(ic) } else { ic.to_string() }, if ic == "settings" { 21. } else { 18. }, if active { t.text } else { t.soft }).group_hover(group.clone(), |s| s.text_color(t.text)))
             .child(div().flex_1().text_size(px(13.)).text_color(if active { t.text } else { t.soft }).child(label))
             .children(key.map(|k| div().text_size(px(11.5)).text_color(t.faint).invisible().group_hover(group, |s| s.visible()).child(k)))
     }
@@ -497,6 +503,7 @@ impl VouyApp {
             (Section::Appearance, "s-appearance", "s-appearance", "Appearance"),
             (Section::Memory, "s-memory", "mem-leaf", "Memory"),
             (Section::Extras, "s-extras", "puzzle", "Extras"),
+            (Section::Pet, "s-pet", "pet", "Pet"),
             (Section::Import, "s-import", "import-stack", "Import"),
             (Section::Shortcuts, "s-shortcuts", "s-shortcuts", "Shortcuts"),
         ];
@@ -594,6 +601,8 @@ impl VouyApp {
                             d.child(self.nav_row("crew", "crew", tr("Crew"), None, self.crew.open, cx).on_click(cx.listener(|this, _, _, cx| {
                                 this.attention_open = false;
                                 this.open_crew(cx);
+                            })).children((!self.crew.open).then(|| self.crew.unread()).filter(|n| *n > 0).map(|n| {
+                                div().min_w(px(18.)).h(px(18.)).px(px(5.)).flex().items_center().justify_center().rounded_full().bg(t.accent).text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.on_accent).child(n.to_string())
                             })))
                         })
                         .child(self.nav_row("ext", "puzzle", tr("Extensions"), None, false, cx).on_click(cx.listener(|this, _, _, cx| {
@@ -648,7 +657,6 @@ impl VouyApp {
                                             .p(px(5.))
                                             .rounded(px(12.))
                                             .bg(t.menu)
-                                            .shadow_lg()
                                             .occlude()
                                             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                                 this.menu = None;
@@ -798,7 +806,6 @@ impl VouyApp {
             .p(px(5.))
             .rounded(px(12.))
             .bg(t.menu)
-            .shadow_lg()
             .occlude()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -905,7 +912,6 @@ impl VouyApp {
             .p(px(8.))
             .rounded(px(14.))
             .bg(t.menu)
-            .shadow_lg()
             .occlude()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -1072,13 +1078,6 @@ impl VouyApp {
             .when(show_thread, |d| {
                 let id = self.active.clone().unwrap_or_default();
                 d.child(icon_button("tb-fork", "fork", 16.5, cx, cx.listener(move |this, _, _, cx| this.fork_thread(id.clone(), cx))))
-                    .child(icon_button("tb-memory", "mem-leaf", 16.5, cx, cx.listener(|this, _, _, cx| {
-                        if this.right_panel && this.right_tab == crate::app::RightTab::Memory {
-                            this.toggle_right_panel(cx);
-                        } else {
-                            this.open_right_tab(crate::app::RightTab::Memory, cx);
-                        }
-                    })))
                     .children(self.extras_menu(cx))
             })
             .when(!in_special_view && has_preview, |d| {

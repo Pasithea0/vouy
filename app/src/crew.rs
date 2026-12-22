@@ -1,10 +1,12 @@
-//! Teammates and the engine runs behind them. `relay` holds the relay itself.
+//! Teammates and the engine runs behind them. `relay` holds the relay itself and
+//! `talk` the group chat around it.
 //!
 //! `~/.vouy/crew.json` belongs to the teammates a person made (the `vouy crew`
 //! command writes it too), so it is only ever patched in place. The six built-in
 //! characters and the line-up live in `~/.vouy/crew/relay.json`.
 
 pub mod relay;
+pub mod talk;
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
@@ -36,13 +38,27 @@ pub struct BotProfile {
     pub last_time: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One message in the group chat. Everything after `ts_ms` was added later, so
+/// it is missing from older files and left out of the file when it is empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CrewMessage {
     pub id: String,
+    /// None when the person wrote it.
     pub from_bot: Option<String>,
+    /// The one teammate it was meant for.
     pub forwarded_to: Option<String>,
     pub text: String,
     pub ts_ms: u64,
+    pub reply_to: Option<String>,
+    /// The relay it belongs to, or what else it was about.
+    pub about: Option<String>,
+    /// A teammate wrote it without being asked.
+    pub first: bool,
+    /// A goal the teammate offers as a relay. Only the person can start it.
+    pub task: Option<String>,
+    pub files: Vec<String>,
+    /// Who reacted and how, one each. The person is `talk::YOU`.
+    pub reactions: Vec<(String, talk::Feel)>,
 }
 
 static CREW_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -175,13 +191,25 @@ fn bot_from_value(v: &Value) -> Option<BotProfile> {
 }
 
 fn message_to_value(m: &CrewMessage) -> Value {
-    json!({
+    let mut v = json!({
         "id": m.id,
         "from_bot": m.from_bot,
         "forwarded_to": m.forwarded_to,
         "text": m.text,
         "ts_ms": m.ts_ms,
-    })
+    });
+    for (key, value) in [("reply_to", &m.reply_to), ("about", &m.about), ("task", &m.task)] {
+        if let Some(value) = value {
+            v[key] = json!(value);
+        }
+    }
+    if m.first {
+        v["first"] = json!(true);
+    }
+    if !m.files.is_empty() {
+        v["files"] = json!(m.files);
+    }
+    v
 }
 
 fn message_from_value(v: &Value) -> Option<CrewMessage> {
@@ -189,12 +217,19 @@ fn message_from_value(v: &Value) -> Option<CrewMessage> {
     if id.is_empty() {
         return None;
     }
+    let text = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);
     Some(CrewMessage {
         id: id.to_string(),
-        from_bot: v["from_bot"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
-        forwarded_to: v["forwarded_to"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
-        text: v["text"].as_str().unwrap_or("").to_string(),
+        from_bot: text("from_bot"),
+        forwarded_to: text("forwarded_to"),
+        text: text("text").unwrap_or_default(),
         ts_ms: v["ts_ms"].as_u64().unwrap_or(0),
+        reply_to: text("reply_to"),
+        about: text("about"),
+        first: v["first"].as_bool().unwrap_or(false),
+        task: text("task"),
+        files: relay::strings(&v["files"]),
+        reactions: vec![],
     })
 }
 
@@ -308,47 +343,77 @@ fn load_messages_from(dir: &Path, bot_id: &str) -> Vec<CrewMessage> {
     items.iter().filter_map(message_from_value).collect()
 }
 
-fn legacy_messages(dir: &Path, bot_id: &str) -> Vec<CrewMessage> {
-    let mut bots = load_bots_from(&crew_file()).into_iter().map(|b| b.id).collect::<Vec<_>>();
+fn legacy_messages(dir: &Path, crew: &Path, bot_id: &str) -> Vec<CrewMessage> {
+    let mut bots = load_bots_from(crew).into_iter().map(|b| b.id).collect::<Vec<_>>();
     if !bots.iter().any(|id| id == bot_id) { bots.push(bot_id.to_string()); }
     let mut messages = bots.iter().flat_map(|id| load_messages_from(dir, id)).collect::<Vec<_>>();
     messages.sort_by_key(|m| m.ts_ms);
     messages
 }
 
-pub fn load_messages(bot_id: &str) -> Vec<CrewMessage> {
+/// The whole conversation, with every reaction folded into its message.
+pub fn load_talk() -> talk::Talk {
     let _guard = file_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let path = crew_dir().join("conversation.jsonl");
-    if !path.exists() { return legacy_messages(&crew_dir(), bot_id); }
-    let Ok(file) = std::fs::File::open(path) else { return vec![] };
-    BufReader::new(file).lines().map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str(&line).ok().and_then(|v| message_from_value(&v))).collect()
+    load_talk_in(&crew_dir(), &crew_file())
+}
+
+/// Reactions sit in the log as lines of their own, without an `id`, so a version
+/// that doesn't know them skips them. A line that can't be read is skipped too.
+fn load_talk_in(dir: &Path, crew: &Path) -> talk::Talk {
+    let mut talk = talk::Talk::default();
+    let Ok(raw) = std::fs::read(dir.join("conversation.jsonl")) else {
+        for m in legacy_messages(dir, crew, "") { talk.push(m); }
+        return talk;
+    };
+    for line in String::from_utf8_lossy(&raw).lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if let Some(m) = message_from_value(&v) {
+            talk.push(m);
+        } else if let (Some(id), Some(by)) = (v["react_to"].as_str(), v["by"].as_str()) {
+            talk.react(id, by, v["with"].as_str().and_then(talk::Feel::from_key), v["ts_ms"].as_u64().unwrap_or(0));
+        }
+    }
+    talk
 }
 
 pub fn append_message(bot_id: &str, msg: CrewMessage) -> Result<(), String> {
     let _guard = file_lock().lock().unwrap_or_else(|e| e.into_inner());
-    use std::io::Write;
-    let dir = crew_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    append_lines_in(&crew_dir(), &crew_file(), bot_id, vec![message_to_value(&msg)])
+}
+
+/// Sets who feels what about a message, or takes it back with None.
+pub fn append_reaction(id: &str, by: &str, with: Option<talk::Feel>) -> Result<(), String> {
+    let _guard = file_lock().lock().unwrap_or_else(|e| e.into_inner());
+    append_lines_in(&crew_dir(), &crew_file(), "", vec![reaction_line(id, by, with)])
+}
+
+fn reaction_line(id: &str, by: &str, with: Option<talk::Feel>) -> Value {
+    json!({"react_to": id, "by": by, "with": with.map(talk::Feel::key), "ts_ms": now_ms()})
+}
+
+fn append_lines_in(dir: &Path, crew: &Path, bot_id: &str, new: Vec<Value>) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = dir.join("conversation.jsonl");
-    let mut rows = if path.exists() { vec![] } else { legacy_messages(&dir, bot_id) };
-    rows.push(msg);
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
-    for row in rows {
-        file.write_all(format!("{}\n", message_to_value(&row)).as_bytes()).map_err(|e| e.to_string())?;
+    let mut rows: Vec<Value> = if path.exists() { vec![] } else { legacy_messages(dir, crew, bot_id).iter().map(message_to_value).collect() };
+    rows.extend(new);
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path).map_err(|e| e.to_string())?;
+    // A write cut short must not swallow the next message.
+    let mut last = [b'\n'];
+    if file.seek(SeekFrom::End(-1)).is_ok() {
+        file.read_exact(&mut last).map_err(|e| e.to_string())?;
     }
-    Ok(())
+    let mut text = String::from(if last[0] == b'\n' { "" } else { "\n" });
+    for row in rows {
+        text.push_str(&format!("{row}\n"));
+    }
+    file.write_all(text.as_bytes()).map_err(|e| e.to_string())
 }
 
 pub fn new_message(from_bot: Option<String>, forwarded_to: Option<String>, text: impl Into<String>) -> CrewMessage {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ts_ms = now_ms();
-    CrewMessage {
-        id: format!("msg-{ts_ms}"),
-        from_bot,
-        forwarded_to,
-        text: text.into(),
-        ts_ms,
-    }
+    CrewMessage { id: format!("msg-{ts_ms}-{}", SEQ.fetch_add(1, Ordering::Relaxed)), from_bot, forwarded_to, text: text.into(), ts_ms, ..Default::default() }
 }
 
 fn resolve_bot_cwd(bot: &BotProfile, default_cwd: &str) -> Result<PathBuf, String> {
@@ -389,20 +454,23 @@ fn is_image_file(path: &str) -> bool {
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
 }
 
-/// Read-only runs use the engine's strictest mode, where an edit or a command
-/// needs an approval nobody can give, so the engine refuses it. Every other run
-/// keeps the permission mode the person chose.
-fn build_ask_command(model: Option<&str>, cwd: &Path, prompt: &str, images: &[String], read_only: bool) -> std::process::Command {
+/// Read-only runs aren't offered edits, commands, subagents or MCP tools, and the
+/// engine refuses them if asked, whatever the person's saved rules allow. Every
+/// other run keeps the permission mode the person chose.
+fn build_ask_command(model: Option<&str>, cwd: &Path, prompt: &str, images: &[String], read_only: bool, system: Option<&str>) -> std::process::Command {
     let mut cmd = crate::engine::command();
     cmd.args(["ask", "--no-save", "--stream-events"]);
     if read_only {
-        cmd.arg("--ask");
+        cmd.arg("--ask").env("VOUY_READ_ONLY", "1");
     }
     if let Some(spec) = model.map(str::trim).filter(|s| !s.is_empty()) {
         match spec.split_once('/') {
             Some((provider, model)) => cmd.args(["--provider", provider, "--model", model]),
             None => cmd.args(["--model", spec]),
         };
+    }
+    if let Some(system) = system {
+        cmd.args(["--system", system]);
     }
     for image in images.iter().filter(|p| is_image_file(p) && Path::new(p).is_file()) {
         cmd.args(["--image", image]);
@@ -413,6 +481,21 @@ fn build_ask_command(model: Option<&str>, cwd: &Path, prompt: &str, images: &[St
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     cmd
+}
+
+/// A chat answer. It is read-only, starts from the teammate's own short system
+/// prompt, and may look things up only so many times.
+pub fn build_chat_command(model: Option<&str>, cwd: &Path, system: &str, prompt: &str, images: &[String]) -> std::process::Command {
+    let mut cmd = build_ask_command(model, cwd, prompt, images, true, Some(system));
+    cmd.env("VOUY_MAX_AGENT_STEPS", "10");
+    cmd
+}
+
+/// Where a chat runs while no project is chosen, so nobody reads the home folder.
+pub fn empty_desk() -> PathBuf {
+    let dir = crew_dir().join("desk");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 fn drain_diagnostics(mut reader: impl std::io::Read) -> String {
@@ -617,7 +700,7 @@ fn run_delegated(bot: &BotProfile, task: &str, default_cwd: &str) -> Result<Run,
     let cancel = Arc::new(AtomicBool::new(false));
     let _claim = if read_only { None } else { WriteClaim::wait(&cwd, &cancel, || {}) };
     let mate = relay::Mate::of(bot);
-    let run = run_engine(build_ask_command(bot.model.as_deref(), &cwd, &mate.task_prompt(task), &[], read_only), read_only, cancel, |_| {});
+    let run = run_engine(build_ask_command(bot.model.as_deref(), &cwd, &mate.task_prompt(task), &[], read_only, None), read_only, cancel, |_| {});
     match &run.error {
         Some(reason) => Err(format!("{} could not finish that: {reason}\n\n{}", bot.name, run.text).trim().to_string()),
         None => Ok(run),

@@ -4,6 +4,35 @@ All notable changes to Vouy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.37] - 2026-12-21
+
+### Added
+- **Desktop Pets:** A 3D friend on your desktop shows when Vouy is working and what it is doing. Click it to ask for something. Keep several, and choose each one's name, size and mood.
+- **Wardrobe for Pets and Crew:** 12 fur colors and 21 pieces of clothing that mix freely, from crowns and wizard hats to scarves, capes and rain boots.
+- **A New Crew:** Six 3D teammates pass a goal along: Scout, Maker, Critic, Tester, Writer and Keeper. Critic and Tester can send work back. Scout, Critic and Keeper can only read.
+- **Crew Chat:** Talk to the team in one chat with typing, replies and reactions. Teammates can write first about work that really happened. You can turn that off.
+- **Undo Any Turn:** Put your files back the way they were before a turn, with or without Git.
+- **Tasks in Their Own Copy:** Run a task on its own branch in its own folder, then merge or remove it.
+- **Side Panel Pages:** Open sheets, data files, whiteboards, documents, SVG designs and 3D models beside the chat. Vouy edits the same files.
+- **Project Memory Page:** Read, edit and turn off what Vouy has learned.
+- **Command List, Find in Task, Saved Prompts, Retry With Another Model and Chat Export.**
+- **Photo and Video Viewer:** Click a photo or video in a chat to open it, and play videos inside the app.
+- **More Providers:** 60 to choose from, and a better connection to an installed Claude Code or Antigravity.
+
+### Changed
+- **New Setup:** The first run introduces Vouy and the Crew, and shows each theme on a small copy of the app.
+- **Cleaner Home:** The headline stays on one line when there is room, and the letter sky shows only on home and setup.
+- **Quieter Header:** The Memory button moved out of the chat header. Memory is still in the side panel, the command list and Settings.
+- **Icons** are outlined, and filled only for the page you are on.
+
+### Fixed
+- **Chat Titles:** Titles now work with every provider, show up while Vouy is still working, and no longer get stuck when a chat starts with "hi".
+- **Windows:** Fixed "FileNotFound" and "workdir is not accepted" errors, along with paths, the shell and file edits.
+- **Header Text** is no longer covered by the window buttons when a photo or video is open.
+
+### Removed
+- The web SDK and its examples.
+
 ## [0.1.36] - 2026-12-20
 
 ### Fixed

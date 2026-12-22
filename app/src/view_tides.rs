@@ -883,7 +883,7 @@ impl VouyApp {
                             .flex_col()
                             .items_center()
                             .gap(px(8.))
-                            .child(crate::ui::icon("tides", 28., t.muted))
+                            .child(crate::sprite::sprite("tides-vouy", "vouy-idle", 130.).still())
                             .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(tr("No Tides yet")))
                             .child(div().text_size(px(13.)).text_color(t.muted).child(tr("Use New Tide in the header or pick a template to start.")))
                             .child(

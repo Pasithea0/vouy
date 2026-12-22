@@ -95,11 +95,61 @@ pub fn shouldGenerate(gate: Gate) bool {
 /// usable text (empty, whitespace-only, or a bare slash command); callers keep
 /// the locally derived title in that case.
 pub fn promptExcerpt(first_prompt: []const u8) ?[]const u8 {
-    const trimmed = std.mem.trim(u8, first_prompt, " \t\r\n");
+    const trimmed = ownWords(first_prompt);
     if (trimmed.len == 0) return null;
     if (isSlashCommandOnly(trimmed)) return null;
     if (!std.unicode.utf8ValidateSlice(trimmed)) return null;
     return capUtf8(trimmed, max_prompt_excerpt_bytes);
+}
+
+/// The person's own words: `prompt` past the context blocks an app puts first.
+fn ownWords(prompt: []const u8) []const u8 {
+    var text = std.mem.trim(u8, prompt, " \t\r\n");
+    outer: while (text.len > 1 and text[0] == '<') {
+        const context_tags = [_][]const u8{ "environment_context", "pasted_content", "ide_opened_file", "system-reminder", "user_instructions" };
+        for (context_tags) |tag| {
+            if (!std.mem.startsWith(u8, text[1..], tag)) continue;
+            const end = std.mem.findPos(u8, text, 0, tag) orelse break;
+            var from = end + tag.len;
+            while (std.mem.findPos(u8, text, from, tag)) |at| : (from = at + tag.len) {
+                if (at < 2 or text[at - 1] != '/' or text[at - 2] != '<') continue;
+                const close = std.mem.findScalarPos(u8, text, at, '>') orelse break;
+                const rest = std.mem.trim(u8, text[close + 1 ..], " \t\r\n");
+                // A prompt that is only context keeps it: that is all there is to name.
+                if (rest.len == 0) return text;
+                text = rest;
+                continue :outer;
+            }
+            break;
+        }
+        break;
+    }
+    return text;
+}
+
+test "a title is made from the person's words, not the context before them" {
+    try std.testing.expectEqualStrings("Fix the login", ownWords("<environment_context>\nos: mac\n</environment_context>\n\nFix the login\n"));
+    try std.testing.expectEqualStrings("go", ownWords("<system-reminder>a</system-reminder><user_instructions>b</user_instructions> go"));
+    try std.testing.expectEqualStrings("<div> is broken", ownWords("<div> is broken"));
+    try std.testing.expectEqualStrings("<system-reminder>open", ownWords("<system-reminder>open"));
+}
+
+/// Drops thinking, a "Title:" label and markdown a small model may put around a title.
+fn bareTitle(raw: []const u8) []const u8 {
+    var text = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.mem.startsWith(u8, text, "<think>")) {
+        const end = std.mem.find(u8, text, "</think>") orelse return "";
+        text = text[end + "</think>".len ..];
+    }
+    text = std.mem.trim(u8, text, " \t\r\n#*\"'`");
+    if (std.ascii.startsWithIgnoreCase(text, "title:")) text = text["title:".len..];
+    return std.mem.trim(u8, text, " \t\r\n#*\"'`");
+}
+
+test "a generated title loses its thinking, label and markdown" {
+    try std.testing.expectEqualStrings("Fix the login", bareTitle("<think>hm\nok</think>\n\n**Title: Fix the login**"));
+    try std.testing.expectEqualStrings("Fix the login", bareTitle("# Fix the login"));
+    try std.testing.expectEqualStrings("", bareTitle("<think>never ends"));
 }
 
 fn isSlashCommandOnly(trimmed: []const u8) bool {
@@ -110,8 +160,9 @@ fn isSlashCommandOnly(trimmed: []const u8) bool {
 /// Sanitizes raw model output into a title owned by the caller. Returns null
 /// when nothing usable remains: callers fall back to the derived title.
 pub fn sanitizeGeneratedTitle(alloc: Allocator, raw: []const u8) !?[]u8 {
-    const first_line = if (std.mem.findScalar(u8, raw, '\n')) |end| raw[0..end] else raw;
-    const trimmed = std.mem.trim(u8, first_line, " \t\r\"'`");
+    const bare = bareTitle(raw);
+    const first_line = if (std.mem.findScalar(u8, bare, '\n')) |end| bare[0..end] else bare;
+    const trimmed = std.mem.trim(u8, first_line, " \t\r\"'`*");
     if (trimmed.len == 0) return null;
 
     // Cap before the strip loop so assume-capacity appends stay in bounds on

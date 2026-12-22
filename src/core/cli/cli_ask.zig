@@ -6091,8 +6091,59 @@ fn toCorePermissionMode(mode: anytype) PermissionMode {
     };
 }
 
-fn takeCorePermissionRules(_: Allocator, startup: *startup_state.StartupState) !types.PermissionRuleSet {
-    return startup.takePermissionRules();
+fn takeCorePermissionRules(alloc: Allocator, startup: *startup_state.StartupState) !types.PermissionRuleSet {
+    const rules = startup.takePermissionRules();
+    const flag = io_mod.getenv("VOUY_READ_ONLY") orelse return rules;
+    return if (std.mem.eql(u8, flag, "1")) readOnlyPermissionRules(alloc, rules) else rules;
+}
+
+/// What a `VOUY_READ_ONLY=1` run may never do, whatever the saved rules allow.
+const read_only_denials = [_][]const u8{ "edit", "bash", "shell", "terminal", "monitor", "subagent", "install_skill", "ask_user_question", "mcp_*" };
+
+/// Takes `saved` and ends it with the read-only denials. The last rule that
+/// matches wins, so no saved allow survives them, and a tool denied for every
+/// target isn't offered to the model at all.
+fn readOnlyPermissionRules(alloc: Allocator, saved: types.PermissionRuleSet) !types.PermissionRuleSet {
+    var owned = saved;
+    errdefer owned.deinit(alloc);
+    var rules: std.ArrayList(types.PermissionRule) = .empty;
+    errdefer rules.deinit(alloc);
+    try rules.ensureTotalCapacityPrecise(alloc, saved.rules.len + read_only_denials.len);
+    var made: usize = 0;
+    errdefer for (rules.items[rules.items.len - made ..]) |rule| {
+        alloc.free(rule.permission);
+        alloc.free(rule.pattern);
+    };
+    rules.appendSliceAssumeCapacity(saved.rules);
+    for (read_only_denials) |name| {
+        const permission = try alloc.dupe(u8, name);
+        errdefer alloc.free(permission);
+        rules.appendAssumeCapacity(.{ .permission = permission, .pattern = try alloc.dupe(u8, "*"), .action = .deny });
+        made += 1;
+    }
+    const all = try rules.toOwnedSlice(alloc);
+    if (saved.rules.len > 0) alloc.free(saved.rules);
+    return .{ .rules = all };
+}
+
+fn checkReadOnlyRules(alloc: Allocator) !void {
+    var saved = try testPermissionRuleSet(alloc, "*", "*", .allow);
+    var rules = readOnlyPermissionRules(alloc, saved) catch |err| {
+        saved = .{};
+        return err;
+    };
+    defer rules.deinit(alloc);
+    for ([_][]const u8{ "edit_file", "write_file", "shell", "monitor", "subagent", "install_skill" }) |name| {
+        try std.testing.expect(permissions.rulesHideTool(rules, name));
+    }
+    for ([_][]const u8{ "read_file", "grep_files", "diff_files", "git_history" }) |name| {
+        try std.testing.expect(!permissions.rulesHideTool(rules, name));
+    }
+    try std.testing.expect(permissions.mcpRulesHide(rules, .{ .alias = "mcp_files_write", .permission = "mcp_files_write" }));
+}
+
+test "vouy ask read-only rules outrank every saved allow" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkReadOnlyRules, .{});
 }
 
 /// Theme selection mirrors the interactive bootstrap: VOUY_THEME wins over the

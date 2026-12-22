@@ -10,6 +10,8 @@ ap.add_argument("--look", default="vouy"); ap.add_argument("--action", default="
 ap.add_argument("--out", required=True); ap.add_argument("--size", type=int, default=640)
 ap.add_argument("--samples", type=int, default=64); ap.add_argument("--frames", default="")
 ap.add_argument("--step", type=int, default=1); ap.add_argument("--hairs", type=int, default=150000)
+ap.add_argument("--parts", default="", help="furs and clothes to render as separate layers, comma separated, or 'all'")
+ap.add_argument("--actions", default="idle,work,happy")
 A = ap.parse_args(sys.argv[sys.argv.index("--") + 1:])
 
 # fur colour, tip colour, rim colour, extra, eye glow
@@ -21,6 +23,16 @@ LOOKS = {
     "tester": ((.42, .62, .04), (.75, .95, .25), (.7, 1., .2), "antenna"),
     "writer": ((.62, .05, .16), (1., .28, .38), (1., .25, .4), "beret"),
     "keeper": ((.13, .06, .42), (.42, .28, .95), (.5, .35, 1.), "cap"),
+}
+# Plain furs for the wardrobe. Clothes are layers on top, so any fur can wear any of them.
+FURS = {
+    "fur-ink": LOOKS["vouy"][:3], "fur-orange": LOOKS["scout"][:3], "fur-blue": LOOKS["maker"][:3], "fur-snow": LOOKS["critic"][:3],
+    "fur-lime": LOOKS["tester"][:3], "fur-red": LOOKS["writer"][:3], "fur-violet": LOOKS["keeper"][:3],
+    "fur-pink": ((.85, .20, .42), (1., .58, .74), (1., .45, .7)),
+    "fur-teal": ((.01, .36, .33), (.15, .80, .70), (.2, 1., .85)),
+    "fur-gold": ((.85, .45, .02), (1., .78, .22), (1., .8, .25)),
+    "fur-cocoa": ((.13, .05, .02), (.42, .20, .09), (1., .55, .3)),
+    "fur-mint": ((.34, .66, .46), (.72, .98, .82), (.6, 1., .8)),
 }
 base, tip, rim, extra = LOOKS[A.look]
 rng = np.random.default_rng(7)
@@ -61,6 +73,12 @@ def fur_mat():
 
 FUR = fur_mat()
 SKIN = mat("under", tuple(c * .6 for c in base), .9)
+
+def paint(low, high, _rim):
+    """Recolours the fur without growing it again."""
+    mix = next(n for n in FUR.node_tree.nodes if n.type == "MIX"); cols = [q for q in mix.inputs if q.type == "RGBA"]
+    cols[0].default_value = (*low, 1); cols[1].default_value = (*high, 1)
+    SKIN.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (*(c * .6 for c in low), 1)
 
 root = bpy.data.objects.new("root", None); S.collection.objects.link(root)
 
@@ -272,6 +290,146 @@ S.render.resolution_x = S.render.resolution_y = A.size
 S.view_settings.view_transform = "AgX"; S.view_settings.look = "AgX - Medium High Contrast"
 S.render.image_settings.file_format = "PNG"; S.render.image_settings.color_mode = "RGBA"
 os.makedirs(A.out, exist_ok=True)
+
+# Wardrobe: each piece is its own layer, cut out where the body hides it.
+def ball(m, loc, scale, rot=(0, 0, 0), parent=None): return prim(bpy.ops.mesh.primitive_uv_sphere_add, m, parent or body, location=loc, scale=scale, rotation=rot, segments=64, ring_count=32)
+def ring(m, R, r, loc, rot=(0, 0, 0), scale=(1, 1, 1), parent=None): return prim(bpy.ops.mesh.primitive_torus_add, m, parent or body, major_radius=R, minor_radius=r, major_segments=96, minor_segments=24, location=loc, rotation=rot) if scale == (1, 1, 1) else squash(prim(bpy.ops.mesh.primitive_torus_add, m, parent or body, major_radius=R, minor_radius=r, major_segments=96, minor_segments=24, location=loc, rotation=rot), scale)
+def squash(o, k): o.scale = k; return o
+def cone(m, r1, r2, d, loc, rot=(0, 0, 0)): return prim(bpy.ops.mesh.primitive_cone_add, m, radius1=r1, radius2=r2, depth=d, location=loc, rotation=rot, vertices=96)
+def tube(m, pts, r, closed=False):
+    c = bpy.data.curves.new("tube", "CURVE"); c.dimensions = "3D"; c.bevel_depth = r; c.bevel_resolution = 8; c.use_fill_caps = True; c.materials.append(m)
+    q = c.splines.new("POLY"); q.points.add(len(pts) - 1); q.use_cyclic_u = closed
+    for k, v in enumerate(pts): q.points[k].co = (*v, 1)
+    o = bpy.data.objects.new("tube", c); S.collection.objects.link(o); o.parent = body; return o
+def sheet(m, verts, w, thick=.03):
+    f = [(i*w+j, i*w+j+1, (i+1)*w+j+1, (i+1)*w+j) for i in range(len(verts)//w - 1) for j in range(w - 1)]
+    me = bpy.data.meshes.new("sheet"); me.from_pydata(verts, [], f); me.materials.append(m); o = bpy.data.objects.new("sheet", me); S.collection.objects.link(o); o.parent = body
+    for p in me.polygons: p.use_smooth = True
+    k = o.modifiers.new("s", "SOLIDIFY"); k.thickness = thick; return o
+def belt(z, grow, n=96):
+    """Points around the body at height z."""
+    out = []
+    for i in range(n):
+        w = 2 * math.pi * i / n; d = Vector((math.cos(w), math.sin(w), 0)); hit = bvh.ray_cast(d * 5 + Vector((0, 0, z)), -d)
+        q = hit[0] if hit[0] else d; out.append((q.x + d.x * grow, q.y + d.y * grow, z))
+    return out
+
+def wardrobe():
+    cream = mat("cream", (.93, .90, .84), .9, sheen=.5); gold = mat("gold", (1., .62, .14), .18, 1.); red = mat("red", (.72, .03, .05), .85, sheen=.5)
+    navy = mat("navy", (.02, .04, .16), .85, sheen=.4); white = mat("white", (.92, .92, .92), .4, 0, .4); pink = mat("pinkc", (1., .28, .5), .6, sheen=.4)
+    green = mat("leaf", (.05, .35, .10), .6); steel = mat("steel", (.8, .8, .82), .22, 1.); dark = mat("darkw", (.012, .012, .016), .22, 0, .9); lens = mat("lensw", (.01, .012, .02), .04, 0, 1.)
+    yellow = mat("yellow", (1., .68, .04), .6); purple = mat("purple", (.16, .04, .42), .8, sheen=.5); lime = mat("bulbw", (.85, 1., .3), .2, 0, 1., 5.)
+    top = 1.56
+    def goggles():
+        for sx in (-1, 1): ring(steel, .20, .045, (sx * .24, -.60, 1.44), (math.pi/2 - .5, 0, 0)); ball(mat("gl", (.02, .06, .12), .05, 0, 1.), (sx * .24, -.60, 1.44), (.19, .19, .05), (-.5, 0, 0))
+    def headphones():
+        tube(dark, [(1.10 * math.cos(math.pi * i / 60), .06, .90 + 1.17 * math.sin(math.pi * i / 60)) for i in range(61)], .055)
+        for sx in (-1, 1): ball(dark, (sx * 1.08, 0, .88), (.15, .33, .33)); ball(white, (sx * 1.17, 0, .88), (.10, .22, .22))
+    def glasses():
+        for sx in (-1, 1): ring(dark, .33, .034, front(sx * .42, .955, .10), (math.pi/2 - .12, 0, sx * .42))
+        prim(bpy.ops.mesh.primitive_cylinder_add, dark, radius=.026, depth=.20, location=front(0, 1.0, .12), rotation=(0, math.pi/2, 0))
+    def shades():
+        for sx in (-1, 1): ball(lens, front(sx * .40, .93, .13), (.36, .07, .23), (-.12, sx * .06, sx * .40)); ring(dark, .30, .03, front(sx * .40, .93, .15), (math.pi/2 - .12, 0, sx * .40), (1.18, .80, 1))
+        tube(dark, [front(x, 1.02, .14) for x in np.linspace(-.12, .12, 8)], .035)
+    def monocle():
+        ring(gold, .33, .03, front(.42, .955, .10), (math.pi/2 - .12, 0, .42)); tube(gold, [front(.70 + .10 * math.sin(k * .5), .80 - k * .045, .06) for k in range(9)], .012)
+    def antenna():
+        prim(bpy.ops.mesh.primitive_cylinder_add, steel, radius=.02, depth=.42, location=(-.10, 0, 2.10)); ball(lime, (-.10, 0, 2.34), (.085, .085, .085))
+    def beret():
+        ball(red, (-.12, -.04, 1.83), (.68, .60, .24), (.10, -.20, 0)); ring(red, .44, .06, (0, -.03, 1.64), (.10, -.12, 0)); prim(bpy.ops.mesh.primitive_cylinder_add, red, radius=.03, depth=.16, location=(-.17, -.04, 2.09), rotation=(0, -.25, 0))
+    def cap():
+        ball(navy, (.02, .02, top), (.56, .52, .50)); ball(white, (.02, -.56, 1.50), (.47, .42, .05), (.10, 0, 0)); ball(white, (.02, .02, 2.06), (.06, .06, .04))
+    def beanie():
+        ball(yellow, (0, .02, top), (.58, .54, .56))
+        for k in range(28):
+            w = 2 * math.pi * k / 28; ball(yellow, (.56 * math.cos(w), .02 + .52 * math.sin(w), 1.50), (.075, .075, .13))
+        for k in range(26):
+            g = 2.4 * k; z = 1 - 2 * (k + .5) / 26; q = math.sqrt(1 - z * z); ball(cream, (.10 * q * math.cos(g), .02 + .10 * q * math.sin(g), 2.20 + .10 * z), (.07, .07, .07))
+    def crown():
+        n = 120; v = []
+        for lvl in range(2):
+            for i in range(n + 1):
+                w = 2 * math.pi * i / n; h = 1.60 if lvl == 0 else 1.86 + .17 * abs(math.sin(w * 3.5 + .4)) ** .8; k = .44 + .05 * lvl; v.append((k * math.cos(w), .02 + k * .95 * math.sin(w), h))
+        sheet(gold, v, n + 1, .035); ring(gold, .45, .04, (0, .02, 1.61), scale=(1, .95, 1))
+        for i in range(7):
+            w = 2 * math.pi * i / 7 - math.pi / 2; ball(mat(f"gem{i}", [(.9, .02, .08), (.05, .2, .95), (.02, .6, .25)][i % 3], .08, 0, 1.), (.48 * math.cos(w), .02 + .46 * math.sin(w), 1.73), (.055, .055, .07))
+    def wizard():
+        ring(purple, .60, .10, (0, .02, 1.56), scale=(1.12, 1.05, .35)); cone(purple, .50, .16, .62, (0, .02, 1.86)); cone(purple, .165, .02, .42, (.09, .02, 2.33), (0, .42, 0)); ring(gold, .465, .045, (0, .02, 1.66))
+        for a, z in ((-.5, 1.86), (.35, 1.98), (-.05, 2.08)): ball(gold, (.42 * math.sin(a) * (2.35 - z) / .5 * .8, .02 - .42 * math.cos(a) * (2.4 - z) / .55 * .85, z), (.045, .02, .045))
+    def tophat():
+        prim(bpy.ops.mesh.primitive_cylinder_add, dark, radius=.66, depth=.05, location=(0, .02, 1.60), vertices=96); cone(dark, .42, .47, .62, (0, .02, 1.92)); ring(red, .43, .05, (0, .02, 1.69), scale=(1, 1, 1.4))
+    def party():
+        cone(pink, .50, .015, .98, (0, .02, 1.98))
+        for k in range(18):
+            z = 1.55 + k * .045; q = .50 * (2.47 - z) / .98 + .012; w = k * 2.4; ball(white if k % 2 else yellow, (q * math.cos(w), .02 + q * math.sin(w), z), (.045, .045, .045))
+        for k in range(20): g = 2.4 * k; z = 1 - 2 * (k + .5) / 20; q = math.sqrt(1 - z * z); ball(yellow, (.09 * q * math.cos(g), .02 + .09 * q * math.sin(g), 2.47 + .09 * z), (.05, .05, .05))
+    def flower():
+        c = Vector((.50, -.52, 1.36))
+        for k in range(6): w = 2 * math.pi * k / 6; ball(pink, c + Vector((.15 * math.cos(w), 0, .15 * math.sin(w))), (.11, .05, .11))
+        ball(yellow, c + Vector((0, -.05, 0)), (.085, .05, .085)); ball(green, c + Vector((.20, .03, -.17)), (.14, .03, .06), (0, .7, 0))
+    def bow():
+        c = Vector((.34, -.40, 1.56))
+        for sx in (-1, 1): ball(red, c + Vector((sx * .19, 0, .02)), (.19, .09, .15), (0, sx * -.35, 0))
+        ball(red, c + Vector((0, -.05, 0)), (.075, .07, .085))
+    def scarf():
+        # Two soft wraps, a knot off to one side and two tails.
+        pts = belt(.40, .02)
+        for k, (z, grow, r) in enumerate(((.42, .02, .085), (.31, .045, .095))):
+            pts = belt(z, grow)
+            for q in range(0, 96, 8): tube(red if (q // 8 + k) % 2 else cream, [pts[(q + j) % 96] for j in range(-1, 10)], r)
+        q = front(.40, .34, .13); ball(red, q, (.15, .11, .14))
+        for sx, turn in ((-1, .22), (1, -.30)):
+            for k in range(4): z = .24 - k * .075; w = front(.40 + sx * (.07 + k * .035), max(z, .10), .13); ball(cream if k % 2 else red, (w.x, w.y - .02, z), (.095, .05, .065), (0, turn, 0))
+    def bowtie():
+        c = front(0, .33, .10)
+        for sx in (-1, 1): ball(navy, c + Vector((sx * .20, 0, 0)), (.20, .08, .14), (0, sx * -.25, 0))
+        ball(navy, c + Vector((0, -.05, 0)), (.08, .07, .09))
+    def medal():
+        tube(red, [q for q in belt(.42, .035)], .035, True); c = front(0, .24, .11); ball(gold, c, (.17, .05, .17)); ring(gold, .16, .025, c, (math.pi/2, 0, 0))
+    def cape():
+        v = []; n = 40; m = 16
+        for i in range(m):
+            t = i / (m - 1)
+            for j in range(n + 1):
+                w = -.12 + (math.pi + .24) * j / n; k = 1.02 + .38 * t; v.append((k * 1.02 * math.cos(w), .10 + k * .86 * math.sin(w) + .05 * t * math.sin(j * 1.1), 1.02 - 1.06 * t))
+        sheet(red, v, n + 1, .035); tube(gold, belt(.40, .03), .03, True)
+    def shoes():
+        for sx, f in zip((-1, 1), feet):
+            for a in (ball(white, (0, -.03, -.06), (.31, .40, .07), parent=f), ball(red, (0, -.02, .03), (.29, .37, .15), parent=f), ball(white, (0, -.27, .03), (.20, .15, .10), parent=f)): pass
+            for k in range(3): ball(white, (0, -.24 + k * .10, .16 + k * .012), (.13, .022, .022), parent=f)
+    def boots():
+        for f in feet: ball(yellow, (0, -.02, -.01), (.31, .39, .15), parent=f); ring(yellow, .22, .07, (0, .04, .13), scale=(1.1, 1.1, 1), parent=f); ball(dark, (0, -.03, -.10), (.32, .41, .05), parent=f)
+    return dict(goggles=goggles, headphones=headphones, glasses=glasses, shades=shades, monocle=monocle, antenna=antenna, beret=beret, cap=cap, beanie=beanie, crown=crown, wizard=wizard, tophat=tophat, party=party, flower=flower, bow=bow, scarf=scarf, bowtie=bowtie, medal=medal, cape=cape, shoes=shoes, boots=boots)
+
+if A.parts:
+    LENS = {"still": 1, "idle": 72, "work": 36, "happy": 36, "wave": 48}; STEP = {"still": 1, "idle": 3, "work": 2, "happy": 2, "wave": 2}
+    W_ = wardrobe(); want = [*FURS, *W_] if A.parts == "all" else A.parts.split(",")
+    me = [body, *hands, *feet]; me += [k for o in list(me) for k in o.children_recursive]; me = list(dict.fromkeys(me))
+    nodes = FUR.node_tree.nodes
+    def shoot(name):
+        global LEN
+        for act in A.actions.split(","):
+            A.action = act; LEN = LENS[act]; a, b = map(int, A.frames.split(":")) if A.frames else (0, LEN)
+            for f in range(a, b, STEP[act] if not A.frames else 1):
+                out = os.path.join(A.out, f"{name}-{act}-{f:03d}.png")
+                if os.path.exists(out): continue
+                pose(f); S.render.filepath = out; bpy.ops.render.render(write_still=True)
+        print("DONE", name, flush=True)
+    lights = [o for o in S.objects if o.type == "LIGHT"]; key = [(o, o.data.energy) for o in lights]
+    for name in [w for w in want if w in FURS]:
+        paint(*FURS[name]); ink = name == "fur-ink"
+        for n, (o, _) in enumerate(key):
+            o.data.energy = [260 * (2.6 if ink else .8), 70 * (2.6 if ink else .8), 620 if ink else 210, 620 if ink else 210, (620 if ink else 210) * .6][n]
+            if n > 1: o.data.color = FURS[name][2]
+        shoot(name)
+    for o in me: o.is_holdout = True
+    for n, (o, _) in enumerate(key): o.data.energy = [260 * .8, 70 * .8, 210, 210, 126][n]; o.data.color = o.data.color if n < 2 else (1, .95, .9)
+    for name in [w for w in want if w in W_]:
+        had = set(S.objects); W_[name](); new = [o for o in S.objects if o not in had]
+        shoot(name)
+        for o in new: bpy.data.objects.remove(o, do_unlink=True)
+    sys.exit(0)
+
 a, b = (map(int, A.frames.split(":")) if A.frames else (0, LEN))
 for f in range(a, b, A.step):
     pose(f); S.render.filepath = os.path.join(A.out, f"{A.look}-{A.action}-{f:03d}.png"); bpy.ops.render.render(write_still=True)

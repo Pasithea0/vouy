@@ -1,7 +1,7 @@
 <div align="center">
 
 <a href="https://vo.uy">
-  <img src="site/og.png" alt="Vouy — One AI agent for everything you design, build, and ship" width="100%" />
+  <img src="site/og.png" alt="Vouy: one AI agent for everything you design, build, and ship" width="100%" />
 </a>
 
 <br /><br />
@@ -24,62 +24,169 @@
 
 ## Meet Vouy
 
-**One calm AI desktop agent for everything you design, build, and ship.**
+**One desktop app where AI does the work with you: code, websites, documents, data and design.**
 
-Most AI tools trap you in a slow browser tab and still make you juggle your editor, terminal, preview window, notes, spreadsheets, and background scripts.
+Open a folder, say what you want, and watch Vouy do it. It reads your project, makes the change, runs the check and shows you what it did. You can undo any turn. It runs on **macOS, Windows and Linux**, and your files, history and keys stay on your computer. Only what a model needs goes to the provider you pick, or to nobody when you use a local model.
 
-Vouy brings all of it into one fast desktop workspace on **macOS, Windows, and Linux**. Open a folder, describe what you want, and watch Vouy design, build, preview, test, and refine real work right beside you — with your files, history, and keys staying private on your computer.
+<img src="docs/images/readme-home.webp" alt="The Vouy home screen with a message box, a project picker and ideas to start from" width="100%" />
 
----
-
-## What you can do with Vouy
-
-- **Go from idea to finished product in one window.** Build websites, apps, scripts, and documents without bouncing between five tools. Preview live pages in the built-in browser, click any element to inspect or tweak it, and review every file change cleanly before you commit.
-- **Work with real files, not just chat bubbles.** Open spreadsheets (`.xlsx`), Word docs (`.docx`), slide decks (`.pptx`), PDFs, images, and code right beside your conversation, and export polished Folios when you are ready to share.
-- **Bring any AI model you love.** Connect 40+ cloud providers (Anthropic, OpenAI, Gemini, DeepSeek, OpenRouter, xAI, Qwen, Mistral, Groq, Copilot, and more) or run completely offline with Ollama, LM Studio, and on-device Apple Intelligence.
-- **Run a whole team in parallel.** Split big jobs across **Crew** sub-agents (each with the best model for its job), follow every sub-task in nested sidebar threads, and let **Tides** handle recurring background work on a schedule even while the app is closed.
-- **Stay organized in My Attention.** Keep tasks, Markdown notes, tables, and Kanban boards in the same workspace as your projects — plus pin important threads and save per-project rules in `VOUY.md` or `vouy.toon`.
-- **Use it hands-free or from your phone.** Talk naturally with **Glide** voice dictation, let Vouy interact with desktop windows or the iOS Simulator, or message your workspace from anywhere via **Remote Server**, Telegram, iMessage, or Email.
-- **Built-in design craft.** Every agent ships with curated typography, motion, and anti-clutter visual QA so websites and interfaces look genuinely designed instead of generic.
+**Jump to:** [Chat](#work-in-a-chat) · [Undo](#change-your-mind-safely) · [Side panel](#open-everything-beside-the-chat) · [Crew](#meet-the-crew) · [Pets](#keep-a-pet-on-your-desktop) · [Models](#use-the-model-you-like) · [Schedules](#let-work-run-on-its-own) · [Phone](#reach-it-from-anywhere) · [Install](#download-and-install) · [Terminal](#use-it-from-the-terminal)
 
 ---
 
-## Download & Install
+## Work in a chat
 
-**Desktop app:** Grab the latest macOS, Windows, or Linux installer from [vo.uy/download](https://vo.uy/download) or [GitHub Releases](https://github.com/mohameodo/vouy/releases/latest).
+<img src="docs/images/readme-chat.webp" alt="A Vouy chat showing a finished change, a code block and a command that is running" width="100%" />
 
-**Standalone CLI (no desktop app):**
+- **See each step.** Vouy tells you what it reads, edits and runs while it works. The plan sits above the message box.
+- **Add anything.** Drop in photos, videos, PDFs, documents and code. Click a photo or video to open it full size, and play videos without leaving the app.
+- **Find it again.** Every chat gets a short name from what you asked for. Pin the ones you need, search them all, or look for a word inside one.
+- **Try another model.** Run the last message again with a different model.
+- **Save your best prompts** and use them in any chat.
+- **Export a chat** as a Markdown file to share or keep.
+- **Talk instead of typing** with Glide voice dictation.
 
-macOS & Linux:
+## Change your mind safely
+
+- **Undo any turn.** One click puts your files back the way they were before it. This works in folders without Git too.
+- **Try it on the side.** Start a task in its own copy of the project, on its own branch. Merge it when you like it, or remove it when you don't.
+- **Review every change.** See each edited file line by line, then commit from the same panel.
+- **Stay in charge.** You choose what Vouy may do without asking.
+
+Undo covers files in your project. It leaves out ignored files such as `.env`, very large files and Git commits.
+
+## Open everything beside the chat
+
+The side panel opens real files from your project. Vouy edits the same files, and the page updates as it works.
+
+| Open | What you can do |
+| --- | --- |
+| **Sheets** | Edit CSV files, use formulas and draw charts |
+| **Data** | Browse Excel workbooks, SQLite databases and JSON lines |
+| **Whiteboard** | Sketch ideas, connect them and let Vouy add to the board |
+| **Documents** | Write in Markdown with a clean page view |
+| **Design** | Edit SVG designs and see them as you change them |
+| **3D models** | Turn, zoom and inspect OBJ, STL, GLB and GLTF files |
+| **Browser** | Preview your site, click a part of the page and ask for a change |
+| **iOS Simulator** | See and test your iPhone app, on a Mac with Xcode |
+| **Folios** | Reports, slides and small apps Vouy makes for you |
+| **Memory** | Read and edit what Vouy has learned about a project |
+
+## Meet the Crew
+
+<img src="docs/images/readme-crew.webp" alt="The Vouy Crew: six furry 3D characters in a line, each with its own job" width="100%" />
+
+Hand a bigger goal to a team. Each teammate does one job and passes the work on.
+
+| Teammate | Job |
+| --- | --- |
+| **Scout** | Finds the code and facts |
+| **Maker** | Makes the change |
+| **Critic** | Reviews the change |
+| **Tester** | Runs the check, and sends the work back if it fails |
+| **Writer** | Updates docs and copy |
+| **Keeper** | Watches for scope and risks |
+
+- **Chat with them.** They type, reply, react to messages and sometimes write to you first about work that really happened.
+- **Dress them up.** Pick from 12 fur colors and 21 hats, glasses, scarves, capes and shoes.
+- **Add your own teammates** with their own name, role, instructions and model.
+- **Safe by design.** Scout, Critic and Keeper can only read. They can't edit files or run commands.
+
+## Keep a pet on your desktop
+
+A small friend that lives on your screen. It shows when Vouy is working and what it is doing. Click it to ask for something without opening the app.
+
+<img src="docs/images/readme-pet.webp" alt="Six new characters in hats, scarves, capes and glasses" width="100%" />
+
+- **Pick anyone.** Vouy, every Crew member, or a new character you put together.
+- **Make it yours.** Choose the fur, clothes, name, size and mood.
+- **Keep more than one** and drag each to where you want it.
+
+## Use the model you like
+
+Connect any of **60 model providers**, sign in with an account you already have, or run a model on your own computer.
+
+- **Cloud:** Anthropic, OpenAI, Google Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter, Qwen, Kimi, GitHub Copilot and many more.
+- **On your computer:** Ollama, LM Studio, llama.cpp, vLLM, Jan and Apple Intelligence.
+- **Already use Claude Code or Antigravity?** Vouy can work through the one you have installed.
+
+Moving over is quick. Vouy can bring in your setup from Claude Code, Codex CLI, OpenCode, Antigravity, Gemini CLI, Cursor, Aider and Continue.
+
+## Let work run on its own
+
+- **Tides** run a task on a schedule, even while the app is closed.
+- **My Attention** keeps tasks, notes, tables and boards next to your projects.
+- **Memory** keeps useful facts about you and each project, so you don't repeat yourself. You can edit it or turn it off.
+- **Project rules** go in a `VOUY.md` file, and Vouy follows them every time.
+
+## Reach it from anywhere
+
+Message your workspace from your phone's browser with **Remote Server**, or through Telegram, iMessage or email. Vouy can also use other apps on your desktop when you ask it to.
+
+Need more? Add **connectors**, **MCP servers**, **skills** and **plugins** from the Extensions page.
+
+## Make it look like yours
+
+Eleven themes, light and dark, with a living letter sky behind the home screen. The app speaks 22 languages, including Arabic and Persian.
+
+| Shortcut | What it does |
+| --- | --- |
+| `Cmd` `Shift` `P` | Open the command list |
+| `Cmd` `N` | Start a new task |
+| `Cmd` `K` | Search your tasks |
+| `Cmd` `F` | Find in this task |
+| `Cmd` `Shift` `S` | Use a saved prompt |
+| `Cmd` `J` | Show or hide the side panel |
+| `Cmd` `.` | Stop the task |
+| `Cmd` `/` | See every shortcut |
+
+On Windows and Linux, use `Ctrl` in place of `Cmd`.
+
+---
+
+## Download and install
+
+**Desktop app:** get the macOS, Windows or Linux installer from [vo.uy/download](https://vo.uy/download) or [GitHub Releases](https://github.com/mohameodo/vouy/releases/latest).
+
+**Your first five minutes:**
+
+1. Open Vouy and pick a model. Sign in, paste a key, or choose one that runs on your computer.
+2. Open a folder. An empty one is fine.
+3. Ask for something small, such as "Explain this project" or "Make a landing page for my bakery".
+4. Look at the result in the side panel. Undo it if it isn't what you wanted.
+
+**Terminal only, without the desktop app:**
+
+macOS and Linux:
 ```bash
 curl -fsSL https://vo.uy/install | sh
 ```
-*(Pass `-s -- --app` to also install the desktop app.)*
+Add `-s -- --app` after `sh` to install the desktop app too.
 
 Windows (PowerShell):
 ```powershell
 irm https://vo.uy/install.ps1 | iex
 ```
 
----
-
-## Quick terminal commands
-
-Vouy also works straight from your terminal whenever you want it:
+## Use it from the terminal
 
 ```bash
-# Start an interactive session
+# Start a session
 vouy
 
-# Ask Vouy to finish a focused task
-vouy ask --effort high "Polish the checkout flow and verify mobile layout"
+# Ask for one thing
+vouy ask --effort high "Polish the checkout flow and check the mobile layout"
 
-# Check your setup, scheduled Tides, and Crew
+# Check your setup, schedules and Crew
 vouy doctor --all
 vouy tides list
 vouy crew list
+
+# Open a pull request
 vouy pr --create
 ```
+
+The [complete guide](VOUY_GUIDE.md) covers every feature, tool and command.
 
 ---
 

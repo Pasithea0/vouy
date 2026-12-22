@@ -1,6 +1,9 @@
-//! Crew: the characters stand on one track and pass a baton along it.
-//! Everything said here about a relay comes from `crew::relay`; the view adds
-//! no progress of its own.
+//! Crew: a group chat, and a stage where the characters pass a baton along one
+//! track. Everything said here about a relay comes from `crew::relay`; the view
+//! adds no progress of its own.
+
+#[path = "crew/chat_view.rs"]
+mod chat_view;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -49,12 +52,22 @@ impl Past {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Chat,
+    Relay,
+}
+
 pub struct CrewState {
     pub open: bool,
+    page: Page,
+    chat: chat_view::Chat,
     /// The small panel for one teammate's name, model and instructions.
     pub inspector_open: bool,
     /// Everyone who can run a leg, in stage order.
     pub bots: Vec<BotProfile>,
+    /// What each of them looks like, by id.
+    looks: std::collections::HashMap<String, String>,
     /// Whose panel is open. The model menu edits this teammate.
     pub selected: Option<String>,
     pub attachments: Vec<String>,
@@ -68,9 +81,6 @@ pub struct CrewState {
     /// A past relay being looked at.
     view: Option<Relay>,
     past: Vec<Past>,
-    old_chat: Option<Vec<CrewMessage>>,
-    has_old_chat: bool,
-    old_shown: usize,
     unfolded: HashSet<usize>,
     show_all_tools: bool,
     confirm_remove: bool,
@@ -82,25 +92,29 @@ pub struct CrewState {
 
 impl CrewState {
     pub fn new(cx: &mut Context<VouyApp>) -> (Self, Vec<Subscription>) {
-        let input = cx.new(|cx| TextInput::new("What should the crew get done?", cx).translated().multiline());
+        let input = cx.new(|cx| TextInput::new("Message your mate...", cx).translated().multiline());
         let edit_name = cx.new(|cx| TextInput::new("Name", cx).translated());
         let edit_role = cx.new(|cx| TextInput::new("Role (e.g. Frontend, Research, QA)", cx).translated());
         let edit_extra = cx.new(|cx| TextInput::new("Always use pnpm. Keep functions short.", cx).translated().multiline());
-        let mut subs = vec![cx.subscribe(&input, |this, _, ev: &InputEvent, cx| match ev {
-            InputEvent::Submit(_) => this.start_relay(cx),
-            InputEvent::PastedImage(path) => {
-                this.crew.attachments.push(path.to_string_lossy().into_owned());
-                cx.notify();
+        let mut subs = vec![cx.subscribe(&input, |this, _, ev: &InputEvent, cx| {
+            match ev {
+                InputEvent::Submit(_) => this.send_crew_message(cx),
+                InputEvent::PastedImage(path) => this.crew.attachments.push(path.to_string_lossy().into_owned()),
+                InputEvent::Changed => this.draft_changed(cx),
             }
-            _ => cx.notify(),
+            cx.notify();
         })];
         for e in [&edit_name, &edit_role, &edit_extra] {
             subs.push(cx.subscribe(e, |_, _, _: &InputEvent, cx| cx.notify()));
         }
+        let chat = chat_view::Chat::new(cx);
         let state = Self {
             open: false,
+            page: Page::Chat,
+            chat,
             inspector_open: false,
             bots: vec![],
+            looks: Default::default(),
             selected: None,
             attachments: vec![],
             input,
@@ -112,9 +126,6 @@ impl CrewState {
             run: None,
             view: None,
             past: vec![],
-            old_chat: None,
-            has_old_chat: false,
-            old_shown: 60,
             unfolded: HashSet::new(),
             show_all_tools: false,
             confirm_remove: false,
@@ -137,7 +148,13 @@ impl CrewState {
     fn refresh_cast(&mut self) {
         let mut bots = crew::cast();
         bots.sort_by_key(|b| Mate::of(b).kind);
+        let saved = Settings::load();
+        self.looks = bots.iter().map(|b| (b.id.clone(), saved.look(&b.id, Mate::of(b).kind))).collect();
         self.bots = bots;
+    }
+
+    fn look(&self, bot: &BotProfile) -> String {
+        self.looks.get(&bot.id).cloned().unwrap_or_else(|| Mate::of(bot).kind.key().to_string())
     }
 
     /// Where on the track the baton is for this relay. The last place is Vouy's.
@@ -245,11 +262,9 @@ impl VouyApp {
             self.crew.project = here.or_else(|| settings.project());
         }
         self.crew.move_baton(false);
+        self.open_chat(cx);
         cx.spawn(async move |this, cx| {
-            let (past, old) = cx
-                .background_executor()
-                .spawn(async { (relay::load_all_in(&relay::relays_dir()).iter().take(200).map(Past::of).collect::<Vec<_>>(), !crew::load_messages("").is_empty()) })
-                .await;
+            let past = cx.background_executor().spawn(async { relay::load_all_in(&relay::relays_dir()).iter().take(200).map(Past::of).collect::<Vec<_>>() }).await;
             let _ = this.update(cx, |app, cx| {
                 app.crew.past = past;
                 // Read from disk, a relay that is running looks stopped.
@@ -258,7 +273,6 @@ impl VouyApp {
                     app.crew.past.retain(|p| p.id != entry.id);
                     app.crew.past.insert(0, entry);
                 }
-                app.crew.has_old_chat = old;
                 cx.notify();
             });
         })
@@ -267,12 +281,14 @@ impl VouyApp {
     }
 
     fn new_relay(&mut self, cx: &mut Context<Self>) {
+        self.crew.page = Page::Relay;
         self.crew.view = None;
-        self.crew.old_chat = None;
         self.crew.problem = None;
         self.crew.unfolded.clear();
         self.crew.remembered.clear();
         self.crew.move_baton(false);
+        self.focus_crew_input();
+        self.aim(cx);
         cx.notify();
     }
 
@@ -313,32 +329,73 @@ impl VouyApp {
         let ids = c.lineup.clone();
         c.problem = Settings::edit(|s| s.set_lineup(&ids)).err();
         c.move_baton(true);
+        self.aim(cx);
         cx.notify();
     }
 
-    fn start_relay(&mut self, cx: &mut Context<Self>) {
-        if self.crew.run.is_some() {
+    /// Enter and the round button: a message in the chat, a goal on the relay page.
+    fn send_crew_message(&mut self, cx: &mut Context<Self>) {
+        let empty = self.crew.input.read(cx).text().trim().is_empty() && self.crew.attachments.is_empty();
+        match self.crew.page {
+            Page::Chat if empty => self.stop_answers(cx),
+            Page::Chat => self.say(cx),
+            Page::Relay if empty && self.crew.live().is_some() => self.cancel_crew(cx),
+            Page::Relay => self.start_relay(cx),
+        }
+    }
+
+    /// Points the model menu at whoever the input goes to. An open menu or
+    /// panel keeps the teammate it was opened for.
+    fn aim(&mut self, cx: &mut Context<Self>) {
+        if self.crew.inspector_open || self.menu.as_deref() == Some("model") {
             return;
         }
+        self.crew.selected = match self.crew.page {
+            Page::Chat => self.answers_draft(cx),
+            Page::Relay => self.crew.bots.iter().find(|b| self.crew.lineup.contains(&b.id)).map(|b| b.id.clone()),
+        };
+    }
+
+    fn start_relay(&mut self, cx: &mut Context<Self>) {
         let goal = self.crew.input.read(cx).text().trim().to_string();
         if goal.is_empty() {
             return;
         }
+        if self.crew.run.is_some() {
+            self.crew.problem = Some(tr("Another relay is running"));
+            return cx.notify();
+        }
+        let attached = std::mem::take(&mut self.crew.attachments);
+        if self.begin_relay(goal, attached.clone(), None, cx) {
+            self.crew.input.update(cx, |i, cx| i.clear(cx));
+            self.new_relay(cx);
+        } else {
+            self.crew.attachments = attached;
+        }
+    }
+
+    /// Starts a relay without leaving the page. False when it can't, and
+    /// `problem` says why.
+    fn begin_relay(&mut self, goal: String, attached: Vec<String>, about: Option<String>, cx: &mut Context<Self>) -> bool {
         let over = goal.chars().count().saturating_sub(GOAL_CAP);
         if over > 0 {
             self.crew.problem = Some(crate::tf!("The goal is {n} characters too long. Put the details in a file and attach it.", n = over));
-            return cx.notify();
+            cx.notify();
+            return false;
         }
         let Some(cwd) = self.crew.project.clone().filter(|p| std::path::Path::new(p).is_dir()) else {
             self.crew.problem = Some(tr("Choose the project folder first."));
-            return cx.notify();
+            cx.notify();
+            return false;
         };
         self.close_mate_panel(cx);
-        let attached = std::mem::take(&mut self.crew.attachments);
-        let Some(relay) = Relay::new(goal, cwd, attached, relay::runners(&self.crew.bots, &self.crew.lineup)) else { return };
-        self.crew.input.update(cx, |i, cx| i.clear(cx));
-        self.new_relay(cx);
+        let Some(relay) = Relay::new(goal, cwd, attached, relay::runners(&self.crew.bots, &self.crew.lineup)) else { return false };
+        self.crew.view = None;
+        self.crew.unfolded.clear();
+        self.crew.remembered.clear();
+        self.chat_relay_started(&relay, about);
         self.run_leg(relay, cx);
+        true
     }
 
     fn retry_leg(&mut self, cx: &mut Context<Self>) {
@@ -444,6 +501,7 @@ impl VouyApp {
             leg.state = LegState::Stopped;
         }
         relay.finish(leg);
+        self.chat_leg_done(&relay);
         if relay.running() {
             return self.run_leg(relay, cx);
         }
@@ -451,6 +509,7 @@ impl VouyApp {
         if relay.state == State::Done {
             crate::config::play_done_sound();
         }
+        self.chat_relay_ended(&relay, cx);
         if self.crew.view.is_none() {
             self.crew.view = Some(relay);
             self.crew.move_baton(true);
@@ -489,16 +548,31 @@ impl VouyApp {
             self.crew.problem = saved.err();
             self.crew.refresh_cast();
         }
+        self.aim(cx);
         cx.notify();
     }
 
-    /// The model menu, for whoever's panel is open.
+    /// The model menu. On the relay page it is for everyone who runs, anywhere
+    /// else for the one teammate it was opened for.
     pub fn set_crew_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
-        if let Some(id) = self.crew.selected.clone() {
-            self.crew.problem = crew::set_model(&id, model.as_deref()).err();
-            if let Some(bot) = self.crew.bots.iter_mut().find(|b| b.id == id) {
-                bot.model = model;
+        let ids: Vec<String> = if self.crew.page == Page::Relay && !self.crew.inspector_open { self.crew.lineup.clone() } else { self.crew.selected.iter().cloned().collect() };
+        self.crew.problem = None;
+        for id in ids {
+            if let Err(e) = crew::set_model(&id, model.as_deref()) {
+                self.crew.problem = Some(e);
+                break;
             }
+            if let Some(bot) = self.crew.bots.iter_mut().find(|b| b.id == id) {
+                bot.model = model.clone();
+            }
+        }
+        cx.notify();
+    }
+
+    fn dress_mate(&mut self, look: String, cx: &mut Context<Self>) {
+        if let Some(id) = self.crew.selected.clone() {
+            self.crew.problem = Settings::edit(|s| s.set(&id, "look", &look)).err();
+            self.crew.looks.insert(id, look);
         }
         cx.notify();
     }
@@ -565,25 +639,23 @@ impl VouyApp {
     pub fn render_crew_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = crate::theme::sidebar_palette(cx);
         let c = &self.crew;
-        let shown = c.shown().map(|r| r.id.clone());
+        let chat = c.page == Page::Chat;
+        let shown = c.shown().map(|r| r.id.clone()).filter(|_| !chat);
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .px(px(8.))
-            .child(self.nav_row("crew-new", "compose", tr("New relay"), None, shown.is_none() && c.old_chat.is_none(), cx).on_click(cx.listener(|this, _, _, cx| this.new_relay(cx))))
+            .child(self.nav_row("crew-chat", "chat", tr("Crew chat"), None, chat, cx).on_click(cx.listener(|this, _, _, cx| {
+                this.close_mate_panel(cx);
+                this.open_chat(cx);
+            })))
+            .child(self.nav_row("crew-new", "compose", tr("New relay"), None, !chat && shown.is_none(), cx).on_click(cx.listener(|this, _, _, cx| this.new_relay(cx))))
             .child(self.nav_row("crew-add", "plus", tr("New teammate"), None, false, cx).on_click(cx.listener(|this, _, _, cx| {
                 this.new_relay(cx);
                 this.add_mate(cx);
             })))
-            .when(c.has_old_chat, |d| {
-                d.child(self.nav_row("crew-old", "chat", tr("Earlier conversation"), None, c.old_chat.is_some(), cx).on_click(cx.listener(|this, _, _, cx| {
-                    this.new_relay(cx);
-                    this.crew.old_chat = Some(crew::load_messages(""));
-                    this.crew.old_shown = 60;
-                })))
-            })
             .when(!c.past.is_empty(), |d| d.child(div().px(px(8.)).pt(px(18.)).pb(px(6.)).text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.faint).child(tr("Relays"))))
             .child(div().id("crew-past").flex_1().min_h_0().overflow_y_scroll().pb(px(16.)).children(c.past.iter().enumerate().map(|(i, p)| {
                 let id = p.id.clone();
@@ -657,7 +729,7 @@ impl VouyApp {
             let leg = relay.and_then(|r| r.legs.iter().rev().find(|l| r.mates[l.mate].id == bot.id));
             let (click, name_click) = (bot.id.clone(), bot.id.clone());
             let group = SharedString::from(format!("mate-{}", bot.id));
-            let clip = format!("{}-{}", mate.kind.key(), if working { "work" } else { "idle" });
+            let clip = format!("{}-{}", c.look(bot), if working { "work" } else { "idle" });
             let figure = if pets {
                 sprite(format!("crew-{}", bot.id), clip, size).into_any_element()
             } else {
@@ -803,7 +875,7 @@ impl VouyApp {
                 }))
                 .children(rows)
                 .child(menu_item("crew-pr-other", tr("Choose folder"), false, cx).on_click(cx.listener(|this, _, _, cx| this.choose_crew_folder(cx))));
-            deferred(anchored().anchor(gpui::Anchor::TopRight).snap_to_window_with_margin(px(8.)).child(div().pt(px(6.)).child(list))).priority(1)
+            deferred(anchored().anchor(gpui::Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(div().py(px(6.)).child(list.border_1().border_color(t.line_strong)))).priority(1)
         });
         div()
             .flex_none()
@@ -831,57 +903,84 @@ impl VouyApp {
             .into_any_element()
     }
 
-    fn render_crew_composer(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// What a relay on screen offers: its folder, stopping it, or going on.
+    fn render_relay_controls(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let c = &self.crew;
-        let shell = || div().w_full().px(px(8.)).py(px(7.)).rounded(px(22.)).bg(t.composer).flex().gap(px(6.));
-        let round = |id: &'static str| div().id(id).size(px(30.)).flex_none().rounded_full().bg(t.accent).hover(|s| s.opacity(0.88)).cursor_pointer().flex().items_center().justify_center();
-        let body = if let Some(live) = c.live() {
-            shell()
-                .items_center()
-                .pl(px(18.))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).text_color(t.soft).child(live.relay.goal.lines().next().unwrap_or("").to_string()))
-                .child(div().flex_none().px(px(6.)).text_size(px(12.5)).text_color(t.muted).child(duration(live.relay.ms() + live.started.elapsed().as_millis() as u64)))
-                .child(button("crew-stop", tr("Stop"), true, cx).on_click(cx.listener(|this, _, _, cx| this.cancel_crew(cx))))
+        let row = div().w_full().max_w(px(720.)).mx_auto().px(px(28.)).flex_none().flex().items_center().justify_center().gap(px(8.)).text_size(px(13.)).text_color(t.muted);
+        if let Some(live) = c.live() {
+            row.child(div().min_w_0().truncate().text_color(t.soft).child(live.relay.goal.lines().next().unwrap_or("").to_string()))
+                .child(div().flex_none().child(duration(live.relay.ms() + live.started.elapsed().as_millis() as u64)))
+                .child(button("crew-stop", tr("Stop"), false, cx).on_click(cx.listener(|this, _, _, cx| this.cancel_crew(cx))))
         } else if c.run.is_some() {
-            shell()
-                .items_center()
-                .pl(px(18.))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).text_color(t.muted).child(tr("Another relay is running")))
-                .child(button("crew-back", tr("Show it"), false, cx).on_click(cx.listener(|this, _, _, cx| this.new_relay(cx))))
+            row.child(tr("Another relay is running")).child(button("crew-back", tr("Show it"), false, cx).on_click(cx.listener(|this, _, _, cx| this.new_relay(cx))))
         } else {
-            let tall = c.input.read(cx).text().contains('\n');
-            // Until a new goal is typed, a stopped relay offers to go on.
-            let again = c.input.read(cx).is_empty() && c.view.as_ref().is_some_and(|r| matches!(r.state, State::Stopped(_)) && r.step.is_some());
-            shell()
-                .when(tall, |d| d.items_end().py(px(12.)))
-                .when(!tall, |d| d.items_center())
-                .child(icon_button("crew-attach", "plus", 16., cx, cx.listener(|this, _, _, cx| this.pick_files(cx))).size(px(30.)).rounded_full())
-                .child(div().id("crew-goal").flex_1().min_w_0().max_h(px(120.)).overflow_y_scroll().child(c.input.clone()))
-                .map(|d| if again { d.child(button("crew-again", tr("Run this leg again"), true, cx).on_click(cx.listener(|this, _, _, cx| this.retry_leg(cx)))) } else { d.child(self.render_project_chip(cx)) })
-                .child(round("crew-go").when(c.input.read(cx).is_empty(), |d| d.bg(t.selected)).child(icon("send", 15., if c.input.read(cx).is_empty() { t.muted } else { t.on_accent })).on_click(cx.listener(|this, _, _, cx| this.start_relay(cx))))
-        };
-        div()
-            .w_full()
-            .max_w(px(720.))
-            .mx_auto()
-            .px(px(24.))
-            .flex_none()
-            .when(!c.attachments.is_empty() && c.run.is_none(), |d| {
-                d.child(div().flex().flex_wrap().gap(px(6.)).pb(px(8.)).children(c.attachments.iter().enumerate().map(|(i, path)| {
-                    let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
-                    div().flex().items_center().gap(px(2.)).pl(px(10.)).rounded_full().bg(t.field).text_size(px(12.5)).text_color(t.soft).child(div().max_w(px(180.)).truncate().child(name)).child(
-                        icon_button(("crew-file", i), "close", 11., cx, cx.listener(move |this, _, _, cx| {
-                            this.crew.attachments.remove(i);
-                            cx.notify();
-                        }))
-                        .size(px(24.)),
-                    )
-                })))
-            })
-            .child(body)
-            .children(c.problem.clone().map(|p| div().pt(px(8.)).px(px(16.)).text_size(px(13.)).line_height(px(18.)).text_color(t.danger).child(p)))
-            .into_any_element()
+            let again = c.view.as_ref().is_some_and(|r| matches!(r.state, State::Stopped(_)) && r.step.is_some());
+            row.when(again, |d| d.child(button("crew-again", tr("Run this leg again"), true, cx).on_click(cx.listener(|this, _, _, cx| this.retry_leg(cx))))).child(self.render_project_chip(cx))
+        }
+        .into_any_element()
+    }
+
+    /// The input at the bottom of both Crew pages. `above` sits on top of it.
+    fn crew_input(&self, above: Vec<AnyElement>, busy: bool, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        self.take_crew_focus(window, cx);
+        let t = *Theme::get(cx);
+        let mut solid = t.canvas;
+        solid.a = 1.0;
+        let mut clear = t.canvas;
+        clear.a = 0.0;
+        let fade = gpui::linear_gradient(180., gpui::linear_color_stop(clear, 0.), gpui::linear_color_stop(solid, 0.65));
+        // An open panel shows the same menu for its teammate.
+        let model_pick = if self.crew.inspector_open { None } else { self.model_selector(cx) };
+        let text = self.crew.input.read(cx);
+        let expanded = text.text().contains('\n');
+        let stop = busy && text.is_empty() && self.crew.attachments.is_empty();
+        // It lies over the end of the list above, which fades out behind it.
+        div().relative().flex_none().w_full().mt(px(-28.)).pt(px(28.)).pb(px(16.)).bg(fade).child(
+            div()
+                .w_full()
+                .max_w(px(720.))
+                .mx_auto()
+                .px(px(28.))
+                .children(self.crew.problem.clone().map(|p| div().pb(px(8.)).px(px(8.)).text_size(px(13.)).line_height(px(18.)).text_color(t.danger).child(p)))
+                .children(above)
+                .when(!self.crew.attachments.is_empty(), |d| {
+                    d.child(div().flex().items_center().child(div().flex_1().truncate().text_size(px(12.)).child(self.crew.attachments.join(", "))).child(icon_button("crew-clear-files", "close", 13., cx, cx.listener(|this, _, _, cx| {
+                        this.crew.attachments.clear();
+                        cx.notify();
+                    }))))
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(24.))
+                        .when(expanded, |d| d.py(px(14.)).items_end())
+                        .bg(t.composer)
+                        .flex()
+                        .when(!expanded, |d| d.items_center())
+                        .gap(px(8.))
+                        .child(icon_button("cr-attach", "plus", 16., cx, cx.listener(|this, _, _, cx| this.pick_files(cx))).size(px(28.)).rounded_full())
+                        .child(div().flex_1().min_w_0().child(self.crew.input.clone()))
+                        .children(model_pick)
+                        .child(
+                            div()
+                                .id("cr-send")
+                                .size(px(30.))
+                                .rounded_full()
+                                .bg(t.accent)
+                                .hover(|s| s.opacity(0.88))
+                                .cursor_pointer()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .child(if stop { div().size(px(11.)).rounded(px(3.)).bg(t.on_accent).into_any_element() } else { icon("send", 15., t.on_accent).into_any_element() })
+                                .on_click(cx.listener(|this, _, _, cx| this.send_crew_message(cx))),
+                        ),
+                ),
+        )
     }
 
     fn render_live(&self, live: &LiveRun, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1028,7 +1127,6 @@ impl VouyApp {
             .p(px(16.))
             .rounded(px(20.))
             .bg(t.composer)
-            .shadow_lg()
             .flex()
             .flex_col()
             .gap(px(14.))
@@ -1060,6 +1158,14 @@ impl VouyApp {
                         .on_click(cx.listener(move |this, _, _, cx| this.set_mate_kind(kind, cx)))
                 }))))
             })
+            .when(crew_pets_enabled(), |d| {
+                let look = self.crew.look(&bot);
+                let app = cx.entity().downgrade();
+                let change = std::rc::Rc::new(move |look: String, _: &mut Window, cx: &mut gpui::App| {
+                    let _ = app.update(cx, |app, cx| app.dress_mate(look, cx));
+                });
+                d.child(crate::wardrobe::picker("crew-look", &look, change, cx))
+            })
             .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.muted).child(if mate.kind.can_write() { tr("May change files in the project.") } else { tr("Reads only. The engine blocks edits and commands.") }))
             .child(
                 block("Model").child(
@@ -1088,51 +1194,12 @@ impl VouyApp {
             .into_any_element()
     }
 
-    /// The group chat older versions had, to read only.
-    fn render_old_chat(&self, messages: &[CrewMessage], cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
-        let own = crew::load_bots();
-        let start = messages.len().saturating_sub(self.crew.old_shown);
-        div()
-            .id("crew-old-feed")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(720.))
-                    .mx_auto()
-                    .px(px(24.))
-                    .pt(px(12.))
-                    .pb(px(48.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(22.))
-                    .child(div().text_size(px(24.)).font_weight(FontWeight::BOLD).text_color(t.text).child(tr("Earlier conversation")))
-                    .when(start > 0, |d| {
-                        d.child(self.fold_button("crew-older", tr("Show more"), cx).on_click(cx.listener(|this, _, _, cx| {
-                            this.crew.old_shown += 60;
-                            cx.notify();
-                        })))
-                    })
-                    .children(messages.iter().skip(start).map(|m| {
-                        let who = match &m.from_bot {
-                            None => tr("You"),
-                            Some(id) => own.iter().find(|b| b.id == *id).map(|b| b.name.clone()).unwrap_or_else(|| id.clone()),
-                        };
-                        div().child(div().pb(px(3.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.muted).child(who)).child(div().text_size(px(14.)).line_height(px(21.)).text_color(t.text).child(markdown::render(&m.text, &t, 14.)))
-                    })),
-            )
-            .into_any_element()
-    }
-
     /// `w` and `h` are the room the main area has.
     pub fn render_crew(&self, w: f32, h: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let c = &self.crew;
-        if let Some(messages) = &c.old_chat {
-            return self.render_old_chat(messages, cx);
+        if c.page == Page::Chat {
+            return self.render_chat(w, h, window, cx);
         }
         let relay = c.shown();
         let compact = h < 640. || relay.is_some() || w < 700.;
@@ -1147,7 +1214,7 @@ impl VouyApp {
             .flex_col()
             .child(self.render_headline(compact, cx))
             .child(div().pt(px(if compact { 6. } else { 34. })).child(self.render_stage(w, h, window, cx)))
-            .child(div().pt(px(if compact { 14. } else { 34. })).child(self.render_crew_composer(cx)));
+            .child(div().pt(px(if compact { 14. } else { 34. })).child(self.render_relay_controls(cx)));
         let panel = c.selected.as_ref().filter(|_| c.inspector_open).and_then(|id| c.bots.iter().find(|b| b.id == *id));
         div()
             .relative()
@@ -1155,8 +1222,7 @@ impl VouyApp {
             .min_h_0()
             .flex()
             .flex_col()
-            .when(relay.is_none(), |d| d.justify_center().pb(px(if compact { 16. } else { 52. })))
-            .child(top)
+            .map(|d| if relay.is_none() { d.child(div().flex_1().min_h_0().flex().flex_col().justify_center().pb(px(28.)).child(top)) } else { d.child(top) })
             .when_some(relay, |d, r| {
                 let (input, output) = r.tokens();
                 d.child(
@@ -1167,7 +1233,7 @@ impl VouyApp {
                             .mx_auto()
                             .px(px(28.))
                             .pt(px(8.))
-                            .pb(px(36.))
+                            .pb(px(46.))
                             .flex()
                             .flex_col()
                             .gap(px(24.))
@@ -1180,6 +1246,7 @@ impl VouyApp {
                     ),
                 )
             })
+            .child(self.crew_input(vec![], c.live().is_some(), window, cx))
             .children(panel.map(|bot| self.render_mate_panel(bot, cx)))
             .into_any_element()
     }

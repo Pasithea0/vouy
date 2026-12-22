@@ -879,6 +879,7 @@ const AcpContext = struct {
     }
 
     fn sendToolCallPending(self: *AcpContext, arena: Allocator, call: ToolCall) ![]const u8 {
+        if (self.state.active_session) |*session| if (std.mem.eql(u8, session.session_id, self.session_id)) announceAcpTitle(self.state, session, self.alloc);
         {
             self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
             defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
@@ -3036,8 +3037,9 @@ fn maybeStartAcpTitleTask(
     if (comptime @import("builtin").is_test) return;
     if (comptime host_target.is_wasm) return;
     if (!state.session_titles or recovery or std.c.getenv("VOUY_LOCAL_TITLES") != null) return;
-    if (session.title_task != null) return;
-    if (session.session_rt.agent.history.items.len != 0) return;
+    if (session.title_task != null or session.title_started) return;
+    // A greeting names nothing, so the first real request after one still can.
+    if (session.session_rt.agent.history.items.len > max_untitled_history) return;
     // Skip spending a secondary LLM call just to title a brief greeting ("hi").
     if (turn_router.classifyTurn(.{
         .prompt = prompt_text,
@@ -3073,6 +3075,23 @@ fn maybeStartAcpTitleTask(
         return;
     };
     session.title_task = task;
+    session.title_started = true;
+    session.title_announced = false;
+}
+
+/// History entries a session may hold and still get its title from a prompt.
+const max_untitled_history: usize = 6;
+
+/// Tells the client a title that is ready while the turn still runs, so a
+/// long task isn't unnamed until it ends. `completeAcpTitleTask` saves it.
+fn announceAcpTitle(state: *server.ServerState, session: *server.ActiveSessionState, alloc: Allocator) void {
+    const task = session.title_task orelse return;
+    if (session.title_announced or !task.isDone()) return;
+    session.title_announced = true;
+    const title = task.title orelse return;
+    sessions.sendSessionTitle(state, alloc, session.session_id, title) catch |err| {
+        debug_trace.logf("session", "event=title_generation_announce result=failed err={s}", .{@errorName(err)});
+    };
 }
 
 /// The model and route a title request for the ACP session takes, or why
@@ -3088,7 +3107,9 @@ const AcpTitleCall = union(enum) {
 fn acpTitleCall(state: *server.ServerState, session: *const server.ActiveSessionState) AcpTitleCall {
     const no_model: AcpTitleCall = .{ .unavailable = "this provider has no title model" };
     const bundle = state.cfg.provider_set.select(session.provider);
-    const provider_title_model = bundle.title_model orelse return no_model;
+    // A provider that names no small model titles with the one in use.
+    const provider_title_model = bundle.title_model orelse session.model;
+    if (provider_title_model.len == 0) return no_model;
     // A Token Pass session of a team with Token Pass titles itself with a
     // Token Pass model.
     const title_model = if (session.provider == .gateway)

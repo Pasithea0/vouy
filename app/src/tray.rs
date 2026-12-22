@@ -5,6 +5,7 @@ use std::sync::{Mutex, OnceLock};
 pub enum Pick {
     Open,
     NewTask,
+    Pet,
     Settings,
     Quit,
 }
@@ -17,6 +18,7 @@ extern "C" fn picked(tag: i32) {
         1 => Pick::Open,
         2 => Pick::NewTask,
         3 => Pick::Settings,
+        4 => Pick::Pet,
         9 => Pick::Quit,
         _ => return,
     };
@@ -51,7 +53,7 @@ pub fn install() -> Option<UnboundedReceiver<Pick>> {
             let _ = SENDER.set(Mutex::new(tx));
         }
     }
-    let labels = [tr_status(0), crate::i18n::tr("Open Vouy"), crate::i18n::tr("New task"), crate::i18n::tr("Settings"), crate::i18n::tr("Quit Vouy")].join("\n");
+    let labels = [tr_status(0), crate::i18n::tr("Open Vouy"), crate::i18n::tr("New task"), crate::i18n::tr("Settings"), crate::i18n::tr("Quit Vouy"), crate::i18n::tr(if crate::view_pet::on() { "Hide pet" } else { "Show pet" })].join("\n");
     let png = crate::assets::Assets::get("icon/tray.png").map(|f| f.data.to_vec()).unwrap_or_default();
     #[cfg(vouy_preview)]
     unsafe {

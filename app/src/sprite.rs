@@ -14,10 +14,12 @@ pub struct Clip {
     data: Cow<'static, [u8]>,
     fps: u16,
     frames: Vec<(usize, usize)>,
+    /// Clothes, drawn over this clip frame by frame.
+    over: Vec<Clip>,
 }
 
 impl Clip {
-    fn parse(data: Cow<'static, [u8]>) -> Option<Self> {
+    pub(crate) fn parse(data: Cow<'static, [u8]>) -> Option<Self> {
         let head = data.get(..8)?;
         if &head[..4] != b"VSPR" {
             return None;
@@ -35,25 +37,95 @@ impl Clip {
             frames.push((at, end));
             at = end;
         }
-        (fps > 0 && !frames.is_empty()).then_some(Self { data, fps, frames })
+        (fps > 0 && !frames.is_empty()).then_some(Self { data, fps, frames, over: vec![] })
     }
 
-    fn exists(name: &str) -> bool {
-        crate::assets::Assets::get(&format!("character/{name}.pack")).is_some()
+    pub(crate) fn exists(name: &str) -> bool {
+        Self::layers(name).iter().all(|n| crate::assets::Assets::get(&format!("character/{n}.pack")).is_some())
     }
 
-    fn load(name: &str) -> Option<Arc<Self>> {
-        Self::parse(crate::assets::Assets::get(&format!("character/{name}.pack"))?.data).map(Arc::new)
+    pub(crate) fn load(name: &str) -> Option<Arc<Self>> {
+        let mut parts = Self::layers(name).into_iter().map(|n| Self::parse(crate::assets::Assets::get(&format!("character/{n}.pack"))?.data));
+        let mut clip = parts.next()??;
+        for p in parts {
+            // A layer that doesn't move with the body would slide around on it.
+            clip.over.push(p.filter(|p| p.fps == clip.fps && p.frames.len() == clip.frames.len())?);
+        }
+        Some(Arc::new(clip))
     }
 
-    fn decode(&self, i: usize) -> Option<Arc<RenderImage>> {
+    /// "fur-pink+crown-idle" is the clips "fur-pink-idle" and "crown-idle".
+    fn layers(name: &str) -> Vec<String> {
+        match name.rsplit_once('-') {
+            Some((look, action)) if look.contains('+') => look.split('+').map(|p| format!("{p}-{action}")).collect(),
+            _ => vec![name.to_string()],
+        }
+    }
+
+    /// One frame with everything it wears, as plain RGBA.
+    fn picture(&self, i: usize) -> Option<image::RgbaImage> {
         let (a, b) = *self.frames.get(i)?;
         let mut img = image::load_from_memory_with_format(&self.data[a..b], image::ImageFormat::WebP).ok()?.into_rgba8();
+        for o in &self.over {
+            let top = o.picture(i)?;
+            if top.dimensions() == img.dimensions() {
+                image::imageops::overlay(&mut img, &top, 0, 0);
+            }
+        }
+        Some(img)
+    }
+
+    /// A pack from disk, such as a pet the person made.
+    pub(crate) fn read(path: &std::path::Path) -> Option<Arc<Self>> {
+        const LIMIT: u64 = 40 * 1024 * 1024;
+        std::fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= LIMIT)?;
+        Self::parse(std::fs::read(path).ok()?.into()).map(Arc::new)
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub(crate) fn fps(&self) -> u16 {
+        self.fps
+    }
+
+    pub(crate) fn decode(&self, i: usize) -> Option<Arc<RenderImage>> {
+        let mut img = self.picture(i)?;
         for p in img.pixels_mut() {
             p.0.swap(0, 2);
         }
         Some(Arc::new(RenderImage::new([image::Frame::new(img)])))
     }
+}
+
+/// The first frame of a clip, sampled down once to `side` pixels. A small face
+/// drawn straight from the full frame looks jagged.
+pub fn portrait(name: &str, side: u32) -> Option<Arc<RenderImage>> {
+    type Kept = std::sync::Mutex<std::collections::HashMap<(String, u32), Arc<RenderImage>>>;
+    static KEPT: std::sync::OnceLock<Kept> = std::sync::OnceLock::new();
+    let mut kept = KEPT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let key = (name.to_string(), side);
+    if let Some(img) = kept.get(&key) {
+        return Some(img.clone());
+    }
+    let clip = Clip::load(name)?;
+    // Weighed by how solid each pixel is, or see-through ones would darken the edge.
+    let mut full = clip.picture(0)?;
+    for p in full.pixels_mut() {
+        let [r, g, b, a] = p.0.map(u32::from);
+        p.0 = [(b * a / 255) as u8, (g * a / 255) as u8, (r * a / 255) as u8, a as u8];
+    }
+    let mut img = image::imageops::resize(&full, side, side, image::imageops::FilterType::CatmullRom);
+    for p in img.pixels_mut() {
+        let a = u32::from(p.0[3]).max(1);
+        for c in &mut p.0[..3] {
+            *c = (u32::from(*c) * 255 / a).min(255) as u8;
+        }
+    }
+    let img = Arc::new(RenderImage::new([image::Frame::new(img)]));
+    kept.insert(key, img.clone());
+    Some(img)
 }
 
 #[derive(Default)]

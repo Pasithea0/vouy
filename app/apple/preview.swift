@@ -523,8 +523,8 @@ public func vouyStatusInstall(_ png: UnsafePointer<UInt8>?, _ len: Int, _ labels
         info.isEnabled = false
         menu.addItem(info)
         menu.addItem(NSMenuItem.separator())
-        for (i, tag) in [1, 2, 3].enumerated() where i + 1 < names.count {
-            let m = NSMenuItem(title: names[i + 1], action: #selector(StatusTarget.pick(_:)), keyEquivalent: "")
+        for (at, tag) in [(1, 1), (2, 2), (5, 4), (3, 3)] where at < names.count {
+            let m = NSMenuItem(title: names[at], action: #selector(StatusTarget.pick(_:)), keyEquivalent: "")
             m.target = statusTarget
             m.tag = tag
             menu.addItem(m)

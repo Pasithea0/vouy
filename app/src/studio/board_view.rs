@@ -615,7 +615,7 @@ impl BoardView {
             .items_center()
             .gap(px(6.))
             .children(colors.map(|c| {
-                div().occlude().p(px(4.)).flex().rounded(px(12.)).bg(t.menu).shadow_md().children(c).on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                div().occlude().p(px(4.)).flex().rounded(px(12.)).bg(t.menu).children(c).on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.menu = None;
                     cx.notify();
                 }))
@@ -630,7 +630,6 @@ impl BoardView {
                     .gap(px(1.))
                     .rounded(px(12.))
                     .bg(t.menu)
-                    .shadow_md()
                     .children(TOOLS.iter().map(|(k, ic, name, key)| {
                         tool(*ic, ic, self.tool == *k, cx).tooltip(tip(format!("{}  {}", tr(name), key.to_uppercase()))).on_click(cx.listener(move |this, _, window, cx| {
                             this.commit(cx);
@@ -876,7 +875,6 @@ impl gpui::Render for BoardView {
                     .p(px(8.))
                     .rounded(px(8.))
                     .bg(t.menu)
-                    .shadow_md()
                     .occlude()
                     .capture_action(cx.listener(|this, _: &Submit, window, cx| {
                         cx.stop_propagation();

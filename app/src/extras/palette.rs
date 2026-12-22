@@ -299,7 +299,6 @@ impl VouyApp {
             .flex_col()
             .rounded(px(20.))
             .bg(t.menu)
-            .shadow_lg()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_palette(cx)))
             .key_context("Picker")
             .on_action(cx.listener(|this, _: &PickUp, _, cx| this.move_palette(true, cx)))

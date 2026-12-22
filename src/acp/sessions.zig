@@ -2512,6 +2512,20 @@ fn sendAvailableCommands(state: *server.ServerState, alloc: Allocator, session_i
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
 }
 
+/// A session's new title alone.
+pub fn sendSessionTitle(state: *server.ServerState, alloc: Allocator, session_id: []const u8, title: []const u8) !void {
+    const updated_at = (try formatIso8601(alloc, std.math.clamp(io_mod.milliTimestamp(), 0, local_time.max_timestamp_ms))) orelse return error.TimestampOutOfRange;
+    defer alloc.free(updated_at);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll("{\"sessionId\":");
+    try writeJsonStr(session_id, &out.writer);
+    try out.writer.writeAll(",\"update\":");
+    try acp_types.writeSessionInfoUpdate(&out.writer, title, updated_at);
+    try out.writer.writeAll("}");
+    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+}
+
 pub fn sendActiveSessionInfoUpdate(state: *server.ServerState, alloc: Allocator) !void {
     const active = if (state.active_session) |*session| session else return;
     var metadata = try session_display_metadata.deriveFromHistory(

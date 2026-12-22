@@ -7,10 +7,14 @@ macro_rules! key {
 }
 
 mod app;
+mod backdrop;
+mod wardrobe;
 mod attention;
 mod bundled_skills;
 mod companion;
 mod office_preview;
+mod pet;
+mod pet_window;
 mod pip;
 mod computer;
 mod copilot;
@@ -76,6 +80,7 @@ mod view_memory;
 mod view_extensions;
 mod view_glide;
 mod view_onboarding;
+mod view_pet;
 mod view_right;
 mod view_settings;
 mod view_sidebar;

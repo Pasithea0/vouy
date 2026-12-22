@@ -1,7 +1,8 @@
 //! The relay: one goal, one teammate at a time, and a short baton between them.
 //!
-//! A leg is sent the goal, its own brief and the note from the leg before it.
-//! Nothing else travels, so the cost of a leg doesn't grow with the relay.
+//! A leg is sent the goal, its own brief, the note from the leg before it and one
+//! short line from each earlier teammate. The whole baton has a fixed cap, so the
+//! cost of a leg doesn't grow with the relay.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ pub const GOAL_CAP: usize = 4000;
 pub const EXTRA_CAP: usize = 600;
 const NOTE_CAP: usize = 600;
 const PROBLEM_CAP: usize = 700;
+const TRAIL_CAP: usize = 140;
 const RESULT_CAP: usize = 40_000;
 const DIFF_CAP: usize = 40_000;
 const MAX_FILES: usize = 40;
@@ -181,7 +183,7 @@ pub(crate) fn clip(s: &str, max: usize) -> String {
 
 /// One line of plain text: no control or invisible characters, and nothing that
 /// could close or open a block in the next prompt.
-fn clean(s: &str) -> String {
+pub(super) fn clean(s: &str) -> String {
     let mut out = String::with_capacity(s.len().min(4096));
     let mut gap = false;
     for c in s.chars() {
@@ -348,6 +350,8 @@ pub struct Handoff {
     pub note: String,
     pub problem: String,
     pub files: Vec<String>,
+    /// What the teammates before `from` last said, one line each.
+    pub trail: Vec<String>,
 }
 
 impl Handoff {
@@ -381,11 +385,17 @@ impl Handoff {
         if !files.is_empty() {
             out.push_str(&format!("\nFiles: {files}"));
         }
+        for line in &self.trail {
+            let line = clip(line, TRAIL_CAP);
+            if left(&out) > line.chars().count() + 9 {
+                out.push_str(&format!("\nEarlier, {line}"));
+            }
+        }
         out
     }
 
     fn to_value(&self) -> Value {
-        json!({"from": self.from, "pass": self.pass.key(), "note": self.note, "problem": self.problem, "files": self.files})
+        json!({"from": self.from, "pass": self.pass.key(), "note": self.note, "problem": self.problem, "files": self.files, "trail": self.trail})
     }
 
     fn from_value(v: &Value) -> Option<Self> {
@@ -395,16 +405,17 @@ impl Handoff {
             note: v["note"].as_str().unwrap_or("").into(),
             problem: v["problem"].as_str().unwrap_or("").into(),
             files: strings(&v["files"]),
+            trail: strings(&v["trail"]),
         })
     }
 }
 
-fn strings(v: &Value) -> Vec<String> {
+pub(super) fn strings(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
 
 /// Everything a leg is told.
-pub fn leg_prompt(mate: &Mate, goal: &str, handoff: Option<&Handoff>, attached: &[String], diff: Option<&Path>) -> String {
+pub fn leg_prompt(mate: &Mate, goal: &str, handoff: Option<&Handoff>, attached: &[String], diff: Option<&Path>, unchanged: bool) -> String {
     let mut s = mate.brief();
     s.push_str(&format!("\n\nGoal:\n{}", clip(goal.trim(), GOAL_CAP)));
     if !attached.is_empty() {
@@ -415,6 +426,9 @@ pub fn leg_prompt(mate: &Mate, goal: &str, handoff: Option<&Handoff>, attached: 
     }
     if let Some(p) = diff {
         s.push_str(&format!("\nThe diff to review is in {}", p.display()));
+    }
+    if unchanged {
+        s.push_str("\nNo file has changed in this relay so far, whatever the note says.");
     }
     let status = if mate.kind.reviews() { "pass, block (the Maker must fix it) or fail (you could not check)" } else { "pass or fail (you could not finish)" };
     s.push_str(&format!(
@@ -530,8 +544,8 @@ pub struct Relay {
     ahead: VecDeque<Step>,
     /// What the current leg was handed.
     pub handoff: Option<Handoff>,
-    /// Work goes back to the Maker once in a relay, whoever sends it.
-    pub sent_back: bool,
+    /// It was read back from disk in the middle of a leg.
+    pub cut_off: bool,
 }
 
 impl Relay {
@@ -539,7 +553,7 @@ impl Relay {
         let mut ahead: VecDeque<Step> = (0..mates.len()).map(|mate| Step { mate, pass: Pass::Forward }).collect();
         let step = ahead.pop_front()?;
         let created_ms = now_ms();
-        Some(Self { id: format!("relay-{created_ms}"), goal, cwd, attached, created_ms, mates, legs: vec![], state: State::Running, step: Some(step), ahead, handoff: None, sent_back: false })
+        Some(Self { id: format!("relay-{created_ms}"), goal, cwd, attached, created_ms, mates, legs: vec![], state: State::Running, step: Some(step), ahead, handoff: None, cut_off: false })
     }
 
     pub fn running(&self) -> bool {
@@ -561,6 +575,12 @@ impl Relay {
         out
     }
 
+    /// The last word from everyone but `from`, oldest first.
+    fn trail(&self, from: usize) -> Vec<String> {
+        let said = |i: usize, l: &Leg| l.mate != from && !l.note.is_empty() && !self.legs[i + 1..].iter().any(|later| later.mate == l.mate);
+        self.legs.iter().enumerate().filter(|(i, l)| said(*i, l)).map(|(_, l)| format!("{}: {}", clip(&clean(&self.mates[l.mate].name), 40), l.note)).collect()
+    }
+
     fn stop(&mut self, why: String) {
         self.state = State::Stopped(why);
     }
@@ -571,9 +591,12 @@ impl Relay {
         let Some(step) = self.step.filter(|_| self.running()) else { return };
         let mate = self.mates[step.mate].clone();
         let (state, problem) = (leg.state, leg.problem.clone());
+        // Each reviewer may send the work back once, so a relay always ends.
+        let sent_back = self.legs.iter().any(|l| l.mate == step.mate && l.state == LegState::Blocked);
         let mut files = leg.files.clone();
-        let note = leg.note.clone();
+        let mut note = leg.note.clone();
         self.legs.push(leg);
+        let trail = self.trail(step.mate);
         let changed = self.changed();
         if !changed.is_empty() {
             files = changed;
@@ -583,22 +606,25 @@ impl Relay {
             LegState::Failed => return self.stop(problem),
             LegState::Blocked => {
                 let maker = (0..self.mates.len()).find(|m| self.mates[*m].kind == Kind::Maker);
-                let Some(maker) = maker.filter(|_| !self.sent_back) else {
+                let Some(maker) = maker.filter(|_| !sent_back) else {
                     return self.stop(problem);
                 };
-                self.sent_back = true;
                 self.ahead.push_front(Step { mate: step.mate, pass: Pass::Recheck });
                 self.step = Some(Step { mate: maker, pass: Pass::Fix });
-                self.handoff = Some(Handoff { from: mate.name, pass: Pass::Fix, note, problem, files });
+                self.handoff = Some(Handoff { from: mate.name, pass: Pass::Fix, note, problem, files, trail });
                 return;
             }
             LegState::Passed | LegState::NoVerdict => {}
+        }
+        // Whoever comes next must know that nobody vouched for the work.
+        if state == LegState::NoVerdict {
+            note = format!("{} gave no clear verdict. {note}", clip(&clean(&mate.name), 60)).trim().to_string();
         }
         // The reviewer is told again what it asked for.
         let asked = self.handoff.take().filter(|h| h.pass == Pass::Fix).map(|h| h.problem).unwrap_or_default();
         self.step = self.ahead.pop_front();
         match self.step {
-            Some(next) => self.handoff = Some(Handoff { from: mate.name, pass: next.pass, note, problem: if next.pass == Pass::Recheck { asked } else { String::new() }, files }),
+            Some(next) => self.handoff = Some(Handoff { from: mate.name, pass: next.pass, note, problem: if next.pass == Pass::Recheck { asked } else { String::new() }, files, trail }),
             None => self.state = State::Done,
         }
     }
@@ -607,13 +633,18 @@ impl Relay {
     pub fn retry(&mut self) -> bool {
         let can = matches!(self.state, State::Stopped(_)) && self.step.is_some();
         if can {
+            self.cut_off = false;
             self.state = State::Running;
         }
         can
     }
 
-    pub fn prompt(&self, diff: Option<&Path>) -> Option<String> {
-        Some(leg_prompt(self.runner()?, &self.goal, self.handoff.as_ref(), &self.attached, diff))
+    /// `tracked` says that git would have shown a change.
+    pub fn prompt(&self, diff: Option<&Path>, tracked: bool) -> Option<String> {
+        let mate = self.runner()?;
+        let built = self.legs.iter().any(|l| self.mates[l.mate].kind == Kind::Maker);
+        let unchanged = tracked && built && mate.kind.reviews() && self.changed().is_empty();
+        Some(leg_prompt(mate, &self.goal, self.handoff.as_ref(), &self.attached, diff, unchanged))
     }
 
     pub fn tokens(&self) -> (u64, u64) {
@@ -635,7 +666,7 @@ impl Relay {
             "version": 1, "id": self.id, "goal": self.goal, "cwd": self.cwd, "attached": self.attached, "created_ms": self.created_ms,
             "mates": self.mates.iter().map(Mate::to_value).collect::<Vec<_>>(), "legs": self.legs.iter().map(Leg::to_value).collect::<Vec<_>>(),
             "state": state, "reason": reason, "step": self.step.as_ref().map(step), "ahead": self.ahead.iter().map(step).collect::<Vec<_>>(),
-            "handoff": self.handoff.as_ref().map(Handoff::to_value), "sent_back": self.sent_back,
+            "handoff": self.handoff.as_ref().map(Handoff::to_value),
         })
     }
 
@@ -664,7 +695,7 @@ impl Relay {
             step: step(&v["step"]),
             ahead: v["ahead"].as_array().map(|a| a.iter().filter_map(step).collect()).unwrap_or_default(),
             handoff: Handoff::from_value(&v["handoff"]),
-            sent_back: v["sent_back"].as_bool().unwrap_or(false),
+            cut_off: !matches!(v["state"].as_str(), Some("done" | "stopped")),
             mates,
         })
     }
@@ -753,6 +784,11 @@ impl Settings {
         }
     }
 
+    /// What a teammate looks like. Its kind's own character unless the person dressed it.
+    pub fn look(&self, id: &str, kind: Kind) -> String {
+        self.0["characters"][id]["look"].as_str().filter(|l| crate::wardrobe::valid(l)).unwrap_or(kind.key()).to_string()
+    }
+
     /// Who runs, by id. Someone who is gone is left out, and so is an empty list.
     pub fn lineup(&self, cast: &[BotProfile]) -> Vec<String> {
         let saved: Option<Vec<String>> = self.0["lineup"].is_array().then(|| strings(&self.0["lineup"]));
@@ -766,6 +802,29 @@ impl Settings {
 
     pub fn project(&self) -> Option<String> {
         self.0["project"].as_str().filter(|p| Path::new(p).is_dir()).map(str::to_string)
+    }
+
+    /// Teammates may write first about things that really happened. It costs nothing, so it starts on.
+    pub fn talks_first(&self) -> bool {
+        self.0["talks_first"].as_bool().unwrap_or(true)
+    }
+
+    /// The model words those messages. It costs a call each, so it starts off.
+    pub fn own_words(&self) -> bool {
+        self.0["own_words"].as_bool().unwrap_or(false)
+    }
+
+    pub fn set_flag(&mut self, key: &str, on: bool) {
+        self.0[key] = json!(on);
+    }
+
+    /// When the person last looked at the chat.
+    pub fn seen_ms(&self) -> u64 {
+        self.0["seen_ms"].as_u64().unwrap_or(0)
+    }
+
+    pub fn set_seen(&mut self, ms: u64) {
+        self.0["seen_ms"] = json!(ms);
     }
 
     pub fn set_project(&mut self, path: &str) {
@@ -851,6 +910,35 @@ fn diff_of(cwd: &Path, files: &[String]) -> Option<String> {
     (!out.trim().is_empty()).then_some(out)
 }
 
+/// Edits in a git folder that nobody committed yet, counted from tracked files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Work {
+    pub files: Vec<String>,
+    pub added: u64,
+    pub removed: u64,
+    /// When the newest of them was last written.
+    pub newest_ms: u64,
+}
+
+pub fn uncommitted(cwd: &Path) -> Option<Work> {
+    let root = PathBuf::from(String::from_utf8_lossy(&git(cwd, &["rev-parse", "--show-toplevel"])?).trim());
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    let mut work = Work::default();
+    let out = git(&root, &["diff", "HEAD", "--numstat", "-z", "--no-renames", "--no-ext-diff"])?;
+    for line in String::from_utf8_lossy(&out).split('\0') {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        work.added += added.trim().parse::<u64>().unwrap_or(0);
+        work.removed += removed.parse::<u64>().unwrap_or(0);
+        let written = std::fs::metadata(root.join(path)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        work.newest_ms = work.newest_ms.max(written.map(|d| d.as_millis() as u64).unwrap_or(0));
+        work.files.push(path.to_string());
+    }
+    Some(work)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LegEvent {
     /// Someone else is writing in the same folder.
@@ -885,11 +973,11 @@ pub fn run_leg(relay: &Relay, fallback_model: Option<String>, cancel: Arc<Atomic
         write_atomic(&path, &text).ok().map(|_| path)
     });
     let before = writes.then(|| Snapshot::take(&cwd)).flatten();
-    let prompt = relay.prompt(diff.as_deref())?;
+    let prompt = relay.prompt(diff.as_deref(), git(&cwd, &["rev-parse", "--show-toplevel"]).is_some_and(|o| !o.is_empty()))?;
     // Pictures go to whoever looks first and whoever builds from them.
     let images: &[String] = if relay.handoff.is_none() || mate.kind == Kind::Maker { &relay.attached } else { &[] };
     let model = mate.model.clone().or(fallback_model);
-    let run = super::run_engine(super::build_ask_command(model.as_deref(), &cwd, &prompt, images, !writes), !writes, cancel, |e| on_event(LegEvent::Run(e)));
+    let run = super::run_engine(super::build_ask_command(model.as_deref(), &cwd, &prompt, images, !writes, None), !writes, cancel, |e| on_event(LegEvent::Run(e)));
     if let Some(path) = diff {
         let _ = std::fs::remove_file(path);
     }

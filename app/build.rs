@@ -83,6 +83,7 @@ fn main() {
 fn build_apple_preview(manifest: &PathBuf) {
     println!("cargo:rerun-if-changed=apple/preview.swift");
     println!("cargo:rerun-if-changed=apple/glide_hud.swift");
+    println!("cargo:rerun-if-changed=apple/pet.swift");
     println!("cargo:rerun-if-changed=apple/objc_try.m");
     let query = |program: &str, args: &[&str]| -> Option<String> {
         let out = Command::new(program).args(args).output().ok()?;
@@ -112,6 +113,7 @@ fn build_apple_preview(manifest: &PathBuf) {
         .arg(&sdk)
         .arg(&source)
         .arg(&glide_source)
+        .arg(manifest.join("apple/pet.swift"))
         .arg("-o")
         .arg(out.join("libvouypreview.a"))
         .status();

@@ -852,6 +852,8 @@ impl Element for TextElement {
                 caret = Some(fill(Bounds::new(point(bounds.left() + x - scroll_x, y), size(px(2.), px(22.))), cx.global::<Theme>().text));
             }
         }
+        // Keeps the caret off the first letter of the placeholder.
+        if input.is_empty() { scroll_x = px(-4.); }
         let mut selection = vec![];
         for (row, (start, line)) in lines.iter().enumerate() {
             let a = selected_range.start.saturating_sub(*start).min(line.text.len());

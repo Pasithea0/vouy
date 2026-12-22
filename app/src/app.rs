@@ -84,10 +84,11 @@ pub struct VouyApp {
     pub projects: Vec<Project>,
     pub projects_hidden: bool,
     pub sky_origin: std::rc::Rc<std::cell::Cell<gpui::Point<gpui::Pixels>>>,
-    pub sky_hover: Option<(f32,f32,std::time::Instant)>,
-    pub sky_wave: Option<(f32,f32,std::time::Instant)>,
+    pub sky_hover: Option<(f32, f32, Instant)>,
+    pub sky_wave: Option<(f32, f32, Instant)>,
+    pub glyph_cache: crate::backdrop::GlyphCache,
+    pub setup_langs: bool,
     pub wave_clock: Instant,
-    pub glyph_cache: crate::view_chat::GlyphCache,
     pub pixel_active: bool,
     pub backdrop_idx: usize,
     pub idea_offset: usize,
@@ -285,8 +286,9 @@ impl VouyApp {
         })
         .detach();
         cx.set_global(crate::markdown::LinkRequest(None, 0));
-        cx.defer_in(window, |app, _, cx| {
+        cx.defer_in(window, |app, window, cx| {
             app.start_tray(cx);
+            crate::view_pet::attach(window.window_handle(), cx);
             if crate::update::auto() {
                 app.check_update(true, cx);
             }
@@ -462,8 +464,9 @@ impl VouyApp {
             sky_origin: Default::default(),
             sky_hover: None,
             sky_wave: None,
-            wave_clock: Instant::now(),
             glyph_cache: Default::default(),
+            setup_langs: false,
+            wave_clock: Instant::now(),
             pixel_active: false,
             backdrop_idx: (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as usize).unwrap_or(0)) % 10,
             collapsed,
@@ -1294,6 +1297,11 @@ impl VouyApp {
                     return;
                 }
                 app.checkpoint_heard(&sid, res.is_ok());
+                // The engine reports a turn that failed as an ordinary reply.
+                let refused = res.as_ref().is_ok_and(|r| matches!(r["stopReason"].as_str(), Some("refusal" | "refused")));
+                if refused {
+                    crate::view_pet::failed(&sid, cx);
+                }
                 app.checkpoint_end(&sid, cx);
                 if let Some(s) = app.sessions.get_mut(&sid) {
                     s.running = false;
@@ -1332,7 +1340,7 @@ impl VouyApp {
                     if app.active.as_deref() != Some(sid.as_str()) || cx.active_window().is_none() {
                         app.unseen.insert(sid.clone());
                     }
-                    let ok = res.is_ok();
+                    let ok = res.is_ok() && !refused;
                     if let Err(e) = res {
                         s.items.push(Item::Error(e));
                     }
@@ -1511,6 +1519,10 @@ impl VouyApp {
         use crate::tray::Pick;
         if pick == Pick::Quit {
             cx.quit();
+            return;
+        }
+        if pick == Pick::Pet {
+            crate::view_pet::flip(cx);
             return;
         }
         cx.activate(true);
@@ -2539,6 +2551,7 @@ impl VouyApp {
         crate::computer::hide_overlay();
         if let Some(s) = self.active.as_ref().and_then(|id| self.sessions.get_mut(id)) {
             s.queue.clear();
+            if s.running { crate::view_pet::stopped(&s.id, cx); }
             self.undo.cancel(&s.id);
             s.engine.notify("session/cancel", json!({"sessionId": s.id}));
             if let Some(p) = s.permission.take() {
