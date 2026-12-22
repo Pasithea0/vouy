@@ -1,6 +1,7 @@
 import { cp } from "node:fs/promises";
 import { join } from "node:path";
 import { Glob } from "bun";
+import { addSponsorsToMenu } from "./menu";
 
 const here = import.meta.dir;
 const out = join(here, "../../wiki/out");
@@ -67,6 +68,7 @@ if (!map.includes("https://vo.uy/sponsors")) {
   await Bun.write(sitemap, map.replace("</urlset>", "<url>\n<loc>https://vo.uy/sponsors</loc>\n</url>\n</urlset>"));
 }
 
+await addSponsorsToMenu(out);
 await cp(join(here, "sponsors.html"), join(out, "sponsors.html"));
 await cp(join(here, "sponsors"), join(out, "sponsors"), { recursive: true });
 await cp(join(here, "landing"), join(out, "landing"), { recursive: true });

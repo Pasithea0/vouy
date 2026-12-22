@@ -192,9 +192,7 @@ The [complete guide](VOUY_GUIDE.md) covers every feature, tool and command.
 
 ## Sponsors
 
-<a href="https://memorabl.es" rel="sponsored noopener"><strong>Memorables</strong></a>: a hand-picked library of web, interface, motion, 3D and branding work, with every piece credited to the person who made it.
-
-Want to sponsor Vouy? [Open an issue](https://github.com/mohameodo/vouy/issues/new?title=Sponsor%20Vouy) and tell us who you are. Issues are public, so leave out private details.
+Vouy is looking for its first sponsor. Want your name here? [Send us a message](https://vo.uy/sponsors#ask).
 
 ---
 
