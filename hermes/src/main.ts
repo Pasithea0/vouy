@@ -8,12 +8,18 @@
 import { pathToFileURL } from 'node:url'
 import { loadConfig, resolveConnection } from './config.ts'
 import type { Auth } from './config.ts'
+import type { Minter } from './tickets.ts'
 import { AcpServer } from './acp.ts'
 import { runCli } from './cli.ts'
 import type { HermesApi } from './types.ts'
 
-type ConnectOptions = { url?: string; auth?: Auth; profile?: string }
-type ConnectFn = (options: ConnectOptions) => Promise<HermesApi>
+type MinterFn = () => Promise<Minter | null>
+type ConnectOptions = { url?: string; auth?: Auth; profile?: string; minter?: MinterFn }
+type ConnectFn = ((options: ConnectOptions) => Promise<HermesApi>) & {
+  /** `localMinter` from connect.ts: the local ticket issuer, when this machine has one. */
+  localMinter?: MinterFn
+}
+type ConnectModule = { connect: ConnectFn }
 
 function fail(text: string): void {
   process.stderr.write(`[vouy-hermes] ${text}\n`)
@@ -24,7 +30,7 @@ function fail(text: string): void {
  * `connect({url, auth, profile}) -> HermesApi`; the other names are tolerated so the two layers
  * can land in either order.
  */
-async function loadConnect(): Promise<ConnectFn> {
+async function loadConnect(): Promise<ConnectModule> {
   let module: Record<string, unknown>
   try {
     // `connect.ts` belongs to the connection layer and may not exist in this worktree yet; the
@@ -46,7 +52,11 @@ async function loadConnect(): Promise<ConnectFn> {
       'src/connect.ts does not export connect(). It must export connect({url, auth, profile}) returning a HermesApi.'
     )
   }
-  return candidate as ConnectFn
+  const minter = module.localMinter
+  const fn = candidate as ConnectFn
+  // Local connections want REST as well as the socket, and only the minter can give both.
+  if (typeof minter === 'function') fn.localMinter = minter as MinterFn
+  return { connect: fn }
 }
 
 async function acp(): Promise<number> {
@@ -56,9 +66,9 @@ async function acp(): Promise<number> {
   // that gateway is, so a local install starts with nothing configured. A remote one needs an
   // address, and connect() says so in one line.
 
-  let connect: ConnectFn
+  let layer: ConnectModule
   try {
-    connect = await loadConnect()
+    layer = await loadConnect()
   } catch (err) {
     fail(err instanceof Error ? err.message : String(err))
     return 1
@@ -66,7 +76,12 @@ async function acp(): Promise<number> {
 
   let api: HermesApi
   try {
-    api = await connect({ url, auth, profile: config.agent })
+    api = await layer.connect({
+      url,
+      auth,
+      profile: config.agent,
+      minter: layer.connect.localMinter,
+    } as ConnectOptions)
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err)
     fail(url ? `could not connect to ${url}: ${detail}` : detail)

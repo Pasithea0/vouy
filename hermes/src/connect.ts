@@ -7,6 +7,8 @@
 import { spawn } from 'node:child_process'
 import { normalizeUrl, resolveConnection, type Auth } from './config.ts'
 import { ConnectError, startGateway, type AttachResult, type ConnectErrorCode } from './gateway.ts'
+import { openTicketMinter } from './tickets.ts'
+import type { Minter } from './tickets.ts'
 import type { HermesApi } from './types.ts'
 
 export { ConnectError }
@@ -141,6 +143,21 @@ export type ConnectOptions = {
   auth?: Auth
   /** Test seam for the local ticket, and for a launcher that already holds one. */
   attach?: () => Promise<AttachResult>
+  /** Test seam for `hermes gateway tickets --serve`; `null` pretends the machine has no minter. */
+  minter?: (() => Promise<Minter | null>) | null
+}
+
+/**
+ * The local ticket minter, or `null` when this machine cannot serve one. Entry points pass this as
+ * `connect({minter: localMinter})`; it is not the library default, so a caller is never quietly
+ * given a credential for whatever gateway happens to be running here.
+ */
+export async function localMinter(): Promise<Minter | null> {
+  try {
+    return await openTicketMinter()
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -155,15 +172,28 @@ export async function connect(options: ConnectOptions = {}): Promise<HermesApi> 
 
   let target = url
   let firstTicket: AttachResult | undefined
+  let minter: Minter | undefined
 
   if (auth.mode === 'local') {
-    // The ticket is the socket credential, and its address tells us where this machine's gateway is.
-    firstTicket = await attach()
-    const offered = httpOriginOf(firstTicket.url)
-    if (target && normalizeUrl(target) !== normalizeUrl(offered)) {
-      throw new ConnectError('needs-auth', `hermes gateway attach offered ${offered}, not ${target}.`)
+    // `hermes gateway tickets --serve` mints both credentials this needs: `interactive` for the
+    // socket and `native-http` for the dashboard API. A gated dashboard refuses REST to anything
+    // else, so it is the difference between agents working and the whole app working.
+    minter = options.minter ? await options.minter() : undefined
+    if (minter) {
+      const offered = normalizeUrl(minter.origin)
+      if (target && normalizeUrl(target) !== offered) {
+        throw new ConnectError('needs-auth', `hermes gateway tickets offered ${offered}, not ${target}.`)
+      }
+      target = target ?? offered
+    } else {
+      // An older Hermes, or no `hermes` on PATH: the socket still opens through `attach`.
+      firstTicket = await attach()
+      const offered = httpOriginOf(firstTicket.url)
+      if (target && normalizeUrl(target) !== normalizeUrl(offered)) {
+        throw new ConnectError('needs-auth', `hermes gateway attach offered ${offered}, not ${target}.`)
+      }
+      target = target ?? offered
     }
-    target = target ?? offered
   }
 
   if (!target) {
@@ -184,6 +214,7 @@ export async function connect(options: ConnectOptions = {}): Promise<HermesApi> 
       sameMachine: auth.mode === 'local',
       attach,
       firstTicket,
+      minter,
     })
   } catch (error) {
     if (error instanceof ConnectError) throw error

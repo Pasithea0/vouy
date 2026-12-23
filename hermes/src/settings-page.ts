@@ -8,7 +8,7 @@
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { configPath, loadConfig, patchConfig, resolveConnection, type Auth, type Config } from './config.ts'
-import { connect as openConnection, probe, type ProbeReport } from './connect.ts'
+import { connect as openConnection, localMinter, probe, type ProbeReport } from './connect.ts'
 import { entries as memoryEntries, edit as editMemory, forget as forgetMemory, type Entries } from './memory.ts'
 import {
   approve as decideSender,
@@ -25,6 +25,7 @@ import {
   type PairingStatus,
   type PairingStep,
 } from './pairing.ts'
+import type { Minter } from './tickets.ts'
 import type { Agent, Chat, HermesApi } from './types.ts'
 
 /** A request this page refuses, worded for the person who typed it. */
@@ -40,7 +41,12 @@ const MESSAGES = 20
 
 export type PageDeps = {
   probe: (url: string) => Promise<ProbeReport>
-  connect: (options: { url?: string; auth?: Auth; profile?: string }) => Promise<HermesApi>
+  connect: (options: {
+    url?: string
+    auth?: Auth
+    profile?: string
+    minter?: () => Promise<Minter | null>
+  }) => Promise<HermesApi>
   loadConfig: () => Config
   patchConfig: (patch: Partial<Config>) => Config
 }
@@ -61,7 +67,7 @@ type InFlight = { platform: string; handle: string; step: PairingStep; status?: 
 export async function startSettings(options: SettingsOptions = {}): Promise<SettingsServer> {
   const deps: PageDeps = {
     probe: options.probe ?? probe,
-    connect: options.connect ?? openConnection,
+    connect: options.connect ?? ((config) => openConnection({ ...config, minter: config.minter ?? localMinter })),
     loadConfig: options.loadConfig ?? loadConfig,
     patchConfig: options.patchConfig ?? patchConfig,
   }

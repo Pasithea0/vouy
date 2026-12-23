@@ -6,7 +6,7 @@
 // place one is written, and here it is only ever reported as set or not set.
 
 import { configPath, loadConfig, patchConfig, resolveConnection, type Auth, type Config } from './config.ts'
-import { connect as openConnection, probe, type ProbeReport } from './connect.ts'
+import { connect as openConnection, localMinter, probe, type ProbeReport } from './connect.ts'
 import { isMissingMethod } from './gateway.ts'
 import { list as listAgents } from './profiles.ts'
 import { edit as editMemory, entries as memoryEntries, forget as forgetMemory, type Entries } from './memory.ts'
@@ -29,6 +29,7 @@ import {
   type PairingStep,
 } from './pairing.ts'
 import { startSettings, type SettingsServer } from './settings-page.ts'
+import type { Minter } from './tickets.ts'
 import type { HermesApi } from './types.ts'
 
 const USAGE = `Usage: vouy-hermes <command> [options]
@@ -126,7 +127,12 @@ const COMMANDS: Record<string, { spec: Spec; run: (args: Args, io: Io) => Promis
  * the two writers, so a command can be checked without a gateway, a network or a real terminal.
  */
 export type Io = {
-  connect: (options: { url?: string; auth?: Auth; profile?: string }) => Promise<HermesApi>
+  connect: (options: {
+    url?: string
+    auth?: Auth
+    profile?: string
+    minter?: () => Promise<Minter | null>
+  }) => Promise<HermesApi>
   probe: (url: string) => Promise<ProbeReport>
   loadConfig: () => Config
   patchConfig: (patch: Partial<Config>) => Config
@@ -141,7 +147,8 @@ export type Io = {
 }
 
 const DEFAULTS: Io = {
-  connect: (options) => openConnection(options),
+  // The minter is what lets a local connection reach the dashboard API, not just the socket.
+  connect: (options) => openConnection({ ...options, minter: options.minter ?? localMinter }),
   probe,
   loadConfig,
   patchConfig,

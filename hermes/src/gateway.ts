@@ -18,6 +18,7 @@ import type {
   HermesEvent,
   Unsubscribe,
 } from './types.ts'
+import type { Minter } from './tickets.ts'
 
 const DIAL_TIMEOUT_MS = 10_000
 const RPC_TIMEOUT_MS = 30_000
@@ -78,6 +79,11 @@ export type GatewayOptions = {
   attach?: () => Promise<AttachResult>
   /** A ticket minted moments ago by `connect.ts`, so the first dial does not spend another. */
   firstTicket?: AttachResult
+  /**
+   * `hermes gateway tickets --serve` on this machine. Gives the local connection a REST credential
+   * as well as the socket one; without it, a gated dashboard answers 401 to every dashboard call.
+   */
+  minter?: Minter
 }
 
 type Frame = {
@@ -334,7 +340,10 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
   async function restHeaders(): Promise<Record<string, string>> {
     if (typeof token === 'string' && token) return { 'x-hermes-session-token': token }
     if (login) return { authorization: `Bearer ${await bearer()}` }
-    // Local: the attach ticket admits the socket. A dashboard with auth off takes REST as it is.
+    // Local: tickets are single-use, so one is minted per request. `interactive` opens the socket
+    // only; the dashboard takes `native-http` ones.
+    if (options.minter) return { 'x-hermes-gateway-ticket': await options.minter.mint('native-http') }
+    // No minter: a dashboard with auth off takes REST as it is.
     return {}
   }
 
@@ -347,6 +356,13 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
       return {
         query: ['ticket', ticket],
         // The socket wants the ticket as a subprotocol, not only in the query string.
+        protocols: ['hermes-gateway-v1', `hermes-gateway-ticket.${ticket}`],
+      }
+    }
+    if (options.minter) {
+      const ticket = await options.minter.mint('interactive')
+      return {
+        query: ['ticket', ticket],
         protocols: ['hermes-gateway-v1', `hermes-gateway-ticket.${ticket}`],
       }
     }
@@ -887,8 +903,9 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     body?: unknown,
   ): Promise<unknown> {
     if (!path.startsWith('/')) throw new Error('REST paths start with a slash.')
-    const headers = await restHeaders()
     for (let attempt = 0; ; attempt++) {
+      // Per attempt: a local ticket is spent by the call that used it.
+      const headers = await restHeaders()
       const init: RequestInit = { method, headers }
       if (body !== undefined) {
         headers['content-type'] = 'application/json'
@@ -899,7 +916,6 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
         if (login) {
           // The access token may have expired between the check and the call.
           session = null
-          headers.authorization = `Bearer ${await bearer()}`
           continue
         }
         throw credentialError()
@@ -920,6 +936,8 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     closed = true
     clearTimeout(redialTimer)
     clearInterval(pingTimer)
+    // The minter is a child process of ours; leaving it behind would keep a ticket issuer running.
+    options.minter?.close()
     rejectAll(new Error('Closed'))
     const ws = socket
     socket = undefined

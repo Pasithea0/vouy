@@ -177,6 +177,48 @@ test('password mode reports a refused sign-in', async () => {
   })
 })
 
+test('local mode asks the minter for both a socket ticket and a REST ticket', async () => {
+  await withFake({ ticketAuth: true }, async (fake) => {
+    // What `hermes gateway tickets --serve` gives: one ticket per purpose, each spent by its call.
+    const asked: string[] = []
+    let restCount = 0
+    const minter = {
+      origin: fake.url,
+      profileId: null,
+      mint: async (purpose: string = 'native-http') => {
+        asked.push(purpose)
+        if (purpose === 'interactive') return `socket-${asked.length}`
+        restCount += 1
+        return `rest-${restCount}`
+      },
+      close: () => {},
+    }
+
+    const api = await connect({ minter: async () => minter })
+    try {
+      assert.equal(api.connection.url, fake.url)
+      assert.equal(api.connection.auth, 'local')
+      assert.deepEqual(asked, ['interactive'])
+
+      await api.rest('GET', '/api/status')
+      // A ticket authorises one call, so every call mints its own.
+      await api.rest('GET', '/api/status')
+      assert.deepEqual(asked, ['interactive', 'native-http', 'native-http'])
+
+      const upgrade = fake.requests.find((request) => request.method === 'UPGRADE')
+      assert.equal(upgrade?.headers['sec-websocket-protocol'], 'hermes-gateway-v1, hermes-gateway-ticket.socket-1')
+      // The probe during connect asks /api/status too; it is not a dashboard call.
+      const calls = fake.requests.filter((request) => request.headers['x-hermes-gateway-ticket'] !== undefined)
+      assert.deepEqual(
+        calls.map((call) => call.headers['x-hermes-gateway-ticket']),
+        ['rest-1', 'rest-2'],
+      )
+    } finally {
+      api.close()
+    }
+  })
+})
+
 test('local mode mints through hermes gateway attach and re-mints after a drop', async () => {
   await withFake({ ticketAuth: true }, async (fake) => {
     const attachUrl = fake.url.replace(/^http/, 'ws') + '/api/ws'
