@@ -1,19 +1,16 @@
 // Entry point. The GUI runs exactly one command: `vouy-hermes acp`.
 //
 // Wiring only: read the saved config, open the Hermes connection, hand the result to the ACP
-// server on stdio. The connect layer is imported lazily so this file still loads (and reports a
-// clear error) when src/connect.ts has not been written yet.
+// server on stdio. Every other command belongs to cli.ts, which owns its own usage text and exit
+// codes. The connect layer is imported lazily so this file still loads (and reports a clear error)
+// when src/connect.ts has not been written yet.
 
 import { pathToFileURL } from 'node:url'
 import { loadConfig, resolveConnection } from './config.ts'
 import type { Auth } from './config.ts'
 import { AcpServer } from './acp.ts'
+import { runCli } from './cli.ts'
 import type { HermesApi } from './types.ts'
-
-const USAGE = `Usage: vouy-hermes acp
-
-  acp    Speak Agent Client Protocol on stdin/stdout (what Vouy runs)
-`
 
 type ConnectOptions = { url?: string; auth?: Auth; profile?: string }
 type ConnectFn = (options: ConnectOptions) => Promise<HermesApi>
@@ -94,13 +91,9 @@ async function acp(): Promise<number> {
 async function main(argv: string[]): Promise<number> {
   const [command = 'acp'] = argv
   if (command === 'acp') return acp()
-  if (command === '-h' || command === '--help' || command === 'help') {
-    process.stdout.write(USAGE)
-    return 0
-  }
-  fail(`unknown command "${command}".`)
-  process.stderr.write(USAGE)
-  return 2
+  // The command line prints its own usage and its own one-line failures, so nothing is duplicated
+  // here: an unknown command is its problem to report, with exit code 2.
+  return runCli(argv)
 }
 
 // Only run when executed; importing this file (a test, a bundler) must not start a server.
