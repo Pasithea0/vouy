@@ -175,6 +175,11 @@ export class StubHermes implements HermesApi {
   async rpc(method: string, params?: Record<string, unknown>): Promise<unknown> {
     this.rpcCalls.push({ method, params })
     if (method === 'model.options') return this.catalog
+    if (method === 'session.undo') {
+      if (this.undoUnsupported) throw new Error('unknown method: session.undo — not available on this Hermes backend')
+      return { removed: this.undoRemoved }
+    }
+    if (method === 'session.save') return { file: '/tmp/vouy-save.md' }
     if (method === 'config.set') return { key: params?.key, value: params?.value }
     if (method === 'clarify.respond') return { answered: true }
     if (method === 'delegation.status') return this.delegation
@@ -233,6 +238,23 @@ export class StubHermes implements HermesApi {
     this.commandsCalls.push({ ...options })
     return this.commandList.map(command => ({ ...command }))
   }
+
+  /** The unflattened catalogue; `null` pretends the gateway is too old to have one. */
+  catalogValue: Record<string, unknown> | null = null
+
+  /** How many turns `session.undo` claims to have removed. */
+  undoRemoved = 1
+
+  /** True pretends this Hermes has no `session.undo` at all, as a real 1.0.8 gateway does. */
+  undoUnsupported = false
+
+  async commandCatalog(options: { profile?: string; sessionId?: string } = {}): Promise<Record<string, unknown>> {
+    this.catalogCalls.push({ ...options })
+    if (!this.catalogValue) throw new Error('stub has no catalogue')
+    return this.catalogValue
+  }
+
+  readonly catalogCalls: { profile?: string; sessionId?: string }[] = []
 
   async dispatchCommand(sessionId: string, text: string, profile?: string): Promise<Record<string, unknown>> {
     this.dispatched.push({ sessionId, text, ...(profile ? { profile } : {}) })

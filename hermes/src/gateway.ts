@@ -1350,6 +1350,26 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     return { read }
   }
 
+  /**
+   * The catalogue before it is flattened: what each command takes, its aliases, retired names,
+   * and whether the gateway will run it at all for a shared session.
+   */
+  async function commandCatalog(
+    options: { profile?: string; sessionId?: string } = {},
+  ): Promise<Record<string, unknown>> {
+    const params: Record<string, unknown> = {}
+    if (options.profile) params.profile = options.profile
+    if (options.sessionId) params.session_id = options.sessionId
+    try {
+      const out = await rpc('commands.catalog', params)
+      if (isRecord(out)) return out
+    } catch (error) {
+      if (!isMissingMethod(error)) throw surfaceFailure('commands.catalog', 'list its commands', error)
+    }
+    // No catalogue is a state, not a failure: the caller falls back to the names `commands()` has.
+    return {}
+  }
+
   async function commands(options: { profile?: string; sessionId?: string } = {}): Promise<Command[]> {
     const params: Record<string, unknown> = {}
     if (options.profile) params.profile = options.profile
@@ -1889,6 +1909,7 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     inbox,
     inboxRead,
     commands,
+    commandCatalog,
     dispatchCommand,
     eventsSince,
     readDataUrl,

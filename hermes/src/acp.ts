@@ -8,6 +8,9 @@ import { createInterface } from 'node:readline'
 import type { Readable, Writable } from 'node:stream'
 import type { Approval, Chat, Command, HermesApi, HermesEvent } from './types.ts'
 import type { AcpUpdate, ClarifyQuestion, ModelCatalog, Mode } from './acp-map.ts'
+// The slash catalogue, resolved the way Hermes's own clients resolve it: aliases, retired names,
+// and the commands the gateway will not run for a shared session at all.
+import { palette, parseCatalog, resolveCommand, type Catalog, type LocalPlan, type Resolution } from './commands.ts'
 import {
   ChildView,
   SessionMapper,
@@ -134,6 +137,8 @@ type Session = {
   turn?: Turn
   /** The gateway's command catalogue, fetched once: the composer's list and what `/x` may run. */
   commands?: Command[]
+  /** The same catalogue unflattened: what `/x` takes, its aliases, and what may not be dispatched. */
+  catalog?: Catalog
   /** Where this chat's context went, fetched at most once and then carried on every meter update. */
   breakdown?: Json
   breakdownPending?: boolean
@@ -549,28 +554,79 @@ export class AcpServer {
       return
     }
     if (session.turn) {
+      // One command still makes sense mid-turn: the one that ends it. Anything else is steering.
+      const stop = attachments.length ? null : await this.resolveAt(session, text)
+      if (stop?.kind === 'local' && stop.plan.call === 'session.interrupt') {
+        try {
+          await this.api.interrupt(session.hermesId, session.profile)
+        } catch (err) {
+          this.replyError(id, INTERNAL_ERROR, `Hermes would not stop the turn: ${message(err)}`)
+          return
+        }
+        if (this.client.notices) this.notifyUpdate(session, notice('info', 'Stopped', 'The turn is ending.'))
+        this.reply(id, { stopReason: 'end_turn' })
+        return
+      }
       await this.steer(id, session, text, attachments)
       return
     }
     // A line that is only a command belongs to Hermes. With a pasted file on it, it is a turn:
     // the file has nowhere to go in a command, and dropping it silently is worse than ignoring `/`.
-    const command = attachments.length ? null : await this.commandAt(session, text)
-    if (command) {
-      await this.runCommand(id, session, text)
+    const command = attachments.length ? null : await this.resolveAt(session, text)
+    if (command?.kind === 'dispatch') {
+      await this.runCommand(id, session, command.name + (command.args ? ` ${command.args}` : ''))
+      return
+    }
+    if (command?.kind === 'local') {
+      await this.runLocal(id, session, command.name, command.plan)
+      return
+    }
+    // A retired name is answered, not sent: the notice says what replaced it.
+    if (command?.kind === 'retired') {
+      await this.runLocal(id, session, text.trim(), { call: 'none', notice: command.notice })
       return
     }
     await this.runTurn(id, session, text, attachments)
   }
 
-  /** The command a `/name …` prompt names, when the gateway's catalogue has that name. */
-  private async commandAt(session: Session, text: string): Promise<string | null> {
+  /** What a `/name …` prompt resolves to, by the gateway's own rules for names and aliases. */
+  private async resolveAt(session: Session, text: string): Promise<Resolution | null> {
     const trimmed = text.trim()
     if (!trimmed.startsWith('/')) return null
-    const name = trimmed.slice(1).split(/\s/, 1)[0]?.toLowerCase()
-    if (!name) return null
+    const catalog = await this.catalogFor(session)
+    const resolution = resolveCommand(catalog, trimmed)
+    return resolution.kind === 'unknown' ? null : resolution
+  }
+
+  /** The unflattened catalogue, fetched once per session; a failure is not cached. */
+  private async catalogFor(session: Session): Promise<Catalog> {
+    if (session.catalog) return session.catalog
+    try {
+      const raw = await this.api.commandCatalog({ sessionId: session.hermesId })
+      const catalog = parseCatalog(raw)
+      if (catalog.entries.size) {
+        session.catalog = catalog
+        return catalog
+      }
+    } catch (err) {
+      debug(`command catalog unavailable: ${message(err)}`)
+    }
+    // A gateway older than the catalogue still lists its names: those are dispatchable by
+    // definition, which is all the resolver needs to send `/title x` where it belongs.
     const commands = await this.commandsFor(session)
-    const known = commands.find(command => command.name.replace(/^\//, '').toLowerCase() === name)
-    return known ? known.name : null
+    if (commands.length) {
+      const fallback = parseCatalog({
+        pairs: commands.map(command => [command.name, command.description]),
+        commands: Object.fromEntries(commands.map(command => [command.name, {
+          argument_mode: null,
+          slash_exec: true,
+          ...(command.hint ? { hint: command.hint } : {})
+        }]))
+      })
+      return fallback
+    }
+    // Nothing to resolve against: every line becomes an ordinary turn, which is the old behaviour.
+    return parseCatalog({})
   }
 
   /** The catalogue, fetched once per session. A failure is not cached: the next prompt asks again. */
@@ -590,6 +646,23 @@ export class AcpServer {
 
   /** Hermes's command names carry a leading slash; ACP wants the bare name. */
   private async announceCommands(session: Session): Promise<void> {
+    // The unflattened catalogue carries the choices each command takes, so the composer can show
+    // `/backup snapshot` rather than a bare name. Without it, the flat list is still correct.
+    const catalog = await this.catalogFor(session)
+    if (catalog.entries.size) {
+      const rows = palette(catalog.entries.values())
+      if (rows.length) {
+        this.notifyUpdate(session, {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: rows.map(row => ({
+            name: row.name,
+            description: row.description,
+            ...(row.hint ? { input: { hint: row.hint } } : {})
+          }))
+        })
+        return
+      }
+    }
     const commands = await this.commandsFor(session)
     if (!commands.length) return
     this.notifyUpdate(session, {
@@ -600,6 +673,82 @@ export class AcpServer {
         ...(command.hint ? { input: { hint: command.hint } } : {})
       }))
     })
+  }
+
+  /**
+   * A command the gateway refuses to dispatch for a shared session, done here instead. Where
+   * Hermes has a method for what the command means, this calls it; where the effect belongs to a
+   * terminal or to the window, the answer says which. Either way it lands as a transcript line, so
+   * the window needs no special case for it.
+   */
+  private async runLocal(id: unknown, session: Session, typed: string, plan: LocalPlan): Promise<void> {
+    const turn = makeTurn()
+    session.turn = turn
+    session.mapper.reset()
+
+    let text: string
+    try {
+      switch (plan.call) {
+        case 'session.interrupt':
+          await this.api.interrupt(session.hermesId, session.profile)
+          text = 'Stopped.'
+          break
+        case 'session.undo': {
+          const out = await this.api.rpc('session.undo', {
+            session_id: session.hermesId,
+            intent: plan.intent,
+            ...(session.profile ? { profile: session.profile } : {})
+          })
+          const removed = typeof (out as Record<string, unknown> | null)?.removed === 'number'
+            ? ((out as Record<string, unknown>).removed as number)
+            : 0
+          const what = removed === 1 ? 'the last turn' : `the last ${removed} turns`
+          text = removed === 0
+            ? 'There was nothing to undo.'
+            : plan.intent === 'retry'
+              ? `Dropped ${what}; send it again when you are ready.`
+              : `Removed ${what}.`
+          break
+        }
+        case 'session.save': {
+          const out = await this.api.rpc('session.save', {
+            session_id: session.hermesId,
+            ...(session.profile ? { profile: session.profile } : {})
+          })
+          const file = str((out as Record<string, unknown> | null)?.file)
+          text = file ? `Saved to ${file}.` : 'Saved.'
+          break
+        }
+        case 'session.history': {
+          const history = await this.api.history(session.hermesId, session.profile)
+          const stored = Array.isArray(history.messages) ? history.messages.length : 0
+          text = stored === 1 ? 'Hermes has 1 message stored for this chat.' : `Hermes has ${stored} messages stored for this chat.`
+          break
+        }
+        case 'none':
+          text = plan.notice
+          break
+      }
+    } catch (err) {
+      if (session.turn === turn) session.turn = undefined
+      turn.done({ stopReason: 'refusal' })
+      // A Hermes that does not implement the method behind a command is not an outage: say which
+      // command it was and that this backend cannot do it, in the transcript where it was typed.
+      if (/unknown method|not available on this Hermes/i.test(message(err))) {
+        for (const update of session.mapper.commandOutput(`${typed}: this Hermes has no backend for that command.`)) {
+          this.emitUpdate(session, update)
+        }
+        this.reply(id, await turn.result)
+        return
+      }
+      this.replyError(id, INTERNAL_ERROR, `${typed}: ${message(err)}`)
+      return
+    }
+
+    for (const update of session.mapper.commandOutput(text)) this.emitUpdate(session, update)
+    void this.refreshSession(session)
+    this.endTurn(session, { stopReason: 'end_turn' })
+    this.reply(id, await turn.result)
   }
 
   /**

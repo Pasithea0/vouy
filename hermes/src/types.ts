@@ -478,6 +478,11 @@ export interface HermesApi {
   inboxRead(ids: string[], profile?: string): Promise<{ read: number }>
   /** The slash commands Hermes offers, gateway catalog first and a built-in list behind it. */
   commands(options?: { profile?: string; sessionId?: string }): Promise<Command[]>
+  /**
+   * The same catalogue before it is flattened to names: argument modes, aliases, retired names,
+   * the choices each command takes, and which ones only a client can run.
+   */
+  commandCatalog(options?: { profile?: string; sessionId?: string }): Promise<Record<string, unknown>>
   /** Run one slash command, given as it was typed (`/model hermes-4`). */
   dispatchCommand(sessionId: string, text: string, profile?: string): Promise<Record<string, unknown>>
 

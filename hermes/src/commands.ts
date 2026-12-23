@@ -23,6 +23,8 @@ export type CommandMeta = {
   desktop: string
   /** Subcommands, e.g. /backup has snapshot, export, import. */
   choices: string[]
+  /** The shape the gateway itself suggests for the argument, when it offers one. */
+  hint?: string
   category: string
 }
 
@@ -124,6 +126,7 @@ export function parseCatalog(raw: unknown): Catalog {
       slashExec: meta.slash_exec !== false,
       desktop: text(meta.desktop),
       choices,
+      ...(text(meta.hint) ? { hint: text(meta.hint) } : {}),
       category: ''
     })
   }
@@ -154,6 +157,7 @@ export function palette(entries: Iterable<CommandMeta>): Command[] {
 /** What to show after a command name: its own choices when it has them, else its argument kind. */
 export function hintFor(meta: CommandMeta): string {
   if (meta.choices.length) return meta.choices.join('|')
+  if (meta.hint) return meta.hint
   return meta.argumentMode ? FALLBACK_HINT[meta.argumentMode] : ''
 }
 

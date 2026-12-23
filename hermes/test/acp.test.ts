@@ -900,6 +900,136 @@ test('/title renames the session through Hermes instead of prompting the model',
   }
 })
 
+// A catalogue as the gateway really publishes one: the parts that decide behaviour, not just names.
+const LIVE_CATALOG = {
+  pairs: [
+    ['/undo', 'Drop the last turn'],
+    ['/backup', 'Snapshots and exports'],
+    ['/new', 'Start a new chat'],
+    ['/title', 'Rename this chat']
+  ],
+  sub: { '/backup': ['snapshot', 'export'] },
+  canon: { '/reset': '/new' },
+  retired: { '/set-home': '`/set-home` is now `/sethome`.' },
+  commands: {
+    '/undo': { slash_exec: false },
+    '/backup': { slash_exec: false, argument_mode: 'options' },
+    '/new': { slash_exec: false },
+    '/stop': { slash_exec: false },
+    '/title': { argument_mode: 'text' }
+  }
+}
+
+test('a client-local command calls the gateway method that does the same thing', async () => {
+  const h = new Harness()
+  try {
+    h.api.catalogValue = LIVE_CATALOG
+    const session = await h.open()
+    await h.next() // the catalogue announcement
+
+    const promptId = 'p1'
+    h.send({ jsonrpc: '2.0', id: promptId, method: 'session/prompt', params: { sessionId: session, prompt: [{ type: 'text', text: '/undo' }] } })
+    const output = await h.next()
+    assert.equal(output.params.update.sessionUpdate, 'agent_message_chunk')
+    assert.match(output.params.update.content.text, /Removed the last turn/)
+
+    // Undo is not dispatchable for a shared session, so nothing may be sent as a command or a turn.
+    const undo = h.api.rpcCalls.find(call => call.method === 'session.undo')
+    assert.equal(undo?.params?.intent, 'undo')
+    assert.equal(undo?.params?.session_id, session)
+    assert.equal(h.api.dispatched.length, 0)
+    assert.equal(h.api.submits.length, 0)
+    const { reply } = await h.untilReply(promptId)
+    assert.equal(reply.result.stopReason, 'end_turn')
+  } finally {
+    h.close()
+  }
+})
+
+test('a backend with no method behind the command says so in the transcript', async () => {
+  const h = new Harness()
+  try {
+    h.api.catalogValue = LIVE_CATALOG
+    h.api.undoUnsupported = true
+    const session = await h.open()
+    await h.next()
+
+    const promptId = 'p1'
+    h.send({ jsonrpc: '2.0', id: promptId, method: 'session/prompt', params: { sessionId: session, prompt: [{ type: 'text', text: '/undo' }] } })
+    const output = await h.next()
+    assert.match(output.params.update.content.text, /no backend for that command/)
+    const { reply } = await h.untilReply(promptId)
+    // The turn is a refusal — nothing ran — but the transcript says why, in a sentence.
+    assert.equal(reply.result.stopReason, 'refusal')
+  } finally {
+    h.close()
+  }
+})
+
+test('a retired name answers with its notice instead of being sent anywhere', async () => {
+  const h = new Harness()
+  try {
+    h.api.catalogValue = LIVE_CATALOG
+    const session = await h.open()
+    await h.next()
+
+    const promptId = 'p1'
+    h.send({ jsonrpc: '2.0', id: promptId, method: 'session/prompt', params: { sessionId: session, prompt: [{ type: 'text', text: '/set-home' }] } })
+    const output = await h.next()
+    assert.match(output.params.update.content.text, /now `\/sethome`/)
+    assert.equal(h.api.dispatched.length, 0)
+    assert.equal(h.api.submits.length, 0)
+    await h.untilReply(promptId)
+  } finally {
+    h.close()
+  }
+})
+
+test('an alias resolves to the command it names, and a command only a terminal has says so', async () => {
+  const h = new Harness()
+  try {
+    h.api.catalogValue = LIVE_CATALOG
+    const session = await h.open()
+    await h.next()
+
+    const promptId = 'p1'
+    h.send({ jsonrpc: '2.0', id: promptId, method: 'session/prompt', params: { sessionId: session, prompt: [{ type: 'text', text: '/reset' }] } })
+    const output = await h.next()
+    // `/reset` is `/new`, and starting a chat belongs to the window, not the backend.
+    assert.match(output.params.update.content.text, /sidebar/)
+    assert.equal(h.api.dispatched.length, 0)
+    assert.equal(h.api.submits.length, 0)
+    await h.untilReply(promptId)
+  } finally {
+    h.close()
+  }
+})
+
+test('mid-turn, /stop ends the turn and anything else still steers', async () => {
+  const h = new Harness()
+  try {
+    h.api.catalogValue = LIVE_CATALOG
+    const session = await h.open()
+    await h.next()
+
+    const first = 'p1'
+    h.send({ jsonrpc: '2.0', id: first, method: 'session/prompt', params: { sessionId: session, prompt: [{ type: 'text', text: 'start the work' }] } })
+    await waitFor('the first prompt to reach Hermes', () => h.api.submits.length === 1)
+
+    const second = 'p2'
+    h.send({ jsonrpc: '2.0', id: second, method: 'session/prompt', params: { sessionId: session, prompt: [{ type: 'text', text: '/stop' }] } })
+    await waitFor('the interrupt to reach Hermes', () => h.api.interrupts.length === 1)
+    assert.equal(h.api.submits.length, 1, 'stopping must not be sent as a turn')
+    const { reply } = await h.untilReply(second)
+    assert.equal(reply.result.stopReason, 'end_turn')
+
+    h.api.emit('message.complete', { session_id: session, status: 'cancelled' })
+    await h.untilReply(first)
+  } finally {
+    h.close()
+  }
+})
+
 test('an unknown slash command is an ordinary prompt', async () => {
   const h = new Harness()
   try {
