@@ -1,0 +1,25 @@
+#!/bin/sh
+# The no-build launcher: runs the backend with the node already on this machine.
+#
+# A packaged release is `bun build --compile`, one file with no runtime needed. This is the path for
+# a machine that has node 22.18+ (or 23+), where node runs the TypeScript as it is. The window finds
+# it the same way either way: beside the app, in hermes/bin, or on PATH.
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(dirname "$here")
+
+node=$(command -v node 2>/dev/null || true)
+if [ -z "$node" ]; then
+  echo "vouy-hermes: node 22.18 or newer is needed (bun build --compile makes a build that is not)" >&2
+  exit 127
+fi
+
+# 22.6 to 22.17 need the flag spelled out; 22.18 and 23+ strip types on their own.
+major=$("$node" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
+minor=$("$node" -p 'process.versions.node.split(".")[1]' 2>/dev/null || echo 0)
+if [ "$major" -lt 22 ] || { [ "$major" -eq 22 ] && [ "$minor" -lt 18 ]; }; then
+  echo "vouy-hermes: node $("$node" -v) cannot run TypeScript; 22.18 or newer is needed" >&2
+  exit 127
+fi
+
+exec "$node" "$root/src/main.ts" "$@"

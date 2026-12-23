@@ -14,12 +14,19 @@ Vouy.app ──stdio ACP──▶ vouy-hermes acp ──HTTP + WebSocket──�
 
 ## Point Vouy at it
 
-Build the backend once:
+Three ways to get a `vouy-hermes` to point at, pick one:
 
 ```bash
 cd hermes
-bun build src/main.ts --compile --outfile bin/vouy-hermes     # one self-contained binary
+bun build src/main.ts --compile --outfile bin/vouy-hermes   # one file, ~60 MB, no runtime needed
+sh scripts/build-sea.sh                                     # same idea via node, ~150 MB, needs esbuild
+                                                            # and postject; use it where bun cannot run
 ```
+
+Or none of them: `hermes/bin/vouy-hermes` is a launcher that runs the same code with the node already
+on the machine, so a checkout works as it stands.
+
+Either way the window finds it the same way: beside the app, in `hermes/bin`, or on `PATH`.
 
 Put it beside the app (the GUI looks for `vouy-hermes` in its own folder, then in `hermes/bin`), or
 be explicit:
@@ -33,16 +40,22 @@ a newer Hermes is the whole upgrade path.
 
 ## Connecting
 
-Run `vouy-hermes connect` once — from a terminal, or with the settings page (`vouy-hermes settings`,
-a page on 127.0.0.1). Three ways in, all chosen from what the gateway reports about itself:
+On the same machine as Hermes there is nothing to set up. Launch Vouy, or run `vouy-hermes connect`
+with no arguments: it asks the gateway on this machine who it is, signs in with a ticket Hermes mints
+for its own programs, and that is the whole setup.
 
 | Where Hermes runs | What to give it |
 | --- | --- |
-| This same machine | nothing. `hermes` on `PATH` lets the backend mint a ticket for its own gateway. |
-| Another machine, dashboard gated | the address plus a session token (`--token`), or a username and password where the dashboard offers password sign-in (`--user`/`--password`). |
+| This same machine | nothing. `vouy-hermes connect`, or just open the app. |
+| Another machine, dashboard gated | `vouy-hermes connect http://box.local:9120 --token <token>`, or `--user`/`--password` where the dashboard offers password sign-in. |
 | Another machine, SSO-only dashboard | not supported yet; the CLI says so instead of guessing. |
 
-The address and credential are the only things this fork stores, in `~/.vouy/hermes.json` (mode 0600).
+Every call is authorised by its own single-use ticket: the socket gets one, each dashboard request
+gets another. Nothing reusable is written to disk, and a ticket read off the machine is useless a
+second later.
+
+A remote address and credential are the only things this fork stores, in `~/.vouy/hermes.json` (mode
+0600). A local connection stores nothing but the choice itself, since the gateway's port can move.
 Everything else — agents, chats, memory, platform credentials — stays in Hermes, where you already
 manage it.
 
@@ -57,13 +70,12 @@ manage it.
 | Approvals ("run this command?") | socket approvals → ACP permission cards | works |
 | Model and mode chips | `model.options` + profile config | works (132 models on the machine this was built against) |
 | Stop a turn (`Cmd/Ctrl .`) | `session.interrupt` | works |
-| Memory (read, edit, forget) | dashboard REST, profile-scoped | works when the dashboard accepts a REST credential; on a gated dashboard that only offers SSO it reports why it cannot |
-| Messaging (platforms, pairing, allow-list, restart) | dashboard REST | same condition as memory |
+| Memory (read, edit, forget) | dashboard REST, profile-scoped | works |
+| Messaging (platforms, pairing, allow-list, restart) | dashboard REST | works |
 
-The socket and the REST API are authorised separately. A local ticket opens the socket only, so on a
-dashboard that gates REST behind a cookie sign-in, agents and chats work while memory and messaging
-say what they need. That is a limitation of this build, not of the design: point it at a token- or
-password-authenticated dashboard and both work.
+The socket and the REST API are authorised separately, and a connection needs both: a ticket minted
+for the socket is refused by the dashboard. Locally both are minted by `hermes gateway tickets
+--serve`; remotely a session token or a password covers both.
 
 ## Health check
 

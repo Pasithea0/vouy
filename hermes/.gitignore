@@ -1,0 +1,6 @@
+node_modules/
+dist/
+
+# Built backends: `bun build --compile` or scripts/build-sea.sh put a 60-150 MB binary here.
+bin/vouy-hermes-*
+bin/vouy-hermes.exe

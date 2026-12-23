@@ -36,7 +36,8 @@ const USAGE = `Usage: vouy-hermes <command> [options]
 
 Commands
   acp                        Speak Agent Client Protocol on stdin/stdout (what Vouy runs)
-  connect <url>              Test that Hermes and save it as the one Vouy uses
+  connect [<url>]            Test that Hermes and save it as the one Vouy uses;
+                             no address means this machine
   status                     What Vouy is pointed at, and which features work
   agents                     The agents (Hermes profiles) on that Hermes
   chats                      Recent chats, newest first
@@ -282,11 +283,13 @@ async function commandConnect(args: Args, io: Io): Promise<number> {
   if (Boolean(username) !== Boolean(password)) {
     throw new UsageError('a dashboard sign-in needs both --user and --password.')
   }
-  if (!address && !local) {
-    throw new UsageError('connect needs an address such as http://umbrel.local:9120, or --local for this machine.')
+  // With nothing to go on, the answer is the Hermes on this machine: that is the whole setup step.
+  const thisMachine = local || !address
+  if (thisMachine && (token || username || password)) {
+    throw new UsageError('a token or a sign-in belongs with an address, such as http://umbrel.local:9120.')
   }
 
-  const auth: Auth = local
+  const auth: Auth = thisMachine
     ? { mode: 'local' }
     : token
       ? { mode: 'token', token }

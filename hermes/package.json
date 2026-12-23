@@ -5,11 +5,14 @@
   "type": "module",
   "description": "Vouy's Hermes backend: agents, chats, memory and messaging from a Hermes Agent you already run",
   "license": "AGPL-3.0-or-later",
-  "engines": { "node": ">=22" },
+  "engines": { "node": ">=22.18" },
+  "bin": { "vouy-hermes": "bin/vouy-hermes" },
   "scripts": {
     "test": "node --test",
     "start": "node src/main.ts",
     "settings": "node src/main.ts settings",
-    "build": "bun build src/main.ts --compile --outfile dist/vouy-hermes"
+    "build": "bun build src/main.ts --compile --outfile bin/vouy-hermes",
+    "build:sea": "sh scripts/build-sea.sh",
+    "live-check": "node scripts/live-check.ts"
   }
 }

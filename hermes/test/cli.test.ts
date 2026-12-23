@@ -205,11 +205,21 @@ test('--limit refuses a value that is not a whole number', async () => {
 
 // ── connect ─────────────────────────────────────────────────────────────────
 
-test('connect with no address is a usage error that names the shape it wants', async () => {
+test('connect with nothing to go on connects to this machine', async () => {
   resetConfig()
   const h = harness()
-  assert.equal(await runCli(['connect'], h.io), 2)
-  assert.match(h.err(), /needs an address/)
+  assert.equal(await runCli(['connect'], h.io), 0)
+  // Nothing saved that could go stale: a local connection asks the machine each time.
+  assert.equal(h.saved.length, 1)
+  assert.deepEqual(h.saved[0].auth, { mode: 'local' })
+  assert.equal(h.saved[0].url, undefined)
+})
+
+test('a credential without an address is a usage error that names the shape it wants', async () => {
+  resetConfig()
+  const h = harness()
+  assert.equal(await runCli(['connect', '--token', 'tok'], h.io), 2)
+  assert.match(h.err(), /belongs with an address/)
   assert.equal(h.saved.length, 0)
 })
 

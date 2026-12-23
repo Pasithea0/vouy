@@ -111,8 +111,14 @@ async function main(argv: string[]): Promise<number> {
   return runCli(argv)
 }
 
-// Only run when executed; importing this file (a test, a bundler) must not start a server.
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Only run when executed; importing this file (a test) must not start a server.
+//
+// A bundled build has no `import.meta.url` — esbuild replaces it with nothing under the CommonJS
+// format a single-executable build needs — and reading it as "not the entry point" turns the binary
+// into a program that exits 0 and does nothing. No `import.meta.url` means it was bundled, and a
+// bundle is the program.
+const entryUrl: string | undefined = typeof import.meta !== 'undefined' ? (import.meta as { url?: string }).url : undefined
+if (process.argv[1] && (entryUrl === undefined || entryUrl === pathToFileURL(process.argv[1]).href)) {
   main(process.argv.slice(2))
     .then(code => {
       process.exitCode = code
