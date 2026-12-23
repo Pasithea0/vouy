@@ -664,20 +664,29 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
         reject(new ConnectError('bad-credentials', `Hermes refused the socket at ${origin}.`))
       })
 
-      ws.addEventListener('close', () => {
+      ws.addEventListener('close', (event) => {
         if (!settled) {
           settled = true
           clearTimeout(timer)
-          reject(new ConnectError('unreachable', `Hermes closed the socket at ${origin} before it opened.`))
+          reject(new ConnectError('unreachable', `Hermes closed the socket at ${origin} before it opened${closedBy(event)}.`))
           return
         }
-        lost(ws)
+        lost(ws, event)
       })
     })
   }
 
-  function lost(ws: WebSocket): void {
+  /** A close code and reason in the error, so "connection was lost" can be acted on. */
+  function closedBy(event: CloseEvent): string {
+    const code = typeof event?.code === 'number' ? event.code : 0
+    const reason = typeof event?.reason === 'string' ? event.reason.trim() : ''
+    if (!code && !reason) return ''
+    return ` (${code}${reason ? `: ${reason}` : ''})`
+  }
+
+  function lost(ws: WebSocket, event?: CloseEvent): void {
     if (socket !== ws || closed) return
+    if (process.env.VOUY_HERMES_DEBUG) console.error('[vouy-hermes] socket closed', closedBy(event ?? ({} as CloseEvent)))
     socket = undefined
     open = false
     clearInterval(pingTimer)
@@ -688,7 +697,7 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     // A redial may reach a gateway that was upgraded in between; ask again rather than assume.
     capabilitiesFlight = null
     legacyRequests.clear()
-    rejectAll(new ConnectError('unreachable', 'The Hermes connection was lost.'))
+    rejectAll(new ConnectError('unreachable', `The Hermes connection was lost${closedBy(event ?? ({} as CloseEvent))}.`))
     setState('reconnecting')
     scheduleRedial()
   }
@@ -759,7 +768,7 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     return (async () => {
       await awaitHello()
       // The socket can be replaced while waiting; only the one that is still open may carry the call.
-      if (socket !== ws || !open) throw new ConnectError('unreachable', 'The Hermes connection was lost.')
+      if (socket !== ws || !open) throw new ConnectError('unreachable', 'The Hermes connection was replaced before this call went out.')
       const id = ++nextId
       return new Promise<unknown>((resolve, reject) => {
         const timer = setTimeout(() => {

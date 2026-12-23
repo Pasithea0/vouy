@@ -951,9 +951,9 @@ async function commandTeams(args: Args, io: Io): Promise<number> {
     const groups = api.groups
     switch (verb) {
       case 'list':
-        return listTeamsFor(groups, args, io, options)
+        return await listTeamsFor(groups, args, io, options)
       case 'log':
-        return logTeam(groups, args, io, words, options)
+        return await logTeam(groups, args, io, words, options)
       case 'send': {
         const roomId = words[0]
         const said = words.slice(1).join(' ').trim()
