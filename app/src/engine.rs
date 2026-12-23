@@ -29,11 +29,34 @@ pub struct Engine {
 
 static KEYS: AtomicU64 = AtomicU64::new(1);
 
+/// The backend that answers `acp`. Vouy's own engine is built in; a fork may ship a different
+/// backend beside the app instead, which is what the Hermes build does.
 pub fn binary() -> PathBuf {
     if let Ok(p) = std::env::var("VOUY_BIN") {
         return PathBuf::from(p);
     }
+    if let Some(companion) = companion_backend() {
+        return companion;
+    }
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vouy-app"))
+}
+
+/// `vouy-hermes` beside this executable, then `hermes/bin` under the same folder, then `PATH`.
+/// A bundle ships it beside the app; a checkout build finds it in its own hermes folder.
+fn companion_backend() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "vouy-hermes.exe" } else { "vouy-hermes" };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for dir in [dir.to_path_buf(), dir.join("hermes").join("bin")] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|dir| dir.join(name)).find(|candidate| candidate.is_file())
 }
 
 pub fn silent_cmd<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
