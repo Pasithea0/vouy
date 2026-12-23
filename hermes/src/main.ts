@@ -15,7 +15,7 @@ const USAGE = `Usage: vouy-hermes acp
   acp    Speak Agent Client Protocol on stdin/stdout (what Vouy runs)
 `
 
-type ConnectOptions = { url: string; auth?: Auth; profile?: string }
+type ConnectOptions = { url?: string; auth?: Auth; profile?: string }
 type ConnectFn = (options: ConnectOptions) => Promise<HermesApi>
 
 function fail(text: string): void {
@@ -55,10 +55,9 @@ async function loadConnect(): Promise<ConnectFn> {
 async function acp(): Promise<number> {
   const config = loadConfig()
   const { url, auth } = resolveConnection()
-  if (!url) {
-    fail('no Hermes is configured. Run `vouy-hermes connect <url>` or set VOUY_HERMES_URL.')
-    return 1
-  }
+  // No address is not a problem on the machine Hermes runs on: `hermes gateway attach` says where
+  // that gateway is, so a local install starts with nothing configured. A remote one needs an
+  // address, and connect() says so in one line.
 
   let connect: ConnectFn
   try {
@@ -73,7 +72,7 @@ async function acp(): Promise<number> {
     api = await connect({ url, auth, profile: config.agent })
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err)
-    fail(`could not connect to ${url}: ${detail}`)
+    fail(url ? `could not connect to ${url}: ${detail}` : detail)
     return 1
   }
 
