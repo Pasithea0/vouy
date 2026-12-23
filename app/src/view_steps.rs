@@ -873,7 +873,21 @@ impl VouyApp {
         let open = self.open_tools.contains(&c.id);
         let id = format!("ln-{}", c.id);
         let file = matches!(act, Act::Read | Act::Edit | Act::New | Act::Delete | Act::Move);
-        let mark = if file { file_mark(&path, 16., &t) } else { icon(act.icon(), 15., if failed { t.danger } else { act.tint(&t) }).into_any_element() };
+        let mark = if file {
+            file_mark(&path, 16., &t)
+        } else if act == Act::Find && !failed {
+            let trimmed = subject.trim();
+            let is_pattern = trimmed.is_empty() || trimmed.contains('*') || trimmed.contains('?') || trimmed.contains(' ');
+            if c.name == "list_dir" || c.name == "ls" || (!is_pattern && !base(trimmed).contains('.')) {
+                icon("folder", 15., t.soft).into_any_element()
+            } else if !is_pattern && base(trimmed).contains('.') {
+                file_mark(trimmed, 16., &t)
+            } else {
+                icon("search", 15., t.soft).into_any_element()
+            }
+        } else {
+            icon(act.icon(), 15., if failed { t.danger } else { act.tint(&t) }).into_any_element()
+        };
         let mut row = if file {
             line(id, mark, base(&path), folder(&path, &s.cwd), false, &t)
         } else {
@@ -889,7 +903,7 @@ impl VouyApp {
                 .rounded(px(10.))
                 .text_size(px(13.))
                 .child(mark)
-                .child(div().flex_1().min_w_0().truncate().text_color(if blue { t.info } else { t.text }).when(act == Act::Run, |d| d.font_family("Geist Mono").text_size(px(12.))).child(lead))
+                .child(div().min_w_0().truncate().text_color(if blue && act != Act::Find { t.info } else { t.text }).when(act == Act::Run, |d| d.font_family("Geist Mono").text_size(px(12.))).child(lead))
         };
         if f.adds + f.dels > 0 {
             row = row.child(counts(f.adds, f.dels, &t));
