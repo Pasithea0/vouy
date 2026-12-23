@@ -1,0 +1,41 @@
+# A Hermes for Vouy to connect to, on any machine with Docker.
+#
+#   cp .env.example .env    # then set VOUY_HERMES_PASSWORD (at least 16 characters if you also set a secret)
+#   docker compose up -d
+#   vouy-hermes connect http://127.0.0.1:9119 --user vouy --password "$VOUY_HERMES_PASSWORD"
+#
+# This is optional. If you already run Hermes — the app on this Umbrel, a dashboard elsewhere — skip
+# this file and point Vouy at that one. Nothing here is Umbrel-specific: it is the same image on any
+# Docker host, and Vouy still only talks to it over the network.
+name: vouy-hermes
+
+services:
+  hermes:
+    # Pinned by digest: the tag can be repointed, this cannot. Hermes 1.0.8.
+    image: ghcr.io/getumbrel/hermes-agent-umbrel:v1.0.8-1@sha256:cb3eb6308d786af5d1eac37d377d9ae3a73f06524ae973be823b8efa46ca6ec0
+    restart: on-failure
+    stop_grace_period: 1m
+    ports:
+      # Vouy's window talks to this port. Bind it to 127.0.0.1 unless the window is on another
+      # machine, in which case make it "9119:9119" and put a TLS proxy in front of it.
+      - "127.0.0.1:9119:9119"
+    volumes:
+      - hermes-data:/opt/data
+    environment:
+      HERMES_UID: "1000"
+      HERMES_GID: "1000"
+      HERMES_DASHBOARD: "1"
+      HERMES_DASHBOARD_BASIC_AUTH_USERNAME: "vouy"
+      HERMES_DASHBOARD_BASIC_AUTH_PASSWORD: ${VOUY_HERMES_PASSWORD:?Set VOUY_HERMES_PASSWORD in .env}
+      # Optional: keeps the window signed in across a Hermes restart. At least 16 characters.
+      HERMES_DASHBOARD_BASIC_AUTH_SECRET: ${VOUY_HERMES_SECRET:-}
+      # So a model server on this computer (Ollama, LM Studio) is reachable from inside the container.
+      HERMES_GATEWAY_BOOTSTRAP_STATE: "running"
+      # The image is Umbrel's; off an Umbrel its agents should not think they are on one.
+      HERMES_UMBREL_CONTEXT: "0"
+    command: ["gateway", "run"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  hermes-data:

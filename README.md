@@ -61,6 +61,11 @@ your machine, so a checkout works as it stands. The window looks for the backend
 
 ### 2. Point it at your Hermes
 
+No Hermes yet? Nothing is bundled: install the Hermes Agent app, or `docker compose up -d` the
+optional [`docker-compose.yml`](docker-compose.yml) that supplies one on any Docker host (see
+`docs/HERMES.md` → "If you have no Hermes yet"). Vouy connects and never installs or starts a backend
+of its own — that is the whole point of this fork.
+
 - **Same machine, no credentials.** With `hermes` on `PATH`, the backend asks the local gateway for a
   ticket and connects the way the terminal does. Nothing to configure.
 - **Somewhere else, or behind a proxy.** Give it the URL and a token or password, and it saves that as

@@ -20,6 +20,8 @@ __pycache__/
 # Local environment & secret files
 .env
 .env.*
+# The example carries no secret and is how the compose file is configured.
+!.env.example
 *.log
 *.pem
 *.p12

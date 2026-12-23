@@ -59,6 +59,25 @@ A remote address and credential are the only things this fork stores, in `~/.vou
 Everything else — agents, chats, memory, platform credentials — stays in Hermes, where you already
 manage it.
 
+### If you have no Hermes yet
+
+This fork does not install one, and it will not start one for you: it connects, and when there is
+nothing to connect to it says so (`hermes was not found on PATH…`) rather than opening an empty
+window. Two ways to get a backend:
+
+- **The Hermes Agent app** (Umbrel) — install it, then `vouy-hermes connect`. Vouy finds the gateway
+  it already runs and keeps your profiles, chats and models exactly where they are.
+- **Any machine with Docker** — the [`docker-compose.yml`](../docker-compose.yml) in this repo is one
+  optional service: the same Hermes image, no Umbrel assumptions. `cp .env.example .env`, set a
+  password, `docker compose up -d`, then:
+
+  ```bash
+  vouy-hermes connect http://127.0.0.1:9119 --user vouy --password "$VOUY_HERMES_PASSWORD"
+  ```
+
+  It publishes Hermes on loopback only. Put it on another machine or behind TLS and give Vouy that
+  address instead — the compose file's port line says how.
+
 ## What works today
 
 | | Where it comes from | State |
