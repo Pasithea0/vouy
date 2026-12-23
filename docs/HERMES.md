@@ -59,6 +59,26 @@ A remote address and credential are the only things this fork stores, in `~/.vou
 Everything else — agents, chats, memory, platform credentials — stays in Hermes, where you already
 manage it.
 
+### Finding one instead of typing an address
+
+The first run does not ask for an address it could look up itself. It asks `status` once, then
+`discover`: this machine's gateway, `127.0.0.1`, this machine's LAN address and `umbrel.local` on the
+ports a Hermes dashboard uses, plus anything mDNS advertises when `avahi-browse` is installed. Each
+address is fingerprinted through the unauthenticated probe, so the list shows what answered — `Hermes
+1.0.8`, or `Murmur`, which answers as Hermes and needs its dashboard password. Nothing is guessed
+and no credential is tried.
+
+```bash
+vouy-hermes discover --json      # {candidates:[{url,label,kind,version,auth,needs}]}
+vouy-hermes probe http://box.local:9120 --json
+vouy-hermes servers add --name box --url http://box.local:9120 --token … --verify
+vouy-hermes servers use box     # writes it into hermes.json: nothing else left to do
+vouy-hermes servers list --json # names, addresses and the way in; never the credential
+```
+
+A server that was saved and has stopped answering is a page with **Retry** and **Manage servers**,
+not a quiet fall back to nothing. The same page is in **Settings → Hermes server**.
+
 ### If you have no Hermes yet
 
 This fork does not install one, and it will not start one for you: it connects, and when there is
