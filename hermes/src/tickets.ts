@@ -21,13 +21,28 @@ export type Minter = {
   origin: string
   /** The home directory of the profile behind that origin, when reported. */
   profileId: string | null
-  mint(purpose?: TicketPurpose): Promise<string>
+  /**
+   * A ticket for one call. `profile` asks for another profile the same gateway serves: the ticket
+   * is scoped to it, so a REST call naming a different profile is refused rather than honoured.
+   */
+  mint(purpose?: TicketPurpose, profile?: string): Promise<string>
   close(): void
 }
 
 type SpawnFn = (command: string, args: string[], options: { stdio: ['pipe', 'pipe', 'pipe'] }) => ChildProcess
 
 const MINT_TIMEOUT_MS = 5_000
+
+/** A refusal is a string on old minters and `{code, message}` on 1.0.8; keep whichever came. */
+function refusalOf(value: unknown): string | undefined {
+  if (typeof value === 'string' && value) return value
+  if (typeof value !== 'object' || value === null) return undefined
+  const record = value as Record<string, unknown>
+  const message = typeof record.message === 'string' ? record.message : undefined
+  const code = typeof record.code === 'string' ? record.code : undefined
+  if (message && code) return `${message} (${code})`
+  return message ?? code
+}
 
 /**
  * Start `hermes gateway tickets --serve` and keep it for the life of the connection.
@@ -94,7 +109,7 @@ export function openTicketMinter(options: { command?: string; spawn?: SpawnFn } 
         resolve({
           origin,
           profileId,
-          mint: (purpose: TicketPurpose = 'native-http') => {
+          mint: (purpose: TicketPurpose = 'native-http', profile?: string) => {
             if (closed) return Promise.reject(new Error('the ticket minter is closed'))
             const id = ++nextId
             return new Promise<string>((res, rej) => {
@@ -110,7 +125,9 @@ export function openTicketMinter(options: { command?: string; spawn?: SpawnFn } 
                 rej(new Error('the ticket minter stopped'))
                 return
               }
-              child.stdin.write(`${JSON.stringify({ id, purpose })}\n`)
+              // The profile rides in the request line, so the gateway scopes the ticket to it.
+              const request = profile === undefined ? { id, purpose } : { id, purpose, profile }
+              child.stdin.write(`${JSON.stringify(request)}\n`)
             })
           },
           close: () => {
@@ -135,7 +152,7 @@ export function openTicketMinter(options: { command?: string; spawn?: SpawnFn } 
       if (typeof frame.ticket === 'string' && frame.ticket && frame.ok !== false) {
         entry.resolve(frame.ticket)
       } else {
-        entry.reject(new Error(typeof frame.error === 'string' ? frame.error : 'Hermes refused to mint a ticket'))
+        entry.reject(new Error(refusalOf(frame.error) ?? 'Hermes refused to mint a ticket'))
       }
     }
 

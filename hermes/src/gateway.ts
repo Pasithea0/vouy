@@ -11,11 +11,22 @@ import type {
   Agent,
   Approval,
   ApprovalChoice,
+  AttachmentResult,
+  ByteAttachment,
   Chat,
+  ChatPage,
+  ChatQuery,
+  Command,
   ConnState,
   ConnectionInfo,
+  FileAttachment,
   HermesApi,
   HermesEvent,
+  Inbox,
+  InboxItem,
+  PdfAttachment,
+  SessionOperation,
+  SessionSearchRow,
   Unsubscribe,
 } from './types.ts'
 import type { Minter } from './tickets.ts'
@@ -27,8 +38,15 @@ const HELLO_FALLBACK_MS = 5_000
 const PING_MS = 20_000
 const MAX_BACKOFF_MS = 30_000
 const REFRESH_MARGIN_MS = 60_000
+/** How many stored-chat pages one query walks before it answers with the cursor it reached. */
+const CHAT_PAGE_MAX = 5
+/** The gateway refuses a `session.list` limit above this with invalid_params. */
+const CHAT_LIMIT_MAX = 200
 /** JSON-RPC "method not found": the backend predates this feature. */
 export const JSON_RPC_METHOD_NOT_FOUND = -32601
+/** Told to the gateway so it may send us the requests we can answer. Mirrors package.json. */
+export const CLIENT_NAME = 'vouy-hermes'
+export const CLIENT_VERSION = '0.1.0'
 
 export type ConnectErrorCode =
   | 'unreachable'
@@ -37,15 +55,27 @@ export type ConnectErrorCode =
   | 'bad-credentials'
   | 'no-local-hermes'
   | 'unsupported'
+  /** 403 `profile_scope_mismatch`: the ticket belongs to another profile. */
+  | 'scope'
+  /** Any other 403: the gateway understood the call and refused it. */
+  | 'forbidden'
+  /** 409 `stale_revision`: the chat moved on under us. */
+  | 'conflict'
 
 /** A connection failure the CLI can print as one line and the settings page can act on. */
 export class ConnectError extends Error {
   readonly code: ConnectErrorCode
+  /** The REST status that failed, when the refusal came over HTTP. */
+  readonly status?: number
+  /** Hermes's own reason, verbatim: `profile_scope_mismatch`, `stale_revision`, … */
+  readonly detail?: string
 
-  constructor(code: ConnectErrorCode, message: string) {
+  constructor(code: ConnectErrorCode, message: string, info: { status?: number; detail?: string } = {}) {
     super(message)
     this.name = 'ConnectError'
     this.code = code
+    if (info.status !== undefined) this.status = info.status
+    if (info.detail !== undefined) this.detail = info.detail
   }
 }
 
@@ -148,6 +178,8 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
   let signInFlight: Promise<void> | null = null
   let refreshFlight: Promise<void> | null = null
   let defaultProfile: string | undefined
+  /** `runtime.describe` answers once per connection: what the gateway can do does not change mid-dial. */
+  let capabilitiesFlight: Promise<string[]> | null = null
 
   // ── HTTP ──────────────────────────────────────────────────────────────────
 
@@ -337,12 +369,31 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
 
   // ── Auth surfaces ─────────────────────────────────────────────────────────
 
-  async function restHeaders(): Promise<Record<string, string>> {
+  /** The profile a REST path points at, so its ticket can be minted for the same one. */
+  function profileIn(path: string): string | undefined {
+    const at = path.indexOf('?')
+    if (at < 0) return undefined
+    const found = new URLSearchParams(path.slice(at + 1)).get('profile')
+    return found ? found : undefined
+  }
+
+  async function restHeaders(path: string): Promise<Record<string, string>> {
     if (typeof token === 'string' && token) return { 'x-hermes-session-token': token }
     if (login) return { authorization: `Bearer ${await bearer()}` }
     // Local: tickets are single-use, so one is minted per request. `interactive` opens the socket
-    // only; the dashboard takes `native-http` ones.
-    if (options.minter) return { 'x-hermes-gateway-ticket': await options.minter.mint('native-http') }
+    // only; the dashboard takes `native-http` ones. A ticket is scoped to one profile, so a path
+    // that names another profile gets a ticket minted for that one instead of a 403.
+    if (options.minter) {
+      const profile = profileIn(path)
+      try {
+        return { 'x-hermes-gateway-ticket': await options.minter.mint('native-http', profile) }
+      } catch (error) {
+        // A profile this host does not have is refused at the ticket, before the call is made.
+        if (!profile) throw error
+        const said = error instanceof Error ? error.message : String(error)
+        throw new ConnectError('scope', `Hermes would not mint a ticket for profile ${profile}: ${said}`)
+      }
+    }
     // No minter: a dashboard with auth off takes REST as it is.
     return {}
   }
@@ -559,6 +610,8 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
         startPing(ws)
         // A redial has to subscribe again; the first dial has nothing to resume yet.
         void resubscribe()
+        // After the socket is up, never before: the gateway reads this as the connection's identity.
+        announce()
         resolve()
       })
 
@@ -594,6 +647,8 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     helloDone = false
     for (const finish of helloWaiters.splice(0)) finish()
     resumed.clear()
+    // A redial may reach a gateway that was upgraded in between; ask again rather than assume.
+    capabilitiesFlight = null
     legacyRequests.clear()
     rejectAll(new ConnectError('unreachable', 'The Hermes connection was lost.'))
     setState('reconnecting')
@@ -641,6 +696,21 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
           // The next submit resumes it again; nothing here is worth failing the connection over.
         })
     }
+  }
+
+  /**
+   * Tell the gateway which client this is. `server_requests` is how we say we can answer the
+   * requests it sends to a client (`clarify` is the one we implement); the answer names the rest.
+   * A gateway that predates the method refuses it, and the refusal is dropped: the dial stands.
+   */
+  function announce(): void {
+    rpc('client.capabilities', {
+      server_requests: true,
+      desktop_local: true,
+      client: { name: CLIENT_NAME, version: CLIENT_VERSION, kind: 'desktop' },
+    }).catch(() => {
+      // No such method on an older gateway; nothing about the connection depends on this.
+    })
   }
 
   // ── Calls ─────────────────────────────────────────────────────────────────
@@ -776,18 +846,79 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     return list.sort((a, b) => Number(b.isDefault === true) - Number(a.isDefault === true))
   }
 
+  /** What this gateway says it can do; an empty list when it has no `runtime.describe`. */
+  function capabilities(): Promise<string[]> {
+    if (!capabilitiesFlight) {
+      capabilitiesFlight = rpc('runtime.describe', {})
+        .then((out) => {
+          const list = isRecord(out) && Array.isArray(out.capabilities) ? out.capabilities : []
+          return list.filter((item): item is string => typeof item === 'string')
+        })
+        .catch(() => [])
+    }
+    return capabilitiesFlight
+  }
+
+  /** Rows the sidebar should not show: an untitled chat with nothing in it, and hidden ones. */
+  function keepRow(row: Record<string, unknown>, includeHidden: boolean): boolean {
+    if (!str(row.title) && (num(row.message_count) ?? 0) === 0) return false
+    // Cron digests are filed in the inbox with the hidden flag set; they are real chats.
+    if (!includeHidden && row.hidden === true && str(row.source) !== 'cron') return false
+    return true
+  }
+
+  async function chatPage(query: ChatQuery = {}): Promise<ChatPage> {
+    const scope = query.scope ?? 'stored'
+    // `scope` and `cursor` are unknown parameters to a gateway older than this capability, and an
+    // unknown parameter is refused (4001), not ignored. The old call answers live sessions only.
+    const paged = (await capabilities()).includes('session-list-cursor-v1')
+    const fallback = await profileOf(query.profile)
+    // A bigger ask than the gateway accepts would be refused outright, so it is trimmed, not sent.
+    const limit = query.limit === undefined
+      ? undefined
+      : Math.min(CHAT_LIMIT_MAX, Math.max(1, Math.round(query.limit)))
+    const chats: Chat[] = []
+    let cursor = query.cursor
+    let nextCursor: string | undefined
+    for (let page = 0; page < CHAT_PAGE_MAX; page++) {
+      const params: Record<string, unknown> = {}
+      if (query.profile) params.profile = query.profile
+      if (typeof limit === 'number') params.limit = limit
+      if (query.includeHidden === true) params.include_hidden = true
+      if (paged) {
+        params.scope = scope
+        if (cursor) params.cursor = cursor
+      }
+      const out = await rpc('session.list', params)
+      const rows = isRecord(out) && Array.isArray(out.sessions) ? out.sessions : []
+      for (const row of rows) {
+        if (!isRecord(row) || !keepRow(row, query.includeHidden === true)) continue
+        chats.push(chatOfRow(row, fallback))
+      }
+      nextCursor = paged && isRecord(out) ? str(out.next_cursor) : undefined
+      if (!nextCursor) break
+      // Enough rows for the caller: the cursor goes back so a "more" query can ask for the rest.
+      if (typeof limit === 'number' && chats.length >= limit) break
+      cursor = nextCursor
+    }
+    const seen = new Set<string>()
+    const unique: Chat[] = []
+    for (const chat of chats) {
+      if (chat.id === '' || seen.has(chat.id)) continue
+      seen.add(chat.id)
+      unique.push(chat)
+    }
+    unique.sort((a, b) => b.startedAt - a.startedAt)
+    return {
+      chats: typeof limit === 'number' ? unique.slice(0, limit) : unique,
+      ...(nextCursor ? { nextCursor } : {}),
+      // Without the capability the gateway answered its live sessions, so say that rather than lie.
+      scope: paged ? scope : 'live',
+    }
+  }
+
   async function chats(profile?: string, limit?: number): Promise<Chat[]> {
-    const params: Record<string, unknown> = {}
-    if (profile) params.profile = profile
-    if (typeof limit === 'number') params.limit = limit
-    const out = await rpc('session.list', params)
-    const rows = isRecord(out) && Array.isArray(out.sessions) ? out.sessions : []
-    const fallback = await profileOf(profile)
-    return rows
-      .filter(isRecord)
-      .map((row) => chatOfRow(row, fallback))
-      .filter((chat) => chat.id !== '')
-      .sort((a, b) => b.startedAt - a.startedAt)
+    return (await chatPage({ profile, limit })).chats
   }
 
   async function newChat(input: { profile?: string; cwd?: string; model?: string }): Promise<Chat> {
@@ -897,6 +1028,35 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     return isRecord(out) ? out : { messages: [] }
   }
 
+  /** Hermes's own reason for a refusal, out of the body's `detail`, `reason`, `error` or `message`. */
+  function reasonOf(body: unknown): string | undefined {
+    if (typeof body === 'string') return body.length > 0 && body.length < 200 ? body : undefined
+    if (!isRecord(body)) return undefined
+    for (const key of ['detail', 'reason', 'error', 'message']) {
+      const value = body[key]
+      if (typeof value === 'string' && value) return value
+      if (isRecord(value)) {
+        const nested = reasonOf(value)
+        if (nested) return nested
+      }
+    }
+    return undefined
+  }
+
+  /** A refused REST answer, keeping the status and Hermes's reason so callers can tell them apart. */
+  function httpFailure(status: number, detail: string | undefined, method: string, path: string): ConnectError {
+    const said = `Hermes answered ${status} for ${method} ${path}${detail ? `: ${detail}` : ''}.`
+    if (status === 403 && detail === 'profile_scope_mismatch') {
+      // A ticket belongs to one profile: this one was minted for a different one.
+      return new ConnectError('scope', `${said} That ticket belongs to another profile.`, { status, detail })
+    }
+    if (status === 403) return new ConnectError('forbidden', said, { status, detail })
+    if (status === 409) return new ConnectError('conflict', said, { status, detail })
+    // A second 401 is a credential problem; the retry above has already spent the first.
+    if (status === 401) return credentialError()
+    return new ConnectError(status >= 500 ? 'unreachable' : 'unsupported', said, { status, detail })
+  }
+
   async function rest(
     method: 'GET' | 'POST' | 'PUT' | 'DELETE',
     path: string,
@@ -905,14 +1065,16 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     if (!path.startsWith('/')) throw new Error('REST paths start with a slash.')
     for (let attempt = 0; ; attempt++) {
       // Per attempt: a local ticket is spent by the call that used it.
-      const headers = await restHeaders()
+      const headers = await restHeaders(path)
       const init: RequestInit = { method, headers }
       if (body !== undefined) {
         headers['content-type'] = 'application/json'
         init.body = JSON.stringify(body)
       }
       const res = await http(path, init)
-      if ((res.status === 401 || res.status === 403) && attempt === 0) {
+      if (res.status === 401 && attempt === 0) {
+        // Only 401 is a credential problem. A 403 is an answer — a profile scope or a boundary —
+        // and retrying it as a sign-in failure would throw away the reason Hermes gave.
         if (login) {
           // The access token may have expired between the check and the call.
           session = null
@@ -920,7 +1082,7 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
         }
         throw credentialError()
       }
-      if (!res.ok) throw new Error(`Hermes answered ${res.status} for ${method} ${path}.`)
+      if (!res.ok) throw httpFailure(res.status, reasonOf(await jsonOf(res)), method, path)
       const text = await res.text().catch(() => '')
       if (!text) return null
       try {
@@ -929,6 +1091,330 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
         return text
       }
     }
+  }
+
+  // ── The wider surface ─────────────────────────────────────────────────────
+
+  /** A method the gateway does not have becomes one clear line, not a raw 4001 or a crash. */
+  function surfaceFailure(method: string, what: string, error: unknown): Error {
+    if (isMissingMethod(error)) {
+      return new ConnectError('unsupported', `This Hermes cannot ${what}: its gateway has no ${method}.`)
+    }
+    return error instanceof Error ? error : new Error(String(error))
+  }
+
+  async function surfaceCall(
+    method: string,
+    what: string,
+    params: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    try {
+      const out = await rpc(method, params)
+      return isRecord(out) ? out : {}
+    } catch (error) {
+      throw surfaceFailure(method, what, error)
+    }
+  }
+
+  async function sessionInfo(sessionId: string): Promise<Record<string, unknown>> {
+    return surfaceCall('session.info', 'describe a chat', { session_id: sessionId })
+  }
+
+  async function stats(sessionId: string): Promise<Record<string, unknown>> {
+    return surfaceCall('session.stats', 'report token usage', { session_id: sessionId })
+  }
+
+  async function contextBreakdown(sessionId: string, profile?: string): Promise<Record<string, unknown>> {
+    return surfaceCall('session.context_breakdown', 'break down a chat context', {
+      session_id: sessionId,
+      ...(profile ? { profile } : {}),
+    })
+  }
+
+  async function spend(days: number, profile?: string): Promise<Record<string, unknown>> {
+    // The dashboard's own analytics route; `days` is a whole number of days back from today.
+    const query = new URLSearchParams({ days: String(Math.max(1, Math.round(days))) })
+    if (profile) query.set('profile', profile)
+    const out = await rest('GET', `/api/analytics/usage?${query.toString()}`)
+    return isRecord(out) ? out : {}
+  }
+
+  function searchRowOf(row: Record<string, unknown>): SessionSearchRow {
+    return {
+      sessionId: str(row.session_id) ?? str(row.id) ?? '',
+      title: str(row.title) ?? '',
+      snippet: str(row.snippet) ?? '',
+      role: str(row.role) ?? '',
+      source: str(row.source) ?? 'local',
+      model: str(row.model),
+      profile: str(row.profile),
+      startedAt: num(row.started_at) ?? 0,
+      lastActive: num(row.last_active) ?? 0,
+      messageCount: num(row.message_count) ?? 0,
+      archived: row.archived === true,
+    }
+  }
+
+  async function searchSessions(
+    q: string,
+    options: { profile?: string; limit?: number } = {},
+  ): Promise<SessionSearchRow[]> {
+    const query = new URLSearchParams({ q })
+    if (options.profile) query.set('profile', options.profile)
+    if (typeof options.limit === 'number') query.set('limit', String(options.limit))
+    const out = await rest('GET', `/api/sessions/search?${query.toString()}`)
+    const rows = isRecord(out) && Array.isArray(out.results) ? out.results : []
+    return rows.filter(isRecord).map(searchRowOf).filter((row) => row.sessionId !== '')
+  }
+
+  /** The stored row behind a chat: the revision and generation a mutation is fenced on. */
+  async function sessionRow(sessionId: string, profile?: string): Promise<Record<string, unknown>> {
+    const suffix = profile ? `?profile=${encodeURIComponent(profile)}` : ''
+    const out = await rest('GET', `/api/sessions/${encodeURIComponent(sessionId)}${suffix}`)
+    return isRecord(out) ? out : {}
+  }
+
+  function isRevisionConflict(error: unknown): boolean {
+    if (error instanceof ConnectError) return error.code === 'conflict'
+    if (!(error instanceof RpcError)) return false
+    // A socket answer cannot carry HTTP's 409, so a lost race arrives as 4001 with a reason instead.
+    const reason = isRecord(error.data) ? str(error.data.reason) : undefined
+    return reason === 'revision_conflict' || reason === 'stale_revision'
+  }
+
+  async function mutateSession(
+    sessionId: string,
+    operation: SessionOperation,
+    payload: Record<string, unknown> = {},
+    options: { profile?: string; expectedRevision?: number; expectedGeneration?: number } = {},
+  ): Promise<Record<string, unknown>> {
+    if ((operation as string) === 'prune') {
+      // Pruning is host maintenance, never a window's business, so it is refused before it travels.
+      throw new ConnectError('unsupported', 'Pruning chats is not something a window may ask for.')
+    }
+    const read = async (): Promise<{ revision: number; generation?: number }> => {
+      const row = await sessionRow(sessionId, options.profile)
+      return {
+        revision: num(row.runtime_revision) ?? num(row.revision) ?? 0,
+        generation: num(row.runtime_generation),
+      }
+    }
+    const send = (fence: { revision: number; generation?: number }) => {
+      const params: Record<string, unknown> = {
+        session_id: sessionId,
+        request_id: randomUUID(),
+        expected_revision: fence.revision,
+        operation,
+        payload,
+      }
+      const generation = fence.generation ?? options.expectedGeneration
+      // Only the operations the gateway fences on a generation get one; the rest would be refused.
+      if (generation !== undefined && (GENERATION_OPERATIONS.has(operation) || options.expectedGeneration !== undefined)) {
+        params.expected_generation = generation
+      }
+      return rpc('session.mutate', params)
+    }
+    const first = options.expectedRevision !== undefined
+      ? { revision: options.expectedRevision, generation: options.expectedGeneration }
+      : await read()
+    try {
+      const out = await send(first)
+      return isRecord(out) ? out : {}
+    } catch (error) {
+      if (!isRevisionConflict(error)) throw surfaceFailure('session.mutate', 'change a chat', error)
+    }
+    // The chat moved on under us: re-read the fence once and try again, then say what happened.
+    try {
+      const out = await send(await read())
+      return isRecord(out) ? out : {}
+    } catch (error) {
+      if (isRevisionConflict(error)) {
+        throw new ConnectError('conflict', 'That chat changed elsewhere. Reload it and try again.', {
+          status: 409,
+          detail: 'stale_revision',
+        })
+      }
+      throw surfaceFailure('session.mutate', 'change a chat', error)
+    }
+  }
+
+  function inboxItemOf(row: Record<string, unknown>): InboxItem {
+    return {
+      sessionId: str(row.session_id) ?? '',
+      jobId: str(row.job_id),
+      jobName: str(row.job_name) ?? '',
+      preview: str(row.preview) ?? '',
+      unread: row.unread === true,
+      deliveredAt: num(row.delivered_at) ?? 0,
+      running: row.running === true,
+    }
+  }
+
+  async function inbox(options: { profile?: string; limit?: number } = {}): Promise<Inbox> {
+    const params: Record<string, unknown> = {}
+    if (options.profile) params.profile = options.profile
+    if (typeof options.limit === 'number') params.limit = options.limit
+    const out = await surfaceCall('inbox.list', 'list its inbox', params)
+    const rows = Array.isArray(out.items) ? out.items : []
+    return {
+      items: rows.filter(isRecord).map(inboxItemOf).filter((item) => item.sessionId !== ''),
+      unreadCount: num(out.unread_count) ?? 0,
+    }
+  }
+
+  async function inboxRead(ids: string[], profile?: string): Promise<{ read: number }> {
+    let read = 0
+    // Hermes reads one item per call, so a batch is a loop rather than one request.
+    for (const sessionId of ids) {
+      await surfaceCall('inbox.read', 'mark inbox items read', {
+        session_id: sessionId,
+        ...(profile ? { profile } : {}),
+      })
+      read += 1
+    }
+    return { read }
+  }
+
+  async function commands(options: { profile?: string; sessionId?: string } = {}): Promise<Command[]> {
+    const params: Record<string, unknown> = {}
+    if (options.profile) params.profile = options.profile
+    if (options.sessionId) params.session_id = options.sessionId
+    try {
+      const out = await rpc('commands.catalog', params)
+      const pairs = isRecord(out) && Array.isArray(out.pairs) ? out.pairs : []
+      const list: Command[] = []
+      for (const pair of pairs) {
+        if (!Array.isArray(pair)) continue
+        const name = str(pair[0])
+        if (!name) continue
+        list.push({ name, description: str(pair[1]) ?? '' })
+      }
+      if (list.length) return list
+    } catch (error) {
+      if (!isMissingMethod(error)) throw surfaceFailure('commands.catalog', 'list its commands', error)
+    }
+    // A catalog that answers nothing is no list at all; the built-ins still describe this Hermes.
+    return BUILT_IN_COMMANDS.map((command) => ({ ...command }))
+  }
+
+  async function dispatchCommand(
+    sessionId: string,
+    text: string,
+    profile?: string,
+  ): Promise<Record<string, unknown>> {
+    // The composer hands us the line as typed; the gateway wants the name and the rest apart.
+    const trimmed = text.trim().replace(/^\//, '')
+    const at = trimmed.search(/\s/)
+    const name = at < 0 ? trimmed : trimmed.slice(0, at)
+    const arg = at < 0 ? '' : trimmed.slice(at).trim()
+    if (!name) throw new ConnectError('unsupported', 'A slash command needs a name, as in /model or /status.')
+    return surfaceCall('command.dispatch', 'run a slash command', {
+      name,
+      ...(arg ? { arg } : {}),
+      session_id: sessionId,
+      ...(profile ? { profile } : {}),
+    })
+  }
+
+  async function eventsSince(
+    sessionId: string,
+    lastSeen?: number,
+    profile?: string,
+  ): Promise<Record<string, unknown>> {
+    // The wire calls the cursor `last_seen`; `cursor` is refused as an unknown parameter.
+    return surfaceCall('session.events.since', 'replay a chat', {
+      session_id: sessionId,
+      ...(profile ? { profile } : {}),
+      ...(typeof lastSeen === 'number' ? { last_seen: lastSeen } : {}),
+    })
+  }
+
+  async function readDataUrl(path: string, profile?: string): Promise<string> {
+    const query = new URLSearchParams({ path })
+    if (profile) query.set('profile', profile)
+    const out = await rest('GET', `/api/fs/read-data-url?${query.toString()}`)
+    const dataUrl = isRecord(out) ? (str(out.dataUrl) ?? str(out.data_url)) : undefined
+    if (!dataUrl) throw new ConnectError('not-hermes', 'Hermes answered no data URL for that file.')
+    return dataUrl
+  }
+
+  async function exportSession(
+    sessionId: string,
+    format = 'md',
+    profile?: string,
+  ): Promise<Record<string, unknown>> {
+    return surfaceCall('session.export', 'export a chat', {
+      session_id: sessionId,
+      format,
+      ...(profile ? { profile } : {}),
+    })
+  }
+
+  /** The bytes each attach call carries, in the field it asks for. */
+  function attachmentParams(
+    sessionId: string,
+    profile: string | undefined,
+    bytes: ByteAttachment,
+  ): Record<string, unknown> {
+    const params: Record<string, unknown> = { session_id: sessionId, content_base64: bytes.dataBase64 }
+    if (profile) params.profile = profile
+    // `filename` and `ext` only hint at the format: magic bytes decide.
+    const ext = extOf(bytes.mime, bytes.filename)
+    if (ext) params.ext = ext
+    if (bytes.filename) params.filename = bytes.filename
+    return params
+  }
+
+  async function attachImage(
+    sessionId: string,
+    input: ByteAttachment,
+    profile?: string,
+  ): Promise<AttachmentResult> {
+    const out = await surfaceCall('image.attach_bytes', 'queue an image', attachmentParams(sessionId, profile, input))
+    return out as AttachmentResult
+  }
+
+  async function attachMedia(
+    sessionId: string,
+    input: ByteAttachment,
+    profile?: string,
+  ): Promise<AttachmentResult> {
+    const out = await surfaceCall(
+      'media.attach_bytes',
+      'queue audio or video',
+      attachmentParams(sessionId, profile, input),
+    )
+    return out as AttachmentResult
+  }
+
+  async function attachFile(
+    sessionId: string,
+    input: FileAttachment,
+    profile?: string,
+  ): Promise<AttachmentResult> {
+    const params: Record<string, unknown> = { session_id: sessionId }
+    if (profile) params.profile = profile
+    // Either a path the gateway can already read, or bytes under a label.
+    if (input.path) params.path = input.path
+    if (input.dataUrl) params.data_url = input.dataUrl
+    if (input.name) params.name = input.name
+    const out = await surfaceCall('file.attach', 'queue a file', params)
+    return out as AttachmentResult
+  }
+
+  async function attachPdf(
+    sessionId: string,
+    input: PdfAttachment,
+    profile?: string,
+  ): Promise<AttachmentResult> {
+    const params: Record<string, unknown> = {
+      session_id: sessionId,
+      content_base64: input.dataBase64,
+      filename: input.filename,
+    }
+    if (profile) params.profile = profile
+    const out = await surfaceCall('pdf.attach', 'queue a PDF', params)
+    return out as AttachmentResult
   }
 
   function close(): void {
@@ -960,12 +1446,30 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     connection,
     agents,
     chats,
+    chatPage,
     newChat,
     submit,
     interrupt,
     answer,
     pendingApprovals,
     history,
+    sessionInfo,
+    stats,
+    contextBreakdown,
+    spend,
+    searchSessions,
+    mutateSession,
+    inbox,
+    inboxRead,
+    commands,
+    dispatchCommand,
+    eventsSince,
+    readDataUrl,
+    exportSession,
+    attachImage,
+    attachFile,
+    attachPdf,
+    attachMedia,
     rpc,
     rest,
     on(handler: (event: HermesEvent) => void): Unsubscribe {
@@ -1013,4 +1517,38 @@ function choicesOf(value: unknown): ApprovalChoice[] {
     }
   }
   return out
+}
+
+/**
+ * The slash commands Hermes has always answered, from `acp_adapter/gateway_session_meta.py`.
+ * They are shown when the gateway has no `commands.catalog` to ask, so the composer is never bare.
+ */
+const BUILT_IN_COMMANDS: Command[] = [
+  { name: 'help', description: 'List available commands' },
+  { name: 'model', description: 'Show current model and provider, or switch models', hint: 'model name to switch to' },
+  { name: 'tools', description: 'List available tools' },
+  { name: 'context', description: 'Show conversation context usage' },
+  { name: 'reset', description: 'Clear conversation history' },
+  { name: 'compress', description: 'Compress conversation context' },
+  { name: 'steer', description: 'Inject guidance into the currently running agent turn', hint: 'guidance for the active turn' },
+  { name: 'queue', description: 'Queue a prompt to run after the current turn finishes', hint: 'prompt to run next' },
+  { name: 'usage', description: 'Show token usage and rate limits' },
+  { name: 'status', description: 'Show session, model, token, and context info' },
+  { name: 'version', description: 'Show Hermes version' },
+  { name: 'title', description: 'Show or set the session title', hint: 'new title' },
+  { name: 'undo', description: 'Remove the last N user turns and their replies', hint: 'number of turns' },
+  { name: 'retry', description: 'Resend the last user message' },
+]
+
+/** Mutations the gateway fences on the execution generation, not just the stored revision. */
+const GENERATION_OPERATIONS = new Set<SessionOperation>(['delete', 'reset', 'rewind', 'branch', 'compress'])
+
+/** The extension hint for an attachment: the name's own, else the type's subtype. */
+function extOf(mime?: string, filename?: string): string | undefined {
+  if (filename && filename.includes('.')) {
+    const named = filename.slice(filename.lastIndexOf('.') + 1).toLowerCase()
+    if (named) return named
+  }
+  const subtype = mime?.split(';')[0]?.split('/')[1]?.split('+')[0]
+  return subtype ? subtype.toLowerCase() : undefined
 }

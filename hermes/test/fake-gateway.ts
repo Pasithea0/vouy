@@ -26,14 +26,29 @@ export type FakeOptions = {
   profiles?: Record<string, unknown>[]
   sessions?: Record<string, unknown>[]
   approvals?: Record<string, unknown>[]
+  /** Rows `inbox.list` answers with. */
+  inbox?: Record<string, unknown>[]
+  /** What `runtime.describe` advertises. Empty by default: the pre-1.0.8 shape. */
+  capabilities?: string[]
+  /** Methods this fake pretends not to have, as an older gateway would. */
+  unknownMethods?: string[]
+  /** Canned REST answers, consumed in order by the first matching path prefix. */
+  faults?: FakeFault[]
+  /** How many `session.mutate` calls answer a lost race, whatever the revision says. */
+  mutateConflicts?: number
   /** Return a result to answer a call; return undefined to fall through to the built-ins. */
   handle?: (method: string, params: Record<string, unknown>) => unknown
 }
+
+/** One scripted REST answer; `path` matches exactly or as a prefix. */
+export type FakeFault = { path: string; status: number; body?: unknown }
 
 export type FakeCall = { method: string; params: Record<string, unknown> }
 export type FakeRequest = {
   method: string
   path: string
+  /** The query string, with its leading `?`, when the request carried one. */
+  search: string
   headers: Record<string, string | string[] | undefined>
 }
 
@@ -67,6 +82,10 @@ export async function startFakeGateway(options: FakeOptions = {}): Promise<FakeG
   const providers =
     options.authProviders ?? (mode === 'token' ? ['session-token'] : mode === 'password' ? ['password'] : [])
   const ticketAuth = options.ticketAuth === true
+  const capabilities = options.capabilities ?? []
+  const unknownMethods = options.unknownMethods ?? []
+  const faults = [...(options.faults ?? [])]
+  let mutateConflicts = options.mutateConflicts ?? 0
 
   const calls: FakeCall[] = []
   const requests: FakeRequest[] = []
@@ -87,7 +106,7 @@ export async function startFakeGateway(options: FakeOptions = {}): Promise<FakeG
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://fake')
     const path = url.pathname
-    requests.push({ method: req.method ?? 'GET', path, headers: req.headers })
+    requests.push({ method: req.method ?? 'GET', path, search: url.search, headers: req.headers })
     const send = (status: number, body?: unknown, headers: Record<string, string | string[]> = {}) => {
       res.writeHead(status, { 'content-type': 'application/json', ...headers })
       res.end(body === undefined ? undefined : JSON.stringify(body))
@@ -173,8 +192,57 @@ export async function startFakeGateway(options: FakeOptions = {}): Promise<FakeG
         send(401, { error: 'unauthorized' })
         return
       }
+      // A scripted answer stands in for the refusals a real gateway gives: 403 scope boundaries,
+      // an expired token, a 409 race. One entry per matching request.
+      const scripted = faults.findIndex((entry) => path === entry.path || path.startsWith(`${entry.path}/`))
+      if (scripted >= 0) {
+        const [fault] = faults.splice(scripted, 1)
+        send(fault.status, fault.body ?? {})
+        return
+      }
       if (path === '/api/health' && req.method === 'GET') {
         send(200, { ok: true, version })
+        return
+      }
+      if (path === '/api/sessions/search' && req.method === 'GET') {
+        const q = (url.searchParams.get('q') ?? '').toLowerCase()
+        const limit = Number(url.searchParams.get('limit') ?? '20')
+        const results = sessions
+          .filter((row) => String(row.title ?? '').toLowerCase().includes(q))
+          .slice(0, Number.isFinite(limit) ? limit : 20)
+          .map((row) => ({
+            session_id: row.id,
+            title: row.title ?? '',
+            snippet: `${String(row.title ?? '')} …`,
+            role: 'user',
+            source: row.source ?? 'local',
+            model: row.model ?? 'hermes-4',
+            profile: row.profile ?? 'default',
+            started_at: row.started_at ?? 0,
+            last_active: row.last_active ?? row.started_at ?? 0,
+            message_count: row.message_count ?? 0,
+            archived: row.archived === true,
+          }))
+        send(200, { results })
+        return
+      }
+      if (path.startsWith('/api/sessions/') && req.method === 'GET') {
+        const id = decodeURIComponent(path.slice('/api/sessions/'.length))
+        const row = sessions.find((candidate) => candidate.id === id)
+        if (!row) {
+          send(404, { detail: 'no such session' })
+          return
+        }
+        send(200, { ...row, id, runtime_revision: row.runtime_revision ?? 1, runtime_generation: row.runtime_generation ?? 1 })
+        return
+      }
+      if (path === '/api/analytics/usage' && req.method === 'GET') {
+        send(200, { days: Number(url.searchParams.get('days') ?? '7'), daily: [], by_model: { 'hermes-4': { tokens: 12 } } })
+        return
+      }
+      if (path === '/api/fs/read-data-url' && req.method === 'GET') {
+        const wanted = url.searchParams.get('path') ?? ''
+        send(200, { dataUrl: `data:application/octet-stream;base64,${Buffer.from(wanted).toString('base64')}` })
         return
       }
       send(404, { error: 'not found' })
@@ -190,7 +258,7 @@ export async function startFakeGateway(options: FakeOptions = {}): Promise<FakeG
       .split(',')
       .map((part) => part.trim())
       .filter(Boolean)
-    requests.push({ method: 'UPGRADE', path: url.pathname, headers: req.headers })
+    requests.push({ method: 'UPGRADE', path: url.pathname, search: url.search, headers: req.headers })
 
     // The real socket refuses a dial that carries no subprotocol, even with a valid ticket.
     const refusal = upgradeRefusal(url, offered, req, socket, head)
@@ -287,6 +355,16 @@ export async function startFakeGateway(options: FakeOptions = {}): Promise<FakeG
     const params = frame.params && typeof frame.params === 'object' ? (frame.params as Record<string, unknown>) : {}
     calls.push({ method, params })
 
+    // An older gateway refuses a method it has never heard of; the client must survive that.
+    if (unknownMethods.includes(method)) {
+      writeSocket(socket, {
+        jsonrpc: '2.0',
+        id: frame.id,
+        error: { code: -32601, message: `Method not found: ${method}` },
+      })
+      return
+    }
+
     const custom = options.handle?.(method, params)
     if (custom !== undefined) {
       writeSocket(socket, { jsonrpc: '2.0', id: frame.id, result: custom })
@@ -298,9 +376,31 @@ export async function startFakeGateway(options: FakeOptions = {}): Promise<FakeG
         writeSocket(socket, { jsonrpc: '2.0', id: frame.id, result: { profiles } })
         return
       case 'session.list': {
+        // A parameter this gateway does not know is refused, not ignored — the real one answers 4001.
+        if (!capabilities.includes('session-list-cursor-v1') && (params.scope !== undefined || params.cursor !== undefined)) {
+          writeSocket(socket, {
+            jsonrpc: '2.0',
+            id: frame.id,
+            error: { code: 4001, message: 'invalid params: unknown scope or cursor', data: { reason: 'unknown_parameter' } },
+          })
+          return
+        }
         const limit = typeof params.limit === 'number' ? params.limit : undefined
-        const rows = limit === undefined ? sessions : sessions.slice(0, limit)
-        writeSocket(socket, { jsonrpc: '2.0', id: frame.id, result: { sessions: rows } })
+        // Live is what this process holds now; stored is every session on disk.
+        const rows = params.scope === 'live' ? sessions.filter((row) => row.live === true) : sessions
+        const asked = typeof params.cursor === 'string' ? Number(params.cursor.replace(/^off:/, '')) : 0
+        const start = Number.isFinite(asked) && asked > 0 ? asked : 0
+        const page = limit === undefined ? rows.slice(start) : rows.slice(start, start + limit)
+        const next = start + page.length
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: {
+            sessions: page,
+            ...(typeof params.scope === 'string' ? { scope: params.scope } : {}),
+            ...(capabilities.includes('session-list-cursor-v1') && next < rows.length ? { next_cursor: `off:${next}` } : {}),
+          },
+        })
         return
       }
       case 'session.create': {
@@ -349,8 +449,167 @@ export async function startFakeGateway(options: FakeOptions = {}): Promise<FakeG
       case 'approval.respond':
         writeSocket(socket, { jsonrpc: '2.0', id: frame.id, result: { resolved: 1 } })
         return
-      case 'session.history':
-        writeSocket(socket, { jsonrpc: '2.0', id: frame.id, result: { count: 0, messages: [] } })
+      case 'session.history': {
+        // A stored session keeps its messages on the row; live ones have none yet.
+        const id = typeof params.session_id === 'string' ? params.session_id : ''
+        const row = sessions.find((candidate) => candidate.id === id)
+        const messages = Array.isArray(row?.messages) ? row.messages : []
+        writeSocket(socket, { jsonrpc: '2.0', id: frame.id, result: { count: messages.length, messages } })
+        return
+      }
+      case 'runtime.describe':
+        writeSocket(socket, { jsonrpc: '2.0', id: frame.id, result: { version, protocol: 1, capabilities } })
+        return
+      case 'client.capabilities':
+        writeSocket(socket, { jsonrpc: '2.0', id: frame.id, result: { server_requests: ['clarify'], canonical_clarify_batch: true } })
+        return
+      case 'session.info':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: {
+            session_id: params.session_id,
+            model: 'hermes-4',
+            tools: { builtin: ['read_file', 'write_file'] },
+            skills: { builtin: ['hermes-agent'] },
+            mcp_servers: [],
+            approval_mode: 'ask',
+            context_length: 200_000,
+            cwd: '/tmp/hermes',
+            yolo: false,
+            version,
+          },
+        })
+        return
+      case 'session.stats':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: {
+            input_tokens: 1_200,
+            output_tokens: 340,
+            total_tokens: 1_540,
+            reasoning_tokens: 0,
+            api_calls: 3,
+            context_tokens: 1_540,
+            context_length: 200_000,
+            compression_count: 0,
+          },
+        })
+        return
+      case 'session.context_breakdown':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: {
+            categories: [
+              { id: 'system', label: 'System', tokens: 900, color: '#888' },
+              { id: 'messages', label: 'Messages', tokens: 640, color: '#48f' },
+            ],
+            context_used: 1_540,
+            context_max: 200_000,
+            context_percent: 0.77,
+            estimated_total: 1_540,
+            model: 'hermes-4',
+            context_source: 'reported',
+          },
+        })
+        return
+      case 'session.export':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: { format: params.format ?? 'md', filename: 'chat.md', content: '# Chat\n' },
+        })
+        return
+      case 'session.events.since':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: { events: [], latest_seq: 0, truncated: false, count: 0, epoch: 'fake-epoch', open_requests: [] },
+        })
+        return
+      case 'session.mutate': {
+        const id = typeof params.session_id === 'string' ? params.session_id : ''
+        const row = sessions.find((candidate) => candidate.id === id)
+        if (!row) {
+          writeSocket(socket, {
+            jsonrpc: '2.0',
+            id: frame.id,
+            error: { code: 4001, message: 'no such session', data: { reason: 'unknown_session' } },
+          })
+          return
+        }
+        const revision = typeof row.runtime_revision === 'number' ? row.runtime_revision : 1
+        const expected = typeof params.expected_revision === 'number' ? params.expected_revision : 0
+        const generation = typeof row.runtime_generation === 'number' ? row.runtime_generation : 1
+        const wantsGeneration = typeof params.expected_generation === 'number'
+        const forced = mutateConflicts > 0
+        if (forced) mutateConflicts -= 1
+        if (forced || expected !== revision || (wantsGeneration && params.expected_generation !== generation)) {
+          // A lost race over the socket is a 4001 with a reason, never HTTP's 409.
+          writeSocket(socket, {
+            jsonrpc: '2.0',
+            id: frame.id,
+            error: { code: 4001, message: 'revision conflict', data: { reason: 'revision_conflict' } },
+          })
+          return
+        }
+        const payload = params.payload && typeof params.payload === 'object' ? (params.payload as Record<string, unknown>) : {}
+        if (params.operation === 'delete') {
+          const at = sessions.indexOf(row)
+          if (at >= 0) sessions.splice(at, 1)
+        } else {
+          if (params.operation === 'rename' && typeof payload.title === 'string') row.title = payload.title
+          row.runtime_revision = revision + 1
+        }
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: { ok: true, operation: params.operation, revision: revision + 1 },
+        })
+        return
+      }
+      case 'inbox.list': {
+        const items = (options.inbox ?? []).map((item) => ({ ...item }))
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: { items, unread_count: items.filter((item) => item.unread === true).length },
+        })
+        return
+      }
+      case 'inbox.read':
+        writeSocket(socket, { jsonrpc: '2.0', id: frame.id, result: { ok: true, session_id: params.session_id } })
+        return
+      case 'commands.catalog':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: { pairs: [['help', 'List available commands'], ['model', 'Switch model']] },
+        })
+        return
+      case 'command.dispatch':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: { dispatched: true, name: params.name, arg: params.arg ?? null },
+        })
+        return
+      case 'image.attach_bytes':
+      case 'media.attach_bytes':
+      case 'pdf.attach':
+      case 'file.attach':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: {
+            attached: true,
+            path: `/tmp/hermes/uploads/${String(params.filename ?? params.name ?? 'upload')}`,
+            name: String(params.filename ?? params.name ?? 'upload'),
+            count: 1,
+          },
+        })
         return
       default:
         writeSocket(socket, {
