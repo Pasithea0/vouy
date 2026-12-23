@@ -1040,6 +1040,11 @@ export class AcpServer {
       this.reply(id, { taken: false, note: 'This subagent takes no more messages' })
       return
     }
+    // A settled child has no inbox: asking Hermes anyway only earns a rejection.
+    if (!child.open) {
+      this.reply(id, { taken: false, note: 'That subagent has finished, so it cannot take more messages' })
+      return
+    }
     // Steering is a call on the *parent* session: the child has no inbox of its own.
     const sessionId = parent?.hermesId ?? child.parentKey
     try {
@@ -1049,7 +1054,8 @@ export class AcpServer {
         this.reply(id, { taken: true })
         return
       }
-      this.reply(id, { taken: false, note: status ? `Hermes answered ${status}` : 'The message was not taken' })
+      const note = status ? `Hermes would not take it (${status})` : 'The message was not taken'
+      this.reply(id, { taken: false, note })
     } catch (err) {
       debug(`subagent.steer failed: ${message(err)}`)
       this.reply(id, { taken: false, note: message(err) })

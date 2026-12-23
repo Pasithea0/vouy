@@ -37,6 +37,8 @@ Verified against a live gateway, not against a mock:
 - Slash commands in the palette (`/title`, `/new`, `/compact`, …) and chat titles that follow renames.
 - Search across chats, rename, pin, archive, mark unread, delete, usage with per-model cost, and the
   inbox count — from the CLI and the settings page.
+- Subagent chats: pick a child in the sidebar and its pane fills from Hermes's own child stream —
+  text, tool calls, a live "working" state — and you can message it, stop it, or answer what it asks.
 
 `docs/HERMES.md` has the details, including what each screen needs and the two places the window still
 reads its own local store.
