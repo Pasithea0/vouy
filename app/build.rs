@@ -1,6 +1,36 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+/// Where Zig is, in the order that makes a checkout work without shell setup: an explicit
+/// `VOUY_ZIG`, then the copy `scripts/build-app.sh` downloads (so `cargo run` works after one
+/// packaged build), then whatever is on `PATH`.
+fn find_zig() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("VOUY_ZIG") {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    if let Some(home) = home {
+        if let Ok(entries) = std::fs::read_dir(PathBuf::from(&home).join(".local")) {
+            let mut found: Vec<PathBuf> = entries
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("zig-"))
+                .flat_map(|entry| [entry.path().join("zig"), entry.path().join("zig.exe")])
+                .filter(|path| path.is_file())
+                .collect();
+            // The directory names carry the version; the last one sorted is the newest download.
+            found.sort();
+            if let Some(path) = found.pop() {
+                return Some(path);
+            }
+        }
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|dir| dir.join("zig")).find(|zig| zig.is_file())
+}
+
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest.parent().unwrap().to_path_buf();
@@ -19,7 +49,14 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(vouy_fm)");
     println!("cargo::rustc-check-cfg=cfg(vouy_preview)");
 
-    let mut cmd = Command::new("zig");
+    let zig = find_zig().unwrap_or_else(|| {
+        panic!(
+            "zig 0.17 is needed to build the embedded engine and is not on PATH.\n\
+             Run `bun run build:mac` (or build:linux / build:windows) once: it downloads Zig 0.17.1\n\
+             into ~/.local and this build will use that copy. Or set VOUY_ZIG=/path/to/zig."
+        )
+    });
+    let mut cmd = Command::new(zig);
     cmd.current_dir(&root)
         .arg("build")
         .arg("app-lib")

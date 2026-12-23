@@ -38,21 +38,25 @@ pub fn binary() -> PathBuf {
     if let Some(companion) = companion_backend() {
         return companion;
     }
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vouy-app"))
+    // Nothing to run. Hand back the bare name rather than this executable: a window that spawns
+    // itself as its own backend fails in a way nobody can read.
+    PathBuf::from(if cfg!(windows) { "vouy-hermes.exe" } else { "vouy-hermes" })
 }
 
-/// `vouy-hermes` beside this executable, then `hermes/bin` under the same folder, then `PATH`.
-/// A bundle ships it beside the app; a checkout build finds it in its own hermes folder.
+/// `vouy-hermes` beside this executable, then in the `hermes/bin` of any folder above it (a checkout
+/// build sits at `app/target/debug`), then on `PATH`. A bundle ships it beside the app; a checkout
+/// finds it in its own hermes folder without anyone setting `VOUY_BIN`.
 fn companion_backend() -> Option<PathBuf> {
     let name = if cfg!(windows) { "vouy-hermes.exe" } else { "vouy-hermes" };
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for dir in [dir.to_path_buf(), dir.join("hermes").join("bin")] {
-                let candidate = dir.join(name);
+        let mut dir = exe.parent().map(|dir| dir.to_path_buf());
+        while let Some(current) = dir {
+            for candidate in [current.join(name), current.join("hermes").join("bin").join(name)] {
                 if candidate.is_file() {
                     return Some(candidate);
                 }
             }
+            dir = current.parent().map(|parent| parent.to_path_buf());
         }
     }
     let path = std::env::var_os("PATH")?;

@@ -99,6 +99,17 @@ ensure_zig() {
   info "Zig $(zig version) ready. To keep it, add to your shell profile: export PATH=\"$dir:\$PATH\""
 }
 
+# gpui compiles Metal shaders through `xcrun metal`, and that tool lives in Xcode, not in the
+# Command Line Tools. Without it the Rust build dies inside gpui's build script, which says nothing
+# about Xcode — so say it here, before an hour of building.
+ensure_xcode() {
+  command -v xcrun >/dev/null 2>&1 || fail "xcrun is missing. Install Xcode and run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer"
+  if ! xcrun --find metal >/dev/null 2>&1; then
+    fail "The Metal compiler is missing, and gpui needs it to build its shaders. Install Xcode (the whole app, not just the Command Line Tools), then run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer && sudo xcodebuild -license accept"
+  fi
+  info "Metal compiler: $(xcrun --find metal)"
+}
+
 ensure_rust() {
   [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
   if command -v cargo >/dev/null 2>&1; then
@@ -200,6 +211,7 @@ build_mac() {
   [ "$HOST" = "Darwin" ] || fail "Build the macOS version on a Mac"
   ensure_zig
   ensure_rust
+  ensure_xcode
   say "Building Vouy for macOS"
   "$APP/bundle.sh"
   "$APP/installer/make-dmg.sh" || info "Disk image step failed, the app itself is still built"

@@ -72,6 +72,32 @@ servers — it does not quietly fall back to an engine.
 No Hermes is bundled, pinned or downloaded: this fork has nothing to keep up to date. Connecting to
 a newer Hermes is the whole upgrade path.
 
+## Building the window
+
+macOS needs three things, and the second is the one that catches people:
+
+- stable **Rust** via `rustup`;
+- **Xcode**, the whole app — not only the Command Line Tools. gpui compiles its Metal shaders with
+  `xcrun metal`, which ships inside Xcode:
+
+  ```bash
+  sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+  sudo xcodebuild -license accept
+  xcrun metal --version      # a version, not "unable to find utility"
+  ```
+
+- **Zig 0.17**: the embedded engine is Zig and the Rust build calls it. `bun run build:mac` downloads
+  0.17.1 into `~/.local` when missing; `cargo run` uses that copy; `VOUY_ZIG=/path/to/zig` overrides.
+
+```bash
+bun run build:mac     # or build:windows / build:linux
+cd app && cargo run   # day to day
+```
+
+From `app/target/debug` the app walks up the tree to `hermes/bin/vouy-hermes`, so `cargo run` in a
+checkout needs no `VOUY_BIN`. If it finds nothing, or the backend it finds does not answer, it says so
+on the server page instead of starting without one.
+
 ## Connecting
 
 On the same machine as Hermes there is nothing to set up. Launch Vouy, or run `vouy-hermes connect`

@@ -86,16 +86,32 @@ of its own — that is the whole point of this fork.
 
 ### 3. Build the app
 
-Requirements are upstream's: Zig 0.17.x (the build script fetches it if absent), stable Rust, Bun.
+Requirements are upstream's, and on macOS the first one is the one that catches people out:
+
+- **stable Rust** (`rustup`).
+- **Xcode, the whole app — not only the Command Line Tools.** gpui compiles its Metal shaders with
+  `xcrun metal`, which only exists inside Xcode. If the build stops with `unable to find utility
+  "metal"`, this is why:
+
+  ```bash
+  sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+  sudo xcodebuild -license accept
+  xcrun metal --version          # must print a version, not "unable to find utility"
+  ```
+
+- **Zig 0.17** — the embedded engine is Zig, so the Rust build calls it. `bun run build:mac` downloads
+  0.17.1 into `~/.local` when it is missing, `cargo run` finds that copy too, and `VOUY_ZIG=/path/to/zig`
+  overrides both.
 
 ```bash
-bun run build:mac       # or build:windows / build:linux
+bun run build:mac       # or build:windows / build:linux — sets up Zig, then builds and bundles
+cd app && cargo run     # the day-to-day loop
 ```
 
-For a development loop, `cd app && cargo run` is faster. Either way the backend is found beside the
-app, in `hermes/bin`, or on `PATH`; `VOUY_BIN` overrides it. If none is found or the one it finds does
-not answer, the app shows a page with Retry and Manage servers rather than pretending to work — so
-`vouy-hermes status` is the way to be sure which backend is answering.
+For a development loop the backend does not need building: the app climbs the tree from
+`app/target/debug` and runs `hermes/bin/vouy-hermes` from the checkout. If it finds nothing, or what it
+finds does not answer, it shows a page with Retry and Manage servers rather than pretending to work, so
+`node src/main.ts status` in `hermes/` is the way to be sure which backend is answering.
 
 ## Command line
 
