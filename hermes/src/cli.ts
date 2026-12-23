@@ -600,7 +600,7 @@ async function commandIndex(args: Args, io: Io): Promise<number> {
   const api = await openConnectionFor(io)
   try {
     // The stored feed, not this backend's `chats()`: only it carries the folder the sidebar
-    // groups by, and a chat Hermes reports no folder for is skipped rather than guessed at.
+    // groups by.
     const chats = await fetchChats(api, { profile: agent, limit })
     const result = mirror(chats, { root })
     if (args.json) {
@@ -609,7 +609,7 @@ async function commandIndex(args: Args, io: Io): Promise<number> {
     }
     io.out(`index: ${result.added} added, ${result.updated} updated\n`)
     if (result.added + result.updated === 0 && result.skipped > 0) {
-      io.out(`${result.skipped} chat${result.skipped === 1 ? '' : 's'} left out: no name yet, or no folder to group by.\n`)
+      io.out(`${result.skipped} chat${result.skipped === 1 ? '' : 's'} left out: no name yet.\n`)
     }
     return 0
   } finally {

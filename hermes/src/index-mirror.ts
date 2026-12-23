@@ -76,6 +76,8 @@ export type MirrorResult = { added: number; updated: number; skipped: number }
 export type MirrorOptions = {
   /** Where `index.jsonl` lives; `$HOME/.vouy/sessions/v2` when left out. */
   root?: string
+  /** Folder given to a chat that has none, `$HOME` when left out: it groups under the home name. */
+  home?: string
 }
 
 /**
@@ -220,9 +222,13 @@ export function mirror(chats: unknown, options: MirrorOptions = {}): MirrorResul
 
   for (const raw of Array.isArray(chats) ? chats : []) {
     const row = mirrorRowOf(raw)
-    // No name yet leaves nothing to show, and no folder leaves nothing to group by: neither row is
-    // written, and both are counted so a caller can say how many chats the list is missing.
-    if (!row || !row.id || isPlaceholderTitle(row.title) || !row.workspace) {
+    // A chat with no folder still belongs in the list: the app groups an empty workspace under an
+    // unnamed project, and the sessions without a cwd are only the ones started from the CLI or a
+    // chat platform — a third of a typical history. Home is the least surprising folder to give them.
+    if (row && !row.workspace) row.workspace = options.home ?? homedir()
+    // No name yet leaves nothing to show: that row is skipped, and counted so a caller can say how
+    // many chats the list is missing.
+    if (!row || !row.id || isPlaceholderTitle(row.title)) {
       result.skipped++
       continue
     }

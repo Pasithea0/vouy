@@ -135,21 +135,34 @@ test('the directory is 0700 and the file 0600: titles name what the user was doi
   assert.equal(statSync(join(root, 'index.jsonl')).mode & 0o777, 0o600)
 })
 
-test('a placeholder title or a missing folder is skipped, never written', () => {
+test('a placeholder title or a chat with no id is skipped, never written', () => {
   const root = join(home(), 'v2')
   const result = mirror(
     [
       storedRow({ title: 'New chat' }),
       storedRow({ id: 'local-b', title: '' }),
       storedRow({ id: 'local-c', title: '<environment_context> hi' }),
-      // No folder: the sidebar groups by one, so the row could only ever be an orphan.
-      storedRow({ id: 'local-d', cwd: '', workspace: '' }),
       { title: 'no id at all', cwd: '/opt/data/dev' },
     ],
     { root },
   )
-  assert.deepEqual(result, { added: 0, updated: 0, skipped: 5 })
+  assert.deepEqual(result, { added: 0, updated: 0, skipped: 4 })
   assert.equal(existsSync(join(root, 'index.jsonl')), false)
+})
+
+test('a chat with no folder is listed under home rather than dropped', () => {
+  // Sessions started from the CLI or a chat platform carry no cwd; dropping them would hide a third
+  // of a real history. The app groups an empty workspace under an unnamed project, so home is the
+  // least surprising label.
+  const root = join(home(), 'v2')
+  const result = mirror([storedRow({ id: 'local-d', title: 'From telegram', cwd: '', workspace: '' })], {
+    root,
+    home: '/home/lucian',
+  })
+  assert.deepEqual(result, { added: 1, updated: 0, skipped: 0 })
+  const row = JSON.parse(readFileSync(join(root, 'index.jsonl'), 'utf8').trim())
+  assert.equal(row.workspace, '/home/lucian')
+  assert.equal(row.title, 'From telegram')
 })
 
 test('a second run over the same chats writes not one byte', () => {
