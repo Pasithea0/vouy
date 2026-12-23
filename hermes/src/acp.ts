@@ -9,6 +9,7 @@ import type { Readable, Writable } from 'node:stream'
 import type { Approval, Chat, Command, HermesApi, HermesEvent } from './types.ts'
 import type { AcpUpdate, ClarifyQuestion, ModelCatalog, Mode } from './acp-map.ts'
 import {
+  ChildView,
   SessionMapper,
   clarifyQuestions,
   effortOption,
@@ -138,6 +139,8 @@ export class AcpServer {
   private rl: ReturnType<typeof createInterface> | null = null
   private readonly unsubscribers: (() => void)[] = []
   private readonly sessions = new Map<string, Session>()
+  /** Delegated children by their own session id: they are panes, but they are not our sessions. */
+  private readonly children = new Map<string, ChildView>()
   private readonly aliases = new Map<string, string>()
   private readonly outbound = new Map<number, (frame: Json | null) => void>()
   private nextOutboundId = 1
@@ -304,6 +307,11 @@ export class AcpServer {
         case 'session/new':
           await this.handleNew(id, params)
           return
+        case '_vouy/subagent':
+          // The GUI's own request: its subagent panel asks us to list, read, steer and answer
+          // children, none of which is a session in its own right.
+          await this.handleSubagent(id, params)
+          return
         case 'session/load':
           await this.handleLoad(id, params)
           return
@@ -438,8 +446,8 @@ export class AcpServer {
 
     const session = existing ?? this.addSession(requested, requested, profile, cwd)
     // Replay first: the reducer flips its `loaded` flag when the reply arrives.
-    for (const update of historyUpdates(history)) {
-      this.notify('session/update', { sessionId: session.id, update })
+    for (const entry of this.replayed(history)) {
+      this.notify('session/update', { sessionId: session.id, update: entry.update })
     }
     const configOptions = await this.configOptions(session)
     // No sessionId in a load result: the client keys everything off the id it sent.
@@ -930,12 +938,338 @@ export class AcpServer {
     }
   }
 
+  // ── Subagents ───────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * A stored transcript as the updates a pane applies. `session/load` streams these before its
+   * reply and a child's history hands the same entries back in its reply, so a saved turn reads
+   * the same whichever pane opened it.
+   */
+  private replayed(history: unknown): { update: AcpUpdate }[] {
+    return historyUpdates(history).map(update => ({ update }))
+  }
+
+  /**
+   * `_vouy/subagent`: the GUI's own request. A delegated child is not one of our sessions — it is
+   * opened, streamed and steered through here, and its id is its own Hermes session id.
+   */
+  private async handleSubagent(id: unknown, params: Json): Promise<void> {
+    const action = str(params.action)
+    const parent = this.sessionFor(params.sessionId)
+    const childId = str(params.childId)
+    switch (action) {
+      case 'list':
+        await this.subagentList(id, str(params.sessionId) ?? '', parent)
+        return
+      case 'history':
+        await this.subagentHistory(id, childId, parent)
+        return
+      case 'send':
+        await this.subagentSend(id, childId, str(params.message), parent)
+        return
+      case 'stop':
+        await this.subagentStop(id, childId, parent)
+        return
+      case 'answer':
+        await this.subagentAnswer(id, childId, params.allow === true, parent)
+        return
+      default:
+        // A newer GUI asking for something this engine does not know must hear so, not hang.
+        this.replyError(id, INVALID_PARAMS, `Unknown subagent action: ${action ?? 'none'}`)
+    }
+  }
+
+  private async subagentList(id: unknown, parentId: string, parent: Session | undefined): Promise<void> {
+    const views = new Map<string, ChildView>()
+    for (const child of this.childrenOf(parentId, parent)) views.set(child.id, child)
+
+    // A child that started before this process was listening is only in the roster. Without this
+    // the panel of a chat reopened from the sidebar would show nothing while a child works.
+    for (const row of await this.roster(parent)) {
+      if (!this.ownedBy(row, parentId, parent)) continue
+      const subagentId = str(row.subagent_id)
+      // The roster names no child session, so a row we have never seen is opened by subagent id.
+      if (!subagentId) continue
+      const known = this.childBySubagent(subagentId)
+      const view = known ?? this.registerChild(subagentId, parentId, parent)
+      if (!known) view.provisional = true
+      view.fold(row)
+      views.set(view.id, view)
+    }
+    this.reply(id, { agents: [...views.values()].map(view => view.row()) })
+  }
+
+  private async subagentHistory(id: unknown, requested: string | undefined, parent: Session | undefined): Promise<void> {
+    if (!requested) {
+      this.replyError(id, INVALID_PARAMS, 'childId is required')
+      return
+    }
+    const child = this.childByAny(requested)
+    // An id we never saw could still be a child of a chat this process did not open: read it, and
+    // let the gateway say whether it exists.
+    const sessionId = child?.id ?? requested
+    let history: unknown
+    try {
+      history = await this.api.history(sessionId, parent?.profile ?? this.defaultProfile)
+    } catch (err) {
+      this.replyError(id, INTERNAL_ERROR, `Could not read that subagent's chat: ${message(err)}`)
+      return
+    }
+    this.reply(id, {
+      updates: this.replayed(history),
+      // Our history has no pages, so there is never an earlier one to offer.
+      earlier: false,
+      // The GUI reads a null agent as "closed", i.e. this child takes no more messages.
+      agent: child?.open ? child.row() : null
+    })
+  }
+
+  private async subagentSend(
+    id: unknown,
+    requested: string | undefined,
+    text: string | undefined,
+    parent: Session | undefined
+  ): Promise<void> {
+    const child = this.childByAny(requested)
+    const body = text?.trim()
+    if (!body) {
+      this.reply(id, { taken: false, note: 'The message was empty' })
+      return
+    }
+    if (!child?.subagentId) {
+      this.reply(id, { taken: false, note: 'This subagent takes no more messages' })
+      return
+    }
+    // Steering is a call on the *parent* session: the child has no inbox of its own.
+    const sessionId = parent?.hermesId ?? child.parentKey
+    try {
+      const out = asRecord(await this.api.rpc('subagent.steer', { session_id: sessionId, subagent_id: child.subagentId, text: body }))
+      const status = str(out?.status)
+      if (status === 'queued') {
+        this.reply(id, { taken: true })
+        return
+      }
+      this.reply(id, { taken: false, note: status ? `Hermes answered ${status}` : 'The message was not taken' })
+    } catch (err) {
+      debug(`subagent.steer failed: ${message(err)}`)
+      this.reply(id, { taken: false, note: message(err) })
+    }
+  }
+
+  private async subagentStop(id: unknown, requested: string | undefined, parent: Session | undefined): Promise<void> {
+    const child = this.childByAny(requested)
+    if (!child) {
+      this.reply(id, { stopped: false, note: 'Unknown subagent' })
+      return
+    }
+    try {
+      await this.api.interrupt(child.id, parent?.profile)
+    } catch (err) {
+      debug(`could not stop a subagent: ${message(err)}`)
+      this.reply(id, { stopped: false, note: message(err) })
+      return
+    }
+    this.reply(id, { stopped: true })
+  }
+
+  private async subagentAnswer(
+    id: unknown,
+    requested: string | undefined,
+    allow: boolean,
+    parent: Session | undefined
+  ): Promise<void> {
+    const child = this.childByAny(requested)
+    const requestId = child?.pendingRequest
+    // The turn may have ended while the panel was open. Saying so is the answer, not an error.
+    if (!child || !requestId) {
+      this.reply(id, { answered: false, note: 'Nothing is waiting for an answer' })
+      return
+    }
+    let failure: unknown = null
+    try {
+      await this.api.answer({
+        sessionId: child.id,
+        requestId,
+        choice: child.choiceFor(allow),
+        profile: parent?.profile
+      })
+    } catch (err) {
+      failure = err
+      debug(`could not answer a subagent's approval: ${message(err)}`)
+    }
+    child.answered()
+    if (failure) this.reply(id, { answered: false, note: message(failure) })
+    else this.reply(id, { answered: true })
+  }
+
+  /** A child's own updates, streamed under the child's id: its pane applies frames by that id. */
+  private emitChild(childId: string, updates: AcpUpdate[]): void {
+    for (const update of updates) this.notify('session/update', { sessionId: childId, update })
+  }
+
+  /**
+   * The panel's cue. `turn` is one of the words the GUI acts on — `started`, `ended`
+   * (view_subchat.rs), and `approval`, which only refreshes the list; `status` rides along so the
+   * row can word the end without waiting for a `list`.
+   */
+  private changed(child: ChildView, turn: string): void {
+    if (!child.parentId) return
+    const params: Json = { childId: child.id, sessionId: child.parentId, turn }
+    if (child.outcome) params.status = child.outcome
+    this.notify('_vouy/subagent/changed', params)
+  }
+
+  private registerChild(id: string, parentId: string, parent: Session | undefined): ChildView {
+    const view = new ChildView(id, parent?.id ?? parentId, parent?.hermesId ?? parentId)
+    this.children.set(id, view)
+    return view
+  }
+
+  /** A child by its own session id, or by the subagent id a roster row named. */
+  private childByAny(value: string | undefined): ChildView | undefined {
+    if (!value) return undefined
+    return this.children.get(value) ?? this.childBySubagent(value)
+  }
+
+  private childBySubagent(subagentId: string): ChildView | undefined {
+    for (const child of this.children.values()) if (child.subagentId === subagentId) return child
+    return undefined
+  }
+
+  /** The children of one chat, matched on either id: the roster and the events spell it differently. */
+  private childrenOf(parentId: string, parent: Session | undefined): ChildView[] {
+    const keys = new Set([parentId, parent?.id, parent?.hermesId].filter((key): key is string => Boolean(key)))
+    return [...this.children.values()].filter(child => keys.has(child.parentId) || keys.has(child.parentKey))
+  }
+
+  /** `delegation.status`: the roster of children this gateway is running, including ones we missed. */
+  private async roster(parent: Session | undefined): Promise<Json[]> {
+    try {
+      const status = asRecord(await this.api.rpc('delegation.status', { profile: parent?.profile ?? this.defaultProfile }))
+      const active = Array.isArray(status?.active) ? status.active : []
+      return active.map(asRecord).filter((row): row is Json => Boolean(row))
+    } catch (err) {
+      debug(`delegation.status unavailable: ${message(err)}`)
+      return []
+    }
+  }
+
+  /**
+   * Whether a roster row belongs to this chat. A row that names no owner is a top-level child of
+   * whatever this profile is running; listing it beats hiding a working child behind an id
+   * spelling we did not expect.
+   */
+  private ownedBy(row: Json, parentId: string, parent: Session | undefined): boolean {
+    const named = str(row.owner_agent_session_id) ?? str(row.parent_id)
+    if (!named) return true
+    const ours = [parentId, parent?.id, parent?.hermesId].filter((key): key is string => Boolean(key))
+    return ours.includes(named)
+  }
+
+  private childForEvent(params: Json): ChildView | undefined {
+    const childId = str(params.child_session_id)
+    // Identity fields are optional on older emitters. A frame that names no child belongs to no
+    // pane, and guessing would put a child's words into its parent's transcript.
+    if (!childId) return undefined
+    const parent = this.subagentParent(params)
+    const parentKey = str(params.session_id) ?? str(params.parent_id) ?? ''
+    const existing = this.children.get(childId)
+    if (existing) {
+      // The parent's client id is the only way a changed notification finds the right window.
+      if (parent) existing.parentId = parent.id
+      return existing
+    }
+    const subagentId = str(params.subagent_id)
+    const provisional = subagentId ? this.childBySubagent(subagentId) : undefined
+    if (provisional?.provisional) {
+      // The roster knew it only by subagent id; its own events now name its session. One child,
+      // one row: the id-only view gives way to the one the panel can actually open.
+      this.children.delete(provisional.id)
+      const view = this.registerChild(childId, parentKey, parent)
+      view.inherit(provisional)
+      return view
+    }
+    return this.registerChild(childId, parentKey, parent)
+  }
+
+  /** The chat a child belongs to: the session the event was written on, never a guess. */
+  private subagentParent(params: Json): Session | undefined {
+    const named = str(params.session_id) ?? str(params.parent_id)
+    if (named) return this.sessionFor(named)
+    // Nothing named at all: only an unambiguous single chat can own it.
+    return this.sessions.size === 1 ? [...this.sessions.values()][0] : undefined
+  }
+
+  private onSubagentEvent(method: string, params: Json): void {
+    const child = this.childForEvent(params)
+    if (!child) return
+    switch (method) {
+      case 'subagent.spawn_requested':
+        // Accepted before the child says anything: the goal is worth keeping, nothing to show.
+        child.spawn(params)
+        return
+      case 'subagent.start':
+        // It can speak before its first DB flush, so the goal is said here, once.
+        this.emitChild(child.id, child.start(params))
+        this.changed(child, 'started')
+        return
+      case 'subagent.thinking':
+        this.emitChild(child.id, child.thinking(params))
+        return
+      case 'subagent.tool':
+        this.emitChild(child.id, child.tool(params))
+        return
+      case 'subagent.progress':
+        this.emitChild(child.id, child.progress(params))
+        return
+      case 'subagent.complete':
+        this.emitChild(child.id, child.complete(params))
+        this.changed(child, 'ended')
+        return
+      default:
+        // `subagent.text` is the child's own delta stream; its pane reads the transcript instead.
+        return
+    }
+  }
+
+  /**
+   * A child's approval is parked, not drawn. The GUI has no card for a session it never opened:
+   * the panel shows the waiting child and answers through `_vouy/subagent` action `answer`.
+   */
+  private parkChildApproval(child: ChildView, params: Json): void {
+    const requestId = str(params.request_id) ?? str(params.requestId)
+    if (!requestId) return
+    const offered = (Array.isArray(params.choices) ? params.choices : [])
+      .map(entry => str(asRecord(entry)?.option_id) ?? str(asRecord(entry)?.id) ?? str(entry))
+      .filter((optionId): optionId is string => Boolean(optionId))
+    const subject =
+      str(params.description) ??
+      str(params.command) ??
+      (str(params.path) ? `Access ${str(params.path)}` : undefined) ??
+      (str(params.host) ? `Connect to ${str(params.host)}` : undefined) ??
+      'Needs your OK'
+    child.awaitApproval(requestId, subject, offered)
+    this.changed(child, 'approval')
+  }
+
   // ── Hermes events ───────────────────────────────────────────────────────────────────────────
 
   private onEvent(event: HermesEvent): void {
     const params = event.params ?? {}
 
+    // A child's own frames are relayed on its parent's session id, so they must be routed before
+    // any lookup by session: everything below would land them in the parent's transcript.
+    if (event.method.startsWith('subagent.')) {
+      this.onSubagentEvent(event.method, params)
+      return
+    }
+
     if (event.method === 'approval.request') {
+      const child = this.childByAny(str(params.session_id) ?? str(params.sessionId))
+      if (child) {
+        this.parkChildApproval(child, params)
+        return
+      }
       const session = this.sessionForEvent(params)
       if (!session) {
         debug('approval for an unknown session dropped')
@@ -1270,6 +1604,8 @@ export class AcpServer {
 
 /** Only a mode change and a cancel get through a running turn; a prompt is steering. */
 function allowedDuringTurn(method: string, params: Json): boolean {
+  // The subagent panel exists for a turn that is running: it must be answerable mid-turn.
+  if (method === '_vouy/subagent') return true
   if (method === 'session/cancel' || method === 'session/prompt' || method === 'session/set_mode') return true
   return method === 'session/set_config_option' && str(params.configId) === 'mode'
 }

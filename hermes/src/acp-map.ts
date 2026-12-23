@@ -516,6 +516,249 @@ export function historyUpdates(history: unknown): AcpUpdate[] {
   return out
 }
 
+// ── Subagents ────────────────────────────────────────────────────────────────────────────────
+
+/** The first line of a blob of text, short enough to sit in a row. */
+function firstLine(text: string): string {
+  const line = text.split('\n').map(part => part.trim()).find(Boolean) ?? ''
+  return line.length > 120 ? `${line.slice(0, 117)}…` : line
+}
+
+/** The end of a child's turn in the one word the panel words it with. */
+function settleStatus(p: Record<string, unknown>): string {
+  const status = (str(p.status) ?? '').toLowerCase()
+  if (status === 'completed' || status === 'complete' || status === 'done') return 'completed'
+  if (status === 'failed' || status === 'error' || status === 'timeout') return 'failed'
+  if (status === 'interrupted' || status === 'cancelled' || status === 'stopped') return 'interrupted'
+  // With no status word the rollup's last row is the only evidence of how it went.
+  const tail = Array.isArray(p.output_tail) ? p.output_tail : []
+  const last = asRecord(tail[tail.length - 1])
+  return last?.is_error === true ? 'failed' : 'completed'
+}
+
+/**
+ * One delegated child of a chat, and the ACP frames its pane applies.
+ *
+ * A child's activity reaches the gateway only as `subagent.*` events relayed on the *parent's*
+ * session id, so this is the only place that knows which frame belongs to which child. The row it
+ * exposes is what the GUI's subagent panel reads; the updates it returns are streamed under the
+ * child's own session id, which is the pane the user opens with that same id.
+ */
+export class ChildView {
+  /** The child's own session id: its history is read with this, and its pane keyed by it. */
+  readonly id: string
+  /** The parent chat as the client named it, so a changed notification lands on the right window. */
+  parentId: string
+  /** The parent's Hermes session id: the envelope a relayed event was written on. */
+  readonly parentKey: string
+
+  /** What `subagent.steer` names. */
+  subagentId?: string
+  goal = ''
+  name = ''
+  model?: string
+  depth?: number
+  startedAt?: number
+  toolCount = 0
+  /** The tool it is on, or the first line of what it is thinking: the row's "now". */
+  activity = ''
+  /** The approval it is parked on, if one is waiting. */
+  approval = ''
+  /** `queued | running | completed | failed | …` — the gateway's own word. */
+  status = 'queued'
+  /** How the last turn settled, which is the only thing said once it stops. */
+  outcome = ''
+  /** True once any of its own events arrived: those facts beat a stale `delegation.status` row. */
+  live = false
+  /** True while its id is the subagent id from the roster: its own events have not named it yet. */
+  provisional = false
+
+  private pending?: { requestId: string; offered: string[] }
+  private seq = 0
+  /** Tool calls this child opened and has not closed yet, newest last. */
+  private readonly openCalls = new Map<string, string>()
+
+  constructor(id: string, parentId: string, parentKey: string) {
+    this.id = id
+    this.parentId = parentId
+    this.parentKey = parentKey
+  }
+
+  /** A child that has not settled can still be steered, and its pane is not read-only. */
+  get open(): boolean {
+    return this.status === 'queued' || this.status === 'running'
+  }
+
+  /** The panel's state word. It knows `working`, the two waiting words, and idle (empty). */
+  get state(): string {
+    if (this.approval) return 'awaiting_approval'
+    return this.open ? 'working' : ''
+  }
+
+  get pendingRequest(): string | undefined {
+    return this.pending?.requestId
+  }
+
+  /** The seven keys the GUI's `Agent` reads. Extra keys are allowed; missing ones are not. */
+  row(): Record<string, unknown> {
+    return {
+      id: this.id,
+      name: this.name,
+      purpose: this.goal,
+      activity: this.activity,
+      approval: this.approval,
+      state: this.state,
+      lastOutcome: this.outcome
+    }
+  }
+
+  /** `subagent.spawn_requested`: the goal is known before the child says anything. */
+  spawn(p: Record<string, unknown>): void {
+    this.absorb(p)
+    if (this.open) this.status = 'queued'
+  }
+
+  /** `subagent.start`: the goal, once, as the first thing its pane shows. */
+  start(p: Record<string, unknown>): AcpUpdate[] {
+    this.absorb(p)
+    this.live = true
+    this.status = 'running'
+    this.outcome = ''
+    const text = this.goal || (str(p.text) ?? '').trim()
+    if (!text) return []
+    return [agentChunk(`child-${++this.seq}`, text)]
+  }
+
+  thinking(p: Record<string, unknown>): AcpUpdate[] {
+    this.absorb(p)
+    this.live = true
+    const text = str(p.text) ?? ''
+    if (!text) return []
+    this.activity = firstLine(text) || this.activity
+    return [thoughtChunk(text)]
+  }
+
+  /** `subagent.tool`: one row per call, opened and then given its count. */
+  tool(p: Record<string, unknown>): AcpUpdate[] {
+    this.absorb(p)
+    this.live = true
+    if (this.status === 'queued') this.status = 'running'
+    const name = str(p.tool_name) ?? 'tool'
+    this.activity = name
+    const id = `child-tool-${++this.seq}`
+    this.openCalls.set(id, name)
+    const kind = toolKind(name)
+    const call: AcpUpdate = {
+      sessionUpdate: 'tool_call',
+      toolCallId: id,
+      name,
+      // Hermes's own preview of the call is what a person recognises; the name is the fallback.
+      title: str(p.tool_preview) ?? name,
+      kind,
+      status: 'in_progress',
+      rawInput: {}
+    }
+    return [call, { sessionUpdate: 'tool_call_update', toolCallId: id, status: 'in_progress', content: [this.said(name)] }]
+  }
+
+  /** `subagent.progress`: batched tool names, shown on the call that is open. */
+  progress(p: Record<string, unknown>): AcpUpdate[] {
+    this.absorb(p)
+    this.live = true
+    const name = str(p.tool_name)
+    if (name) this.activity = name
+    const id = this.newestCall()
+    // A progress frame with no row behind it would be dropped, and the work would run invisibly.
+    if (!id) return this.tool(p)
+    const said = [name ?? this.openCalls.get(id) ?? 'tool', this.toolCount > 1 ? `${this.toolCount} tools` : '']
+      .filter(Boolean)
+      .join(' · ')
+    return [{ sessionUpdate: 'tool_call_update', toolCallId: id, status: 'in_progress', content: [this.said(said)] }]
+  }
+
+  /** `subagent.complete`: close every call it left open, then say how it ended. */
+  complete(p: Record<string, unknown>): AcpUpdate[] {
+    this.absorb(p)
+    this.live = true
+    const status = settleStatus(p)
+    this.status = status
+    this.outcome = status
+    const summary = str(p.summary) ?? str(p.text)
+    if (summary) this.activity = firstLine(summary) || this.activity
+    const closed: AcpUpdate[] = []
+    for (const id of this.openCalls.keys()) {
+      closed.push({ sessionUpdate: 'tool_call_update', toolCallId: id, status: status === 'failed' ? 'failed' : 'completed' })
+    }
+    this.openCalls.clear()
+    return closed
+  }
+
+  /** A `delegation.status` row: facts for a child that started before this process was listening. */
+  fold(row: Record<string, unknown>): void {
+    this.absorb(row)
+    const started = num(row.started_at)
+    if (started !== undefined) this.startedAt = started
+    // Its own events are fresher than the roster, which reaps a finished child late.
+    if (this.live) return
+    const status = str(row.status)
+    if (status) this.status = status
+  }
+
+  /** Take over what a roster-only row knew, when its own events finally name its session. */
+  inherit(other: ChildView): void {
+    this.goal = this.goal || other.goal
+    this.name = this.name || other.name
+    this.model ??= other.model
+    this.depth ??= other.depth
+    this.startedAt ??= other.startedAt
+    this.toolCount = Math.max(this.toolCount, other.toolCount)
+    if (!this.live) this.status = other.status
+  }
+
+  /** Park the approval it is blocked on. The panel answers it; no card is drawn for a child. */
+  awaitApproval(requestId: string, subject: string, offered: string[]): void {
+    this.pending = { requestId, offered }
+    this.approval = subject
+  }
+
+  answered(): void {
+    this.pending = undefined
+    this.approval = ''
+  }
+
+  /** The choice to send, never wider than what Hermes offered this approval. */
+  choiceFor(allow: boolean): string {
+    const offered = this.pending?.offered ?? []
+    const choice = allow ? 'once' : 'deny'
+    return offered.length && !offered.includes(choice) ? 'deny' : choice
+  }
+
+  private said(text: string): Record<string, unknown> {
+    return { type: 'content', content: textBlock(text) }
+  }
+
+  private newestCall(): string | undefined {
+    let newest: string | undefined
+    for (const id of this.openCalls.keys()) newest = id
+    return newest
+  }
+
+  private absorb(p: Record<string, unknown>): void {
+    const subagentId = str(p.subagent_id)
+    if (subagentId) this.subagentId = subagentId
+    const goal = str(p.goal)
+    if (goal && !this.goal) this.goal = goal
+    const name = str(p.name) ?? str(p.agent) ?? str(p.subagent_name)
+    if (name) this.name = name
+    const model = str(p.model)
+    if (model) this.model = model
+    const depth = num(p.depth)
+    if (depth !== undefined) this.depth = depth
+    const count = num(p.tool_count)
+    if (count !== undefined) this.toolCount = count
+  }
+}
+
 // ── Permissions ───────────────────────────────────────────────────────────────────────────────
 
 export type PermissionOption = { optionId: string; name: string; kind: string }

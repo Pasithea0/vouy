@@ -82,6 +82,10 @@ export class StubHermes implements HermesApi {
   }
 
   failHistory = false
+  /** Answers `delegation.status`; empty by default, as a gateway with no children running. */
+  delegation: Record<string, unknown> = { active: [], paused: false, max_spawn_depth: 2, max_concurrent_children: 4 }
+  /** Answers `subagent.steer`: `status` is the gateway's word, `failure` throws instead. */
+  steer: { status?: string; failure?: string } = { status: 'queued' }
   closed = false
   /** When set, the next `newChat` reports a different gateway id, as Hermes does after a fork. */
   resolvedId: string | undefined
@@ -170,6 +174,11 @@ export class StubHermes implements HermesApi {
     if (method === 'model.options') return this.catalog
     if (method === 'config.set') return { key: params?.key, value: params?.value }
     if (method === 'clarify.respond') return { answered: true }
+    if (method === 'delegation.status') return this.delegation
+    if (method === 'subagent.steer') {
+      if (this.steer.failure) throw new Error(this.steer.failure)
+      return { subagent_id: params?.subagent_id, status: this.steer.status ?? 'queued' }
+    }
     return {}
   }
 

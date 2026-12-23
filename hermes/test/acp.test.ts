@@ -1057,3 +1057,318 @@ test('a restart this window asked for is announced as a restart, not a crash', a
     h.close()
   }
 })
+
+// ── subagents ────────────────────────────────────────────────────────────────────────────────
+
+test('the panel lists a child of a running turn, keyed by the child session id', async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    const promptId = 'p1'
+    h.send({ jsonrpc: '2.0', id: promptId, method: 'session/prompt', params: { sessionId: session, prompt: [{ type: 'text', text: 'delegate this' }] } })
+    await waitFor('the prompt to reach Hermes', () => h.api.submits.length === 1)
+
+    // Identity fields the events carry, as captured from a real delegation.
+    h.api.emit('subagent.start', {
+      session_id: session,
+      parent_id: session,
+      subagent_id: 'sub-1',
+      child_session_id: 'child-1',
+      delegation_id: 'del-1',
+      depth: 1,
+      goal: 'Review the diff',
+      model: 'stub-model',
+      task_count: 1,
+      task_index: 0
+    })
+
+    const goal = await h.next()
+    assert.equal(goal.method, 'session/update')
+    assert.equal(goal.params.sessionId, 'child-1')
+    assert.equal(goal.params.update.sessionUpdate, 'agent_message_chunk')
+    assert.equal(goal.params.update.content.text, 'Review the diff')
+
+    const started = await h.next()
+    assert.equal(started.method, '_vouy/subagent/changed')
+    assert.deepEqual(started.params, { childId: 'child-1', sessionId: session, turn: 'started' })
+
+    // The panel is asked mid-turn: it must be answered, not refused as a busy session.
+    const { reply } = await h.request('_vouy/subagent', { sessionId: session, action: 'list' })
+    assert.equal(reply.error, undefined)
+    assert.deepEqual(reply.result.agents, [
+      { id: 'child-1', name: '', purpose: 'Review the diff', activity: '', approval: '', state: 'working', lastOutcome: '' }
+    ])
+
+    h.api.emit('message.complete', { session_id: session, status: 'complete' })
+    await h.untilReply(promptId)
+  } finally {
+    h.close()
+  }
+})
+
+test("a child's thinking and tools land in its own pane, and complete closes them", async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    const payload = (extra: Frame): Frame => ({
+      session_id: session,
+      parent_id: session,
+      subagent_id: 'sub-1',
+      child_session_id: 'child-1',
+      goal: 'Do the work',
+      ...extra
+    })
+    h.api.emit('subagent.start', payload({}))
+    await h.next()
+    await h.next()
+
+    h.api.emit('subagent.thinking', payload({ text: 'Considering the tests\nand more' }))
+    const thought = await h.next()
+    assert.equal(thought.params.sessionId, 'child-1')
+    assert.equal(thought.params.update.sessionUpdate, 'agent_thought_chunk')
+    assert.equal(thought.params.update.content.text, 'Considering the tests\nand more')
+
+    h.api.emit('subagent.tool', payload({ tool_name: 'read_file', tool_count: 2, tool_preview: 'Read a.ts' }))
+    const call = await h.next()
+    assert.equal(call.params.update.sessionUpdate, 'tool_call')
+    assert.equal(call.params.update.name, 'read_file')
+    assert.equal(call.params.update.kind, 'read')
+    assert.equal(call.params.update.title, 'Read a.ts')
+    const opened = await h.next()
+    assert.equal(opened.params.update.sessionUpdate, 'tool_call_update')
+    assert.equal(opened.params.update.toolCallId, call.params.update.toolCallId)
+    assert.equal(opened.params.update.content[0].content.text, 'read_file')
+
+    h.api.emit('subagent.progress', payload({ tool_name: 'shell', tool_count: 3 }))
+    const progress = await h.next()
+    assert.equal(progress.params.update.sessionUpdate, 'tool_call_update')
+    assert.equal(progress.params.update.toolCallId, call.params.update.toolCallId)
+    assert.equal(progress.params.update.content[0].content.text, 'shell · 3 tools')
+
+    h.api.emit('subagent.complete', payload({ status: 'completed', tool_count: 3, output_tail: [{ tool: 'shell', preview: 'ok', is_error: false }] }))
+    const closed = await h.next()
+    assert.equal(closed.params.update.toolCallId, call.params.update.toolCallId)
+    assert.equal(closed.params.update.status, 'completed')
+    const ended = await h.next()
+    assert.equal(ended.method, '_vouy/subagent/changed')
+    assert.deepEqual(ended.params, { childId: 'child-1', sessionId: session, turn: 'ended', status: 'completed' })
+
+    const { reply } = await h.request('_vouy/subagent', { sessionId: session, action: 'list' })
+    assert.deepEqual(reply.result.agents, [
+      { id: 'child-1', name: '', purpose: 'Do the work', activity: 'shell', approval: '', state: '', lastOutcome: 'completed' }
+    ])
+  } finally {
+    h.close()
+  }
+})
+
+test('a child frame with no child id is dropped, never shown in the parent', async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    // Older emitters omit the identity fields; there is no pane to put these in.
+    h.api.emit('subagent.start', { session_id: session, subagent_id: 'sub-1', goal: 'orphan' })
+    h.api.emit('subagent.thinking', { session_id: session, text: 'hi' })
+    h.api.emit('subagent.complete', { session_id: session, status: 'completed' })
+    assert.equal(h.idle(), true)
+
+    const { reply } = await h.request('_vouy/subagent', { sessionId: session, action: 'list' })
+    assert.deepEqual(reply.result.agents, [])
+  } finally {
+    h.close()
+  }
+})
+
+test("a child's saved turn comes back in the history reply, closed once it settles", async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    h.api.setHistory('child-1', [
+      { role: 'user', text: 'check the tests' },
+      { role: 'assistant', reasoning: 'pondering', text: 'They pass.' }
+    ])
+    h.api.emit('subagent.start', { session_id: session, parent_id: session, subagent_id: 'sub-1', child_session_id: 'child-1', goal: 'Run the tests' })
+    await h.next()
+    await h.next()
+
+    const { reply, seen } = await h.request('_vouy/subagent', { sessionId: session, action: 'history', childId: 'child-1' })
+    assert.equal(reply.error, undefined)
+    assert.deepEqual(seen, [])
+    // The GUI applies these itself, through the same reducer a session/load replay uses.
+    assert.deepEqual(reply.result.updates.map((entry: Frame) => entry.update.sessionUpdate), [
+      'user_message_chunk',
+      'agent_thought_chunk',
+      'agent_message_chunk'
+    ])
+    assert.equal(reply.result.updates[2].update.content.text, 'They pass.')
+    assert.equal(reply.result.earlier, false)
+    assert.equal(reply.result.agent.id, 'child-1')
+    assert.deepEqual(h.api.historyCalls, ['child-1'])
+
+    // A settled child takes no more messages, and the panel says so with a null agent.
+    h.api.emit('subagent.complete', { session_id: session, parent_id: session, subagent_id: 'sub-1', child_session_id: 'child-1', status: 'completed' })
+    // No tool was open, so the completion is only the turn end.
+    const ended = await h.next()
+    assert.equal(ended.params.turn, 'ended')
+    const settled = await h.request('_vouy/subagent', { sessionId: session, action: 'history', childId: 'child-1' })
+    assert.equal(settled.reply.result.agent, null)
+  } finally {
+    h.close()
+  }
+})
+
+test('a message to a child is steered through the parent session', async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    h.api.emit('subagent.start', { session_id: session, parent_id: session, subagent_id: 'sub-1', child_session_id: 'child-1', goal: 'Work' })
+    await h.next()
+    await h.next()
+
+    const sent = await h.request('_vouy/subagent', {
+      sessionId: session,
+      action: 'send',
+      childId: 'child-1',
+      message: 'also check main.ts'
+    })
+    assert.deepEqual(sent.reply.result, { taken: true })
+    const steer = h.api.rpcCalls.find(call => call.method === 'subagent.steer')!
+    assert.deepEqual(steer.params, { session_id: session, subagent_id: 'sub-1', text: 'also check main.ts' })
+
+    h.api.steer = { status: 'rejected' }
+    const refused = await h.request('_vouy/subagent', { sessionId: session, action: 'send', childId: 'child-1', message: 'hello' })
+    assert.equal(refused.reply.result.taken, false)
+    assert.match(refused.reply.result.note, /rejected/)
+
+    // An unknown child never reaches the gateway.
+    const unknown = await h.request('_vouy/subagent', { sessionId: session, action: 'send', childId: 'nobody', message: 'hi' })
+    assert.equal(unknown.reply.result.taken, false)
+    assert.equal(h.api.rpcCalls.filter(call => call.method === 'subagent.steer').length, 2)
+  } finally {
+    h.close()
+  }
+})
+
+test('stopping a child interrupts its own session, and an unknown child is not an error', async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    h.api.emit('subagent.start', { session_id: session, parent_id: session, subagent_id: 'sub-1', child_session_id: 'child-1', goal: 'Work' })
+    await h.next()
+    await h.next()
+
+    const stopped = await h.request('_vouy/subagent', { sessionId: session, action: 'stop', childId: 'child-1' })
+    assert.deepEqual(stopped.reply.result, { stopped: true })
+    assert.deepEqual(h.api.interrupts, ['child-1'])
+
+    const unknown = await h.request('_vouy/subagent', { sessionId: session, action: 'stop', childId: 'nobody' })
+    assert.equal(unknown.reply.error, undefined)
+    assert.equal(unknown.reply.result.stopped, false)
+    assert.deepEqual(h.api.interrupts, ['child-1'])
+  } finally {
+    h.close()
+  }
+})
+
+test("a child's approval is parked for the panel, answered by the child session id", async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    h.api.emit('subagent.start', { session_id: session, parent_id: session, subagent_id: 'sub-1', child_session_id: 'child-1', goal: 'Work' })
+    await h.next()
+    await h.next()
+
+    h.api.emit('approval.request', {
+      session_id: 'child-1',
+      request_id: 'req-1',
+      kind: 'command',
+      command: 'npm test',
+      choices: [
+        { id: 'once', label: 'Allow once' },
+        { id: 'deny', label: 'Deny' }
+      ]
+    })
+    // No card for a session the client never opened: the panel is the only place to answer.
+    const changed = await h.next()
+    assert.equal(changed.method, '_vouy/subagent/changed')
+    assert.equal(changed.params.turn, 'approval')
+    assert.equal(h.idle(), true)
+
+    const listed = await h.request('_vouy/subagent', { sessionId: session, action: 'list' })
+    assert.equal(listed.reply.result.agents[0].state, 'awaiting_approval')
+    assert.equal(listed.reply.result.agents[0].approval, 'npm test')
+
+    const answered = await h.request('_vouy/subagent', { sessionId: session, action: 'answer', childId: 'child-1', allow: true })
+    assert.deepEqual(answered.reply.result, { answered: true })
+    assert.deepEqual(h.api.answers[0], { sessionId: 'child-1', requestId: 'req-1', choice: 'once', profile: 'default' })
+
+    // Nothing is pending now: the reply says so and does not throw.
+    const again = await h.request('_vouy/subagent', { sessionId: session, action: 'answer', childId: 'child-1', allow: false })
+    assert.equal(again.reply.error, undefined)
+    assert.equal(again.reply.result.answered, false)
+  } finally {
+    h.close()
+  }
+})
+
+test('the delegation roster lists a child this process never saw start', async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    h.api.delegation = {
+      active: [
+        {
+          subagent_id: 'sub-9',
+          parent_id: session,
+          depth: 1,
+          goal: 'Audit the repo',
+          delegation_id: 'del-9',
+          model: 'stub-model',
+          started_at: 1,
+          status: 'running',
+          tool_count: 4,
+          owner_agent_session_id: session
+        },
+        { subagent_id: 'other', parent_id: 'some-other-chat', goal: 'Not ours', status: 'running' }
+      ],
+      paused: false,
+      max_spawn_depth: 2,
+      max_concurrent_children: 4
+    }
+
+    const { reply } = await h.request('_vouy/subagent', { sessionId: session, action: 'list' })
+    assert.equal(reply.error, undefined)
+    assert.deepEqual(reply.result.agents, [
+      { id: 'sub-9', name: '', purpose: 'Audit the repo', activity: '', approval: '', state: 'working', lastOutcome: '' }
+    ])
+    assert.deepEqual(h.api.rpcCalls.find(call => call.method === 'delegation.status')?.params, { profile: 'default' })
+
+    // Events take over the row once they arrive, and the roster must not duplicate it.
+    h.api.emit('subagent.start', { session_id: session, parent_id: session, subagent_id: 'sub-9', child_session_id: 'child-9', goal: 'Audit the repo' })
+    await h.next()
+    await h.next()
+    h.api.emit('subagent.complete', { session_id: session, subagent_id: 'sub-9', child_session_id: 'child-9', status: 'failed' })
+    // No tool was open, so the completion only reports the turn end.
+    const ended = await h.next()
+    assert.equal(ended.params.status, 'failed')
+
+    const after = await h.request('_vouy/subagent', { sessionId: session, action: 'list' })
+    assert.deepEqual(after.reply.result.agents.map((agent: Frame) => agent.id), ['child-9'])
+    assert.equal(after.reply.result.agents[0].lastOutcome, 'failed')
+    assert.equal(after.reply.result.agents[0].state, '')
+  } finally {
+    h.close()
+  }
+})
+
+test('an unknown subagent action is an error reply, not a hung request', async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    const { reply } = await h.request('_vouy/subagent', { sessionId: session, action: 'transmogrify' })
+    assert.equal(reply.error.code, -32602)
+    assert.match(reply.error.message, /Unknown subagent action: transmogrify/)
+  } finally {
+    h.close()
+  }
+})
