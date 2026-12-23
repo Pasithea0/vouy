@@ -4,6 +4,11 @@ All notable changes to Vouy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.38] - 2026-12-22
+
+### Fixed
+- **Windows Corners:** The corners of the Vouy window are now clean and slightly less round on Windows.
+
 ## [0.1.37] - 2026-12-21
 
 ### Added
