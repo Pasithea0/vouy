@@ -21,6 +21,7 @@ import type {
   SessionSearchRow,
   Unsubscribe
 } from '../src/types.ts'
+import { FakeGroups } from './fake-groups.ts'
 
 type SubmitInput = { sessionId: string; profile?: string; text: string; attachments?: Record<string, unknown>[] }
 type AnswerInput = { sessionId: string; requestId: string; choice: string; profile?: string }
@@ -35,6 +36,8 @@ export class StubHermes implements HermesApi {
   }
 
   readonly newChatCalls: { profile?: string; cwd?: string; model?: string }[] = []
+  /** The hosted rooms this stub serves: in memory, with the default room already in it. */
+  readonly groups = new FakeGroups()
   readonly submits: SubmitInput[] = []
   readonly interrupts: string[] = []
   readonly answers: AnswerInput[] = []

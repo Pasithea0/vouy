@@ -1372,3 +1372,211 @@ test('an unknown subagent action is an error reply, not a hung request', async (
     h.close()
   }
 })
+
+// ── The crew panel: rooms as teams ──────────────────────────────────────────
+
+test('_vouy/crew lists the rooms with their seats and how far each log has got', async () => {
+  const h = new Harness()
+  try {
+    await h.open()
+    const { reply } = await h.request('_vouy/crew', { action: 'list' })
+    assert.equal(reply.error, undefined)
+    assert.equal(reply.result.ok, true)
+    const teams = reply.result.teams as Frame[]
+    assert.equal(teams.length, 1)
+    assert.equal(teams[0].roomId, 'room-1')
+    assert.equal(teams[0].name, 'Release room')
+    assert.equal(teams[0].seats, 1)
+    assert.equal(teams[0].latestSeq, 2)
+    assert.equal(teams[0].run, 'running')
+    assert.deepEqual(teams[0].members, [{ memberId: 'm1', profile: 'default', handle: 'ada', name: 'Ada' }])
+  } finally {
+    h.close()
+  }
+})
+
+test('_vouy/crew sends one message and answers with where it landed', async () => {
+  const h = new Harness()
+  try {
+    await h.open()
+    const { reply } = await h.request('_vouy/crew', { action: 'send', roomId: 'room-1', text: 'hello room' })
+    assert.equal(reply.result.ok, true)
+    assert.equal(reply.result.seq, 3)
+    assert.match(String(reply.result.eventId), /^vouy-evt-/)
+    const sent = h.api.groups.called('groups.send')
+    assert.equal(sent?.roomId, 'room-1')
+    assert.deepEqual(sent?.payload, { text: 'hello room', thread_id: 'main' })
+  } finally {
+    h.close()
+  }
+})
+
+test('_vouy/crew reads a log, and says nothing has happened in an empty room', async () => {
+  const h = new Harness()
+  try {
+    await h.open()
+    h.api.groups.events.set('room-1', [
+      {
+        roomId: 'room-1',
+        seq: 1,
+        eventId: 'evt-1',
+        kind: 'message.member',
+        actor: { kind: 'member', id: 'm1', profile: 'default', displayName: 'Ada' },
+        payload: { text: 'Ship it' },
+        createdAt: 1_766_000_010,
+        idempotent: false,
+      },
+    ])
+    const read = await h.request('_vouy/crew', { action: 'log', roomId: 'room-1', sinceSeq: 0, limit: 10 })
+    assert.deepEqual(read.reply.result.messages, [
+      { seq: 1, at: 1_766_000_010, from: 'Ada', handle: 'default', text: 'Ship it', kind: 'message.member' },
+    ])
+    h.api.groups.rooms.push({ ...h.api.groups.rooms[0], roomId: 'room-2', name: 'Quiet room', members: [], latestSeq: 0 })
+    const empty = await h.request('_vouy/crew', { action: 'log', roomId: 'room-2' })
+    assert.deepEqual(empty.reply.result.messages, [])
+    assert.equal(empty.reply.result.latestSeq, 0)
+  } finally {
+    h.close()
+  }
+})
+
+test('_vouy/crew creates, renames, reseats, stops, continues and disbands', async () => {
+  const h = new Harness()
+  try {
+    await h.open()
+    const made = await h.request('_vouy/crew', { action: 'create', name: 'Plan room', profiles: ['default', 'work'] })
+    assert.equal(made.reply.result.team.name, 'Plan room')
+    assert.equal(made.reply.result.team.seats, 2)
+    const roomId = made.reply.result.team.roomId as string
+    assert.match(roomId, /^vouy-/)
+
+    const renamed = await h.request('_vouy/crew', { action: 'rename', roomId, name: 'Plan room two' })
+    assert.equal(renamed.reply.result.team.name, 'Plan room two')
+
+    const seated = await h.request('_vouy/crew', { action: 'members', roomId, profiles: ['work'] })
+    assert.equal(seated.reply.result.ok, false)
+    assert.match(seated.reply.result.error, /between 2 and 6 seats/)
+
+    const stopped = await h.request('_vouy/crew', { action: 'stop', roomId })
+    assert.equal(stopped.reply.result.cancelled, 2)
+
+    const disbanded = await h.request('_vouy/crew', { action: 'disband', roomId })
+    assert.equal(disbanded.reply.result.roomId, roomId)
+    const gone = await h.request('_vouy/crew', { action: 'log', roomId })
+    assert.equal(gone.reply.result.ok, false)
+    assert.match(gone.reply.result.error, new RegExp(`No team "${roomId}"`))
+  } finally {
+    h.close()
+  }
+})
+
+test('_vouy/crew surfaces a paused discussion and picks it up again', async () => {
+  const h = new Harness()
+  try {
+    await h.open()
+    h.api.groups.events.set('room-1', [
+      {
+        roomId: 'room-1',
+        seq: 4,
+        eventId: 'evt-4',
+        kind: 'room.activity',
+        actor: { kind: 'gateway', id: 'gw-1' },
+        payload: { status: 'bounded', reason_code: 'max_rounds', discussion_event_id: 'evt-1' },
+        createdAt: 1_766_000_040,
+        idempotent: false,
+      },
+    ])
+    const state = await h.request('_vouy/crew', { action: 'state', roomId: 'room-1' })
+    assert.deepEqual(state.reply.result.state.paused, { discussionEventId: 'evt-1', reason: 'max_rounds', seq: 4 })
+    const carried = await h.request('_vouy/crew', { action: 'continue', roomId: 'room-1' })
+    assert.equal(carried.reply.result.continued, true)
+    assert.equal(h.api.groups.called('groups.continue')?.discussionEventId, 'evt-1')
+  } finally {
+    h.close()
+  }
+})
+
+test('_vouy/crew approves a waiting action by its id', async () => {
+  const h = new Harness()
+  try {
+    await h.open()
+    h.api.groups.drivers.set('room-1', {
+      running: true,
+      working: false,
+      blocked: true,
+      counts: {},
+      pendingActions: [
+        {
+          kind: 'approval',
+          member_id: 'm1',
+          task_id: 'task-1',
+          request_id: 'req-1',
+          execution_generation: 2,
+          approval: { command: 'npm test' },
+        },
+      ],
+      memberActivity: [],
+      peerRoutes: [],
+    })
+    const { reply } = await h.request('_vouy/crew', { action: 'approve', roomId: 'room-1', actionId: 'req-1', choice: 'deny' })
+    assert.equal(reply.result.ok, true)
+    assert.equal(reply.result.approved, true)
+    assert.equal(reply.result.choice, 'deny')
+    const approveCall = h.api.groups.called('groups.approve')
+    assert.equal(approveCall?.memberId, 'm1')
+    assert.equal(approveCall?.taskId, 'task-1')
+    assert.equal(approveCall?.executionGeneration, 2)
+    assert.equal(approveCall?.choice, 'deny')
+    assert.equal(approveCall?.requestId, 'req-1')
+  } finally {
+    h.close()
+  }
+})
+
+test('an unknown crew action is an error reply, not a hung request', async () => {
+  const h = new Harness()
+  try {
+    await h.open()
+    const { reply } = await h.request('_vouy/crew', { action: 'transmogrify' })
+    assert.equal(reply.error.code, -32602)
+    assert.match(reply.error.message, /Unknown crew action: transmogrify/)
+
+    const noRoom = await h.request('_vouy/crew', { action: 'log' })
+    assert.equal(noRoom.reply.error.code, -32602)
+    assert.match(noRoom.reply.error.message, /roomId is required/)
+  } finally {
+    h.close()
+  }
+})
+
+test('a room that does not exist is a refusal the pane can show', async () => {
+  const h = new Harness()
+  try {
+    await h.open()
+    const { reply } = await h.request('_vouy/crew', { action: 'send', roomId: 'room-404', text: 'hello' })
+    assert.equal(reply.error, undefined)
+    assert.equal(reply.result.ok, false)
+    assert.match(reply.result.error, /No team "room-404"/)
+  } finally {
+    h.close()
+  }
+})
+
+test('groups.changed becomes _vouy/crew/changed, never a session frame', async () => {
+  const h = new Harness()
+  try {
+    await h.open()
+    h.api.emit('groups.changed', { room_ids: ['room-1'], broadcast_id: 'b-7', revision: 3 })
+    const notice = await h.next()
+    assert.equal(notice.method, '_vouy/crew/changed')
+    assert.deepEqual(notice.params, { roomIds: ['room-1'], roomId: 'room-1', broadcastId: 'b-7', revision: 3 })
+    assert.equal(h.idle(), true)
+
+    // A change with no room named moves the whole roster: every open room re-reads.
+    h.api.emit('groups.changed', { room_ids: [], latest_seq: 9 })
+    const wholesale = await h.next()
+    assert.deepEqual(wholesale.params, { roomIds: [], latestSeq: 9, refresh: true })
+  } finally {
+    h.close()
+  }
+})

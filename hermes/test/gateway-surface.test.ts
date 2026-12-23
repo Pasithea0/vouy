@@ -668,7 +668,7 @@ test('the groups wrappers send the contract parameters and map the results', asy
     const created = await api.groups.create({
       roomId: 'room-2',
       name: 'Plan room',
-      members: [{ profile: 'work' }],
+      members: [{ memberId: 'm9', profile: 'work', handle: 'ada', displayName: 'Ada' }],
       profile: 'work',
     })
     assert.equal(created.roomId, 'room-2')
@@ -747,6 +747,10 @@ test('the groups wrappers send the contract parameters and map the results', asy
     assert.equal(sentTo('groups.list').limit, 5)
     assert.equal(sentTo('groups.list').include_disbanded, true)
     assert.equal(sentTo('groups.create').room_id, 'room-2')
+    // A roster goes out as the validator reads it: snake_case, and only the keys a caller set.
+    assert.deepEqual(sentTo('groups.create').members, [
+      { member_id: 'm9', profile: 'work', handle: 'ada', display_name: 'Ada' },
+    ])
     assert.equal(sentTo('groups.state').room_id, 'room-1')
     assert.equal(sentTo('groups.send').event_id, 'evt-9')
     assert.equal(sentTo('groups.rename').event_id, 'evt-10')

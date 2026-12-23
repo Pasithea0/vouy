@@ -29,6 +29,7 @@ import type {
   GroupListOptions,
   GroupLog,
   GroupMember,
+  GroupMemberInput,
   GroupRoom,
   GroupState,
   GroupTombstone,
@@ -1532,6 +1533,23 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     }
   }
 
+  /**
+   * A roster on the wire. `hosted_room_discussion._validate_member` accepts exactly these keys and
+   * refuses unknown ones, so a caller's camelCase cannot be passed through as it stands.
+   */
+  function wireMembers(members: GroupMemberInput[]): Record<string, unknown>[] {
+    return members.map((member) => {
+      // Only what the caller set: an absent key must stay absent, or the validator sees a null.
+      const wire: Record<string, unknown> = {}
+      if (member.memberId !== undefined) wire.member_id = member.memberId
+      if (member.profile !== undefined) wire.profile = member.profile
+      if (member.handle !== undefined) wire.handle = member.handle
+      if (member.displayName !== undefined) wire.display_name = member.displayName
+      if (member.target !== undefined) wire.target = member.target
+      return wire
+    })
+  }
+
   function groupRoomOf(value: unknown): GroupRoom {
     const row = isRecord(value) ? value : {}
     const members = Array.isArray(row.members) ? row.members : []
@@ -1668,7 +1686,7 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
       const params: Record<string, unknown> = {
         room_id: input.roomId,
         name: input.name,
-        members: input.members,
+        members: wireMembers(input.members),
         ...withProfile(input.profile),
       }
       // `create` answers the room it made, wrapped in `room`, with the claim it took beside it.
@@ -1716,7 +1734,7 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
         room_id: roomId,
         event_id: input.eventId,
         expected_revision: input.expectedRevision,
-        members: input.members,
+        members: wireMembers(input.members),
         ...withProfile(input.profile),
       }
       return roomOfAnswer(await surfaceCall('groups.members.update', 'change a group chat roster', params))

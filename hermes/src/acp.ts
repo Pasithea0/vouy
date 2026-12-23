@@ -28,6 +28,21 @@ import {
 } from './acp-map.ts'
 // A restart this process asked for is not an outage; messaging.ts is the only thing that restarts.
 import { restartInFlight, restartSettled } from './messaging.ts'
+// The team panel's domain layer: rooms are Hermes's, and teams.ts only names what they mean.
+import {
+  approveTeam,
+  continueTeam,
+  createTeam,
+  disbandTeam,
+  listTeams,
+  renameTeam,
+  sendToTeam,
+  setTeamMembers,
+  stopTeam,
+  teamContext,
+  teamLog,
+  teamState
+} from './teams.ts'
 
 // Kept in step with hermes/package.json. The GUI shows it, it never gates anything.
 const AGENT_VERSION = '0.1.0'
@@ -36,6 +51,8 @@ const PARSE_ERROR = -32700
 const INVALID_REQUEST = -32600
 const METHOD_NOT_FOUND = -32601
 const INVALID_PARAMS = -32602
+/** The crew actions that name a room. `list` and `create` are about no room in particular. */
+const CREW_ROOM_ACTIONS = new Set(['log', 'send', 'rename', 'members', 'stop', 'continue', 'approve', 'disband', 'state', 'context'])
 const INTERNAL_ERROR = -32603
 
 const DEBUG = Boolean(process.env.VOUY_HERMES_DEBUG)
@@ -53,6 +70,20 @@ function asRecord(value: unknown): Json | undefined {
 
 function str(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined
+}
+
+/** A whole number from a number or the digits of a string; anything else is “not given”. */
+function whole(value: unknown): number | undefined {
+  const number = typeof value === 'string' && value.trim() !== '' ? Number(value) : value
+  return typeof number === 'number' && Number.isFinite(number) ? Math.trunc(number) : undefined
+}
+
+/** A roster as the crew request spells it: a list of profiles, or one comma-separated string. */
+function profilesOf(value: unknown): string[] {
+  const rows = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : []
+  return rows
+    .map((row) => (typeof row === 'string' ? row.trim() : ''))
+    .filter((profile) => profile !== '')
 }
 
 function message(err: unknown): string {
@@ -311,6 +342,11 @@ export class AcpServer {
           // The GUI's own request: its subagent panel asks us to list, read, steer and answer
           // children, none of which is a session in its own right.
           await this.handleSubagent(id, params)
+          return
+        case '_vouy/crew':
+          // The same shape for the window's Crew: rooms are Hermes's hosted group chats, and the
+          // panel lists, reads, writes and seats them without any of it being a session.
+          await this.handleCrew(id, params)
           return
         case 'session/load':
           await this.handleLoad(id, params)
@@ -1258,10 +1294,130 @@ export class AcpServer {
     this.changed(child, 'approval')
   }
 
+  /**
+   * `_vouy/crew`: the window's team panel. Every verb is a hosted-room call; this file decides
+   * nothing about a room, it asks and hands back what the gateway answered. A refusal a person
+   * can act on comes back as `{ok: false, error}`, the way a pane can show it without a crash.
+   */
+  private async handleCrew(id: unknown, params: Json): Promise<void> {
+    const action = str(params.action)
+    const profile = str(params.profile) ?? this.defaultProfile
+    const options = profile ? { profile } : {}
+    const groups = this.api.groups
+    const roomId = str(params.roomId)
+    const where = roomId ?? ''
+    try {
+      // Everything but `list` and `create` is about one room: asking about none is a bad request.
+      if (!roomId && action !== undefined && CREW_ROOM_ACTIONS.has(action)) {
+        this.replyError(id, INVALID_PARAMS, 'roomId is required')
+        return
+      }
+      switch (action) {
+        case 'list':
+          this.reply(id, { ok: true, teams: await listTeams(groups, options) })
+          return
+        case 'log':
+          this.reply(id, {
+            ok: true,
+            ...(await teamLog(groups, where, { ...options, sinceSeq: whole(params.sinceSeq), limit: whole(params.limit) }))
+          })
+          return
+        case 'send': {
+          const text = str(params.text)?.trim()
+          if (!text) {
+            this.replyError(id, INVALID_PARAMS, 'text is required')
+            return
+          }
+          this.reply(id, { ok: true, ...(await sendToTeam(groups, where, text, options)) })
+          return
+        }
+        case 'create': {
+          const name = str(params.name)?.trim()
+          if (!name) {
+            this.replyError(id, INVALID_PARAMS, 'name is required')
+            return
+          }
+          this.reply(id, { ok: true, team: await createTeam(groups, name, profilesOf(params.profiles), options) })
+          return
+        }
+        case 'rename': {
+          const name = str(params.name)?.trim()
+          if (!name) {
+            this.replyError(id, INVALID_PARAMS, 'name is required')
+            return
+          }
+          this.reply(id, { ok: true, team: await renameTeam(groups, where, name, options) })
+          return
+        }
+        case 'members':
+          this.reply(id, { ok: true, team: await setTeamMembers(groups, where, profilesOf(params.profiles), options) })
+          return
+        case 'stop':
+          this.reply(id, { ok: true, roomId: where, ...(await stopTeam(groups, where, options)) })
+          return
+        case 'continue':
+          this.reply(id, { ok: true, roomId: where, ...(await continueTeam(groups, where, options)) })
+          return
+        case 'approve': {
+          const actionId = str(params.actionId)?.trim()
+          const choice = str(params.choice)?.trim()
+          if (!actionId || !choice) {
+            this.replyError(id, INVALID_PARAMS, 'actionId and choice are required')
+            return
+          }
+          this.reply(id, { ok: true, roomId: where, ...(await approveTeam(groups, where, actionId, choice, options)) })
+          return
+        }
+        case 'disband':
+          this.reply(id, { ok: true, ...(await disbandTeam(groups, where, options)) })
+          return
+        case 'state':
+          this.reply(id, { ok: true, state: await teamState(groups, where, options) })
+          return
+        case 'context':
+          this.reply(id, { ok: true, roomId: where, context: await teamContext(groups, where, options) })
+          return
+        default:
+          // A newer GUI asking for something this engine does not know must hear so, not hang.
+          this.replyError(id, INVALID_PARAMS, `Unknown crew action: ${action ?? 'none'}`)
+      }
+    } catch (err) {
+      debug(`_vouy/crew ${action ?? 'none'} failed: ${message(err)}`)
+      this.reply(id, { ok: false, error: message(err) })
+    }
+  }
+
+  /**
+   * `_vouy/crew/changed`: a room moved. There is no session to land this in, so it is a bare
+   * notification with the rooms the gateway named and whatever revision or sequence rode along.
+   */
+  private crewChanged(params: Json): void {
+    const roomIds = (Array.isArray(params.room_ids) ? params.room_ids : []).filter(
+      (value): value is string => typeof value === 'string'
+    )
+    const notice: Json = { roomIds }
+    if (roomIds.length === 1) notice.roomId = roomIds[0]
+    const broadcastId = str(params.broadcast_id)
+    if (broadcastId) notice.broadcastId = broadcastId
+    for (const [from, to] of [['revision', 'revision'], ['latest_seq', 'latestSeq'], ['seq', 'seq']] as const) {
+      const value = whole(params[from])
+      if (value !== undefined) notice[to] = value
+    }
+    // No room named at all means the roster moved wholesale: every open room re-reads.
+    if (!roomIds.length) notice.refresh = true
+    this.notify('_vouy/crew/changed', notice)
+  }
+
   // ── Hermes events ───────────────────────────────────────────────────────────────────────────
 
   private onEvent(event: HermesEvent): void {
     const params = event.params ?? {}
+
+    // A room's change frame names no session: routing it by session would only drop it.
+    if (event.method === 'groups.changed') {
+      this.crewChanged(params)
+      return
+    }
 
     // A child's own frames are relayed on its parent's session id, so they must be routed before
     // any lookup by session: everything below would land them in the parent's transcript.
@@ -1612,6 +1768,8 @@ export class AcpServer {
 function allowedDuringTurn(method: string, params: Json): boolean {
   // The subagent panel exists for a turn that is running: it must be answerable mid-turn.
   if (method === '_vouy/subagent') return true
+  // So does the Crew panel: a room is not a session, so it is never blocked by one.
+  if (method === '_vouy/crew') return true
   if (method === 'session/cancel' || method === 'session/prompt' || method === 'session/set_mode') return true
   return method === 'session/set_config_option' && str(params.configId) === 'mode'
 }

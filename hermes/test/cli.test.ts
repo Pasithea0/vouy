@@ -13,6 +13,7 @@ import { runCli, type Io } from '../src/cli.ts'
 import { loadConfig, patchConfig, resolveConnection, type Config } from '../src/config.ts'
 import { RpcError, ConnectError } from '../src/gateway.ts'
 import type { Agent, Chat, ChatPage, ConnState, ConnectionInfo, HermesApi, HermesEvent, InboxItem, SessionSearchRow } from '../src/types.ts'
+import { FakeGroups, eventRow, roomRow } from './fake-groups.ts'
 
 // Nothing in this file may read the real home or pick up a Hermes from the shell.
 const state = mkdtempSync(join(tmpdir(), 'vouy-cli-'))
@@ -149,6 +150,9 @@ class FakeHermes {
   close(): void {
     this.closedCount++
   }
+
+  /** The hosted rooms this fake serves, in memory: the teams command talks to this. */
+  readonly groups = new FakeGroups()
 
   api(): HermesApi {
     return this as unknown as HermesApi
@@ -950,4 +954,144 @@ test('status --json carries the inbox counts, or null when there is none', async
   const h = harness({ fake })
   assert.equal(await runCli(['status', '--json'], h.io), 0)
   assert.deepEqual((jsonOf(h.out()).data as Record<string, unknown>).inbox, { unread: 2, total: 0 })
+})
+
+// ── teams: rooms as the window's Crew ───────────────────────────────────────
+
+test('teams lists the rooms with their members, seats and newest sequence', async () => {
+  const h = harness()
+  assert.equal(await runCli(['teams'], h.io), 0)
+  assert.match(h.out(), /^ROOM\s+NAME\s+SEATS\s+MEMBERS\s+LATEST\s+STATE$/m)
+  assert.match(h.out(), /^room-1\s+Release room\s+1\s+Ada\s+2\s+running$/m)
+})
+
+test('teams with no rooms says so rather than printing an empty table', async () => {
+  const fake = new FakeHermes()
+  fake.groups.rooms.length = 0
+  const h = harness({ fake })
+  assert.equal(await runCli(['teams'], h.io), 0)
+  assert.equal(h.out(), 'No teams on this Hermes yet.\n')
+})
+
+test('teams --json is one line with the teams in it', async () => {
+  const h = harness()
+  assert.equal(await runCli(['teams', '--json'], h.io), 0)
+  const teams = (jsonOf(h.out()).data as Record<string, unknown>).teams as { roomId: string; seats: number; latestSeq: number; members: { name: string }[] }[]
+  assert.equal(teams.length, 1)
+  assert.equal(teams[0].roomId, 'room-1')
+  assert.equal(teams[0].seats, 1)
+  assert.equal(teams[0].latestSeq, 2)
+  assert.equal(teams[0].members[0].name, 'Ada')
+})
+
+test('teams log prints what was said, and passes --since and --limit down', async () => {
+  const fake = new FakeHermes()
+  fake.groups.events.set('room-1', [
+    eventRow({
+      roomId: 'room-1',
+      seq: 4,
+      kind: 'message.member',
+      actor: { kind: 'member', id: 'm1', profile: 'default', displayName: 'Ada' },
+      payload: { text: 'Ship it' },
+    }),
+  ])
+  const h = harness({ fake })
+  assert.equal(await runCli(['teams', 'log', 'room-1', '--since', '3', '--limit', '5'], h.io), 0)
+  assert.match(h.out(), /^SEQ\s+WHEN\s+WHO\s+KIND\s+SAID$/m)
+  assert.match(h.out(), /^4\s+\S+ \S+\s+Ada\s+message\.member\s+Ship it$/m)
+  const call = fake.groups.called('groups.log')
+  assert.equal(call?.roomId, 'room-1')
+  assert.equal(call?.sinceSeq, 3)
+  assert.equal(call?.limit, 5)
+})
+
+test('teams log of a room that has never spoken says so', async () => {
+  const fake = new FakeHermes()
+  fake.groups.rooms.push(roomRow({ roomId: 'room-2', name: 'Quiet room' }))
+  const h = harness({ fake })
+  assert.equal(await runCli(['teams', 'log', 'room-2'], h.io), 0)
+  assert.equal(h.out(), 'Nothing has happened in room-2 yet.\n')
+})
+
+test('teams send says where the message landed', async () => {
+  const h = harness()
+  assert.equal(await runCli(['teams', 'send', 'room-1', 'hello', 'room'], h.io), 0)
+  assert.equal(h.out(), 'Sent to room-1 at seq 3. The room is answering.\n')
+  const payload = h.fake.groups.called('groups.send')?.payload as Record<string, unknown>
+  assert.equal(payload.text, 'hello room')
+})
+
+test('teams create seats the profiles it was given', async () => {
+  const h = harness()
+  assert.equal(await runCli(['teams', 'create', 'Plan room', '--with', 'default,work'], h.io), 0)
+  const call = h.fake.groups.called('groups.create')
+  assert.equal(call?.name, 'Plan room')
+  assert.match(h.out(), /^Created "Plan room" \(vouy-[^)]+\) with 2 seats: default, work\.$/m)
+})
+
+test('teams rename and members print what changed', async () => {
+  const h = harness()
+  assert.equal(await runCli(['teams', 'rename', 'room-1', 'Quieter room'], h.io), 0)
+  assert.equal(h.out(), 'Renamed "Release room" (room-1) to "Quieter room".\n')
+  const renamed = h.out()
+  assert.equal(await runCli(['teams', 'members', 'room-1', '--with', 'default,work'], h.io), 0)
+  assert.equal(h.out().slice(renamed.length), '"Quieter room" (room-1) now seats 2: default, work.\n')
+})
+
+test('teams stop says how many turns were cancelled', async () => {
+  const h = harness()
+  assert.equal(await runCli(['teams', 'stop', 'room-1'], h.io), 0)
+  assert.equal(h.out(), 'Asked "Release room" to stop: 2 turns cancelled.\n')
+})
+
+test('teams approve answers the action the room is waiting on', async () => {
+  const fake = new FakeHermes()
+  fake.groups.drivers.set('room-1', {
+    running: true,
+    working: false,
+    blocked: true,
+    counts: {},
+    pendingActions: [
+      { kind: 'approval', member_id: 'm1', task_id: 'task-1', request_id: 'req-1', execution_generation: 2, approval: { command: 'npm test' } },
+    ],
+    memberActivity: [],
+    peerRoutes: [],
+  })
+  const h = harness({ fake })
+  assert.equal(await runCli(['teams', 'approve', 'room-1', 'req-1', 'once'], h.io), 0)
+  assert.equal(h.out(), 'Allowed "npm test" once in "Release room".\n')
+  assert.equal(fake.groups.called('groups.approve')?.requestId, 'req-1')
+})
+
+test('teams disband refuses without --yes, and says what it would delete', async () => {
+  const h = harness()
+  assert.equal(await runCli(['teams', 'disband', 'room-1'], h.io), 1)
+  assert.equal(
+    h.out(),
+    'Would disband "Release room" (room-1): its log of 2 events, its 1 seats and its name, for good.\n' +
+      'Run the same command with --yes if that is the team you mean.\n',
+  )
+  assert.equal(h.fake.groups.called('groups.disband'), undefined)
+  assert.equal(h.fake.groups.rooms.length, 1)
+})
+
+test('teams disband --yes deletes the room', async () => {
+  const h = harness()
+  assert.equal(await runCli(['teams', 'disband', 'room-1', '--yes'], h.io), 0)
+  assert.equal(h.out(), 'Disbanded "Release room" (room-1). It is gone from the room list, with its log and its seats.\n')
+  assert.deepEqual(h.fake.groups.rooms, [])
+})
+
+test('a team that does not exist is refused in words, not a JSON-RPC code', async () => {
+  const h = harness()
+  assert.equal(await runCli(['teams', 'send', 'room-404', 'hello'], h.io), 1)
+  assert.equal(h.out(), '')
+  assert.equal(h.err(), '[vouy-hermes] No team "room-404" on this Hermes.\n')
+  assert.equal(h.fake.groups.called('groups.send'), undefined)
+})
+
+test('teams context says what the room is for', async () => {
+  const h = harness()
+  assert.equal(await runCli(['teams', 'context', 'room-1'], h.io), 0)
+  assert.equal(h.out(), 'Purpose  (none set)\nNotes    (none)\nRouting  everyone\n')
 })

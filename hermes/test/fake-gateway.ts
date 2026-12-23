@@ -32,6 +32,10 @@ export type FakeOptions = {
   modelSpend?: Record<string, unknown>[]
   /** Rooms `groups.list` answers with, in the gateway's snake_case shape. */
   groups?: Record<string, unknown>[]
+  /** A room's log, by room id, exactly as `groups.log` should answer it. */
+  groupEvents?: Record<string, Record<string, unknown>[]>
+  /** Per-room driver status by room id; `null` is a room whose gateway reports no driver. */
+  groupDrivers?: Record<string, Record<string, unknown> | null>
   /** What `runtime.describe` advertises. Empty by default: the pre-1.0.8 shape. */
   capabilities?: string[]
   /** Methods this fake pretends not to have, as an older gateway would. */
@@ -138,7 +142,7 @@ export async function startFakeGateway(options: FakeOptions = {}): Promise<FakeG
     },
   ]
 
-  const rooms = options.groups ?? [
+  const rooms = (options.groups ?? [
     {
       room_id: 'room-1',
       name: 'Release room',
@@ -151,7 +155,30 @@ export async function startFakeGateway(options: FakeOptions = {}): Promise<FakeG
       latest_seq: 2,
       idempotent: false,
     },
-  ]
+  ]).map((room) => ({ ...room }))
+
+  /** The driver's live status. Every room reports this one unless a test scripted its own. */
+  const defaultDriver: Record<string, unknown> = {
+    running: true,
+    working: true,
+    blocked: false,
+    counts: { member_turns: 4, approved: 1 },
+    pending_actions: [
+      {
+        kind: 'approval',
+        member_id: 'm1',
+        task_id: 'task-1',
+        request_id: 'req-1',
+        execution_generation: 2,
+        approval: { command: 'npm test', description: 'Run the suite' },
+      },
+    ],
+    member_activity: [{ member_id: 'm1', status: 'running', round_index: 2, tool: 'search' }],
+    last_error: null,
+    max_rounds: 8,
+    routing_modes: ['everyone', 'lead', 'auto'],
+    peer_routes: [{ room_id: 'room-1', member_id: 'm1', status: 'connected' }],
+  }
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://fake')
@@ -411,6 +438,27 @@ export async function startFakeGateway(options: FakeOptions = {}): Promise<FakeG
       authority_epoch: 1,
       idempotent: false,
     }
+  }
+
+  /** The room a request names, or nothing: an unknown room is refused, not invented. */
+  function roomOf(params: Record<string, unknown>): Record<string, unknown> | undefined {
+    const id = typeof params.room_id === 'string' ? params.room_id : 'room-1'
+    return rooms.find((room) => room.room_id === id)
+  }
+
+  /** One room's driver status: scripted per room, or the shared one. `null` means none at all. */
+  function driverOf(roomId: string): Record<string, unknown> | undefined {
+    const scripted = options.groupDrivers && roomId in options.groupDrivers ? options.groupDrivers[roomId] : undefined
+    if (scripted === null) return undefined
+    return scripted ?? { ...defaultDriver }
+  }
+
+  function noSuchRoom(socket: Socket, id: unknown, roomId: string): void {
+    writeSocket(socket, {
+      jsonrpc: '2.0',
+      id,
+      error: { code: 4001, message: `No room ${roomId}`, data: { reason: 'unknown_room' } },
+    })
   }
 
   function answerFrame(socket: Socket, text: string): void {
@@ -725,73 +773,91 @@ export async function startFakeGateway(options: FakeOptions = {}): Promise<FakeG
           result: { rooms: rooms.map((room) => ({ ...room, profile: 'default' })), next_offset: null },
         })
         return
-      case 'groups.create':
-        writeSocket(socket, {
-          jsonrpc: '2.0',
-          id: frame.id,
-          result: {
-            room: {
-              ...rooms[0],
-              room_id: String(params.room_id ?? 'room-new'),
-              name: String(params.name ?? ''),
-              members: params.members ?? [],
-              revision: 0,
-              adopted: false,
-            },
-          },
-        })
+      case 'groups.create': {
+        const made = {
+          room_id: String(params.room_id ?? 'room-new'),
+          name: String(params.name ?? ''),
+          members: params.members ?? [],
+          authority_gateway_id: 'gw-1',
+          authority_epoch: 1,
+          revision: 0,
+          created_at: 1_766_000_300,
+          updated_at: 1_766_000_300,
+          latest_seq: 0,
+          idempotent: false,
+          adopted: false,
+        }
+        // A made room is a room: it is in `groups.list` from now on, until it is disbanded.
+        rooms.push(made)
+        writeSocket(socket, { jsonrpc: '2.0', id: frame.id, result: { room: made } })
         return
-      case 'groups.state':
+      }
+      case 'groups.state': {
+        const room = roomOf(params)
+        const roomId = String(params.room_id ?? 'room-1')
+        if (!room) {
+          noSuchRoom(socket, frame.id, roomId)
+          return
+        }
+        const driver = driverOf(roomId)
         writeSocket(socket, {
           jsonrpc: '2.0',
           id: frame.id,
           result: {
-            room: rooms[0],
-            driver_status: {
-              running: true,
-              working: true,
-              blocked: false,
-              counts: { member_turns: 4, approved: 1 },
-              pending_actions: [{ kind: 'approval', member_id: 'm1', task_id: 'task-1' }],
-              member_activity: [{ member_id: 'm1', status: 'running', round_index: 2, tool: 'search' }],
-              last_error: null,
-              max_rounds: 8,
-              routing_modes: ['everyone', 'lead', 'auto'],
-              peer_routes: [{ room_id: 'room-1', member_id: 'm1', status: 'connected' }],
-            },
+            room,
+            ...(driver ? { driver_status: driver } : {}),
             context: { purpose: 'Ship the release', notes: 'Ask before tagging', routing: 'lead', lead_member_id: 'm1' },
             change_events: true,
           },
         })
         return
-      case 'groups.send':
+      }
+      case 'groups.send': {
+        const room = roomOf(params)
+        if (!room) {
+          noSuchRoom(socket, frame.id, String(params.room_id ?? 'room-1'))
+          return
+        }
+        const seq = (Number(room.latest_seq) || 0) + 1
+        room.latest_seq = seq
         writeSocket(socket, {
           jsonrpc: '2.0',
           id: frame.id,
           result: {
-            event: groupEventOf(params),
+            event: { ...groupEventOf(params), seq },
             client_event_id: params.event_id ?? null,
             accepted: true,
             driver_started: true,
           },
         })
         return
-      case 'groups.rename':
+      }
+      case 'groups.rename': {
+        const room = roomOf(params)
+        if (!room) {
+          noSuchRoom(socket, frame.id, String(params.room_id ?? 'room-1'))
+          return
+        }
+        room.name = String(params.name ?? '')
+        room.revision = (Number(room.revision) || 0) + 1
         writeSocket(socket, {
           jsonrpc: '2.0',
           id: frame.id,
-          result: { room: { ...rooms[0], name: String(params.name ?? ''), revision: 2 }, event: groupEventOf(params, 'renamed') },
+          result: { room, event: groupEventOf(params, 'renamed') },
         })
         return
-      case 'groups.members.update':
-        writeSocket(socket, {
-          jsonrpc: '2.0',
-          id: frame.id,
-          result: {
-            room: { ...rooms[0], members: params.members ?? [], revision: (Number(params.expected_revision) || 1) + 1 },
-          },
-        })
+      }
+      case 'groups.members.update': {
+        const room = roomOf(params)
+        if (!room) {
+          noSuchRoom(socket, frame.id, String(params.room_id ?? 'room-1'))
+          return
+        }
+        room.members = params.members ?? []
+        room.revision = (Number(params.expected_revision) || 1) + 1
+        writeSocket(socket, { jsonrpc: '2.0', id: frame.id, result: { room } })
         return
+      }
       case 'groups.context':
         writeSocket(socket, {
           jsonrpc: '2.0',
@@ -807,26 +873,51 @@ export async function startFakeGateway(options: FakeOptions = {}): Promise<FakeG
           },
         })
         return
-      case 'groups.log':
+      case 'groups.log': {
+        const room = roomOf(params)
+        const roomId = String(params.room_id ?? 'room-1')
+        if (!room) {
+          noSuchRoom(socket, frame.id, roomId)
+          return
+        }
+        // A scripted log is that room's own; otherwise the default room answers the two events
+        // the transport test reads, and any other room answers nothing at all.
+        const all =
+          options.groupEvents?.[roomId] ??
+          (roomId === 'room-1' ? [groupEventOf(params), groupEventOf(params, 'context')] : [])
+        const since = Number(params.since_seq ?? 0) || 0
+        const limit = Number(params.limit ?? all.length) || all.length
+        const after = all.filter((event) => Number(event.seq ?? 0) > since)
+        const events = after.slice(0, limit)
+        const latestSeq = all.reduce((most, event) => Math.max(most, Number(event.seq ?? 0)), 0)
         writeSocket(socket, {
           jsonrpc: '2.0',
           id: frame.id,
           result: {
-            events: [groupEventOf(params), groupEventOf(params, 'context')],
-            cursor: Number(params.since_seq ?? 0) + 2,
-            latest_seq: 3,
-            has_more: false,
+            events,
+            cursor: Number(events.at(-1)?.seq ?? since),
+            latest_seq: latestSeq,
+            has_more: after.length > events.length,
             authority: { gateway_id: 'gw-1', epoch: 1 },
           },
         })
         return
-      case 'groups.disband':
+      }
+      case 'groups.disband': {
+        const room = roomOf(params)
+        const roomId = String(params.room_id ?? 'room-1')
+        if (!room) {
+          noSuchRoom(socket, frame.id, roomId)
+          return
+        }
+        // Gone means gone: the next `groups.list` no longer names it.
+        rooms.splice(rooms.indexOf(room), 1)
         writeSocket(socket, {
           jsonrpc: '2.0',
           id: frame.id,
           result: {
             tombstone: {
-              room_id: String(params.room_id ?? 'room-1'),
+              room_id: roomId,
               disbanded_at: 1_766_000_200,
               idempotent: false,
               history_expired: false,
@@ -834,6 +925,7 @@ export async function startFakeGateway(options: FakeOptions = {}): Promise<FakeG
           },
         })
         return
+      }
       case 'groups.stop':
         writeSocket(socket, { jsonrpc: '2.0', id: frame.id, result: { cancelled: 2 } })
         return

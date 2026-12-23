@@ -30,8 +30,23 @@ import {
   type PairingStep,
 } from './pairing.ts'
 import { startSettings, type SettingsServer } from './settings-page.ts'
+import {
+  approveTeam,
+  continueTeam,
+  createTeam,
+  disbandTeam,
+  listTeams,
+  renameTeam,
+  sendToTeam,
+  setTeamMembers,
+  stopTeam,
+  teamContext,
+  teamLog,
+  TeamError,
+  type Team,
+} from './teams.ts'
 import type { Minter } from './tickets.ts'
-import type { Chat, HermesApi, ModelSpendRow, SessionOperation, SessionSearchRow } from './types.ts'
+import type { Chat, GroupsApi, HermesApi, ModelSpendRow, SessionOperation, SessionSearchRow } from './types.ts'
 
 const USAGE = `Usage: vouy-hermes <command> [options]
 
@@ -44,6 +59,7 @@ Commands
   chats                      Recent chats, newest first
   search <query>             Find what was said in any chat
   sessions [<verb>]          List chats, or rename, pin, archive, mark unread, delete one
+  teams [<verb>]             Rooms as teams: list, read, write, seat, stop, disband
   usage                      Tokens and cost, per day and per chat that is running
   index                      Refresh the chat list Vouy's sidebar reads
   memory <agent>             What an agent remembers
@@ -80,6 +96,25 @@ sessions
   --agent <name>             One agent's chats; the default agent otherwise
   --limit <n>                How many to list (20)
   --yes                      Confirm a delete; without it nothing is deleted
+
+teams
+  list                       The rooms, their seats and how far each log has got (plain
+                             \`teams\`)
+  log <room>                 What was said and what happened there
+  send <room> "text"         Say one thing in a room
+  create "Name" --with a,b   Make a room and seat 2 to 6 profiles
+  rename <room> "Name"       Give a room another name
+  members <room> --with a,b  Replace a room's roster
+  stop <room>                Ask the room to stop what it is doing
+  continue <room>            Carry on a discussion that stopped at its cap
+  approve <room> <id> once|deny
+                             Answer one waiting approval
+  disband <room> --yes       Break a room and its log, for good
+  context <room>             What the room is for, and who leads it
+  --since <seq>              Read the log after a sequence number (0 reads it all)
+  --limit <n>                How many rooms to list (20), or log lines to read
+  --with <profiles>          Comma-separated profiles to seat
+  --yes                      Confirm a disband; without it nothing is deleted
 
 usage
   --agent <name>             One agent's day totals and chats
@@ -144,6 +179,7 @@ const COMMANDS: Record<string, { spec: Spec; run: (args: Args, io: Io) => Promis
   chats: { spec: { values: ['--agent', '--limit'] }, run: commandChats },
   search: { spec: { values: ['--agent', '--limit'] }, run: commandSearch },
   sessions: { spec: { switches: ['--stored', '--yes'], values: ['--agent', '--limit'] }, run: commandSessions },
+  teams: { spec: { switches: ['--yes'], values: ['--since', '--limit', '--with'] }, run: commandTeams },
   usage: { spec: { values: ['--agent', '--days'] }, run: commandUsage },
   index: { spec: { values: ['--agent', '--limit'] }, run: commandIndex },
   memory: { spec: { values: ['--query', '--edit', '--forget'] }, run: commandMemory },
@@ -240,7 +276,7 @@ function parse(argv: string[]): Args {
   const [command = '', ...tail] = argv
   if (!command) {
     throw new UsageError(
-      'say which command to run: connect, status, agents, chats, search, sessions, usage, index, memory, messaging or settings.',
+      'say which command to run: connect, status, agents, chats, search, sessions, teams, usage, index, memory, messaging or settings.',
     )
   }
   const entry = COMMANDS[command]
@@ -889,6 +925,229 @@ function markCell(marks: Map<string, Marks> | undefined, id: string): string {
   const found = marks.get(id)
   if (!found) return ''
   return `${found.unread ? 'u' : ''}${found.pinned ? 'p' : ''}${found.archived ? 'a' : ''}`
+}
+
+// ── teams ────────────────────────────────────────────────────────────────────
+
+/** Every verb `teams` answers to, in the order a person is likely to reach for them. */
+const TEAM_VERBS = ['list', 'log', 'send', 'create', 'rename', 'members', 'stop', 'continue', 'approve', 'disband', 'context']
+
+const TEAM_LIST_LIMIT = 20
+const TEAM_LOG_LIMIT = 20
+
+/**
+ * `teams`: Hermes's hosted rooms, as the window's Crew. Every write prints what changed: a person
+ * reading the terminal should never have to re-list to find out whether it took.
+ */
+async function commandTeams(args: Args, io: Io): Promise<number> {
+  const [verb = 'list', ...words] = args.positionals
+  if (!TEAM_VERBS.includes(verb)) {
+    throw new UsageError(`"${verb}" is not something teams do: ${TEAM_VERBS.join(', ')}.`)
+  }
+  const agent = io.loadConfig().agent
+  const options = agent ? { profile: agent } : {}
+  const api = await openConnectionFor(io)
+  try {
+    const groups = api.groups
+    switch (verb) {
+      case 'list':
+        return listTeamsFor(groups, args, io, options)
+      case 'log':
+        return logTeam(groups, args, io, words, options)
+      case 'send': {
+        const roomId = words[0]
+        const said = words.slice(1).join(' ').trim()
+        if (!roomId) throw new UsageError('say which team: vouy-hermes teams send <room> "text".')
+        if (!said) throw new UsageError('say what to send: vouy-hermes teams send <room> "text".')
+        const sent = await sendToTeam(groups, roomId, said, options)
+        if (args.json) return emit(io, { roomId, ...sent })
+        io.out(`Sent to ${roomId} at seq ${sent.seq}.`)
+        io.out(sent.driverStarted ? ' The room is answering.\n' : ' Nothing is running, so nobody will answer until it is.\n')
+        return 0
+      }
+      case 'create': {
+        const name = words.join(' ').trim()
+        if (!name) throw new UsageError('name the team: vouy-hermes teams create "Name" --with profile1,profile2.')
+        const profiles = profilesFrom(args)
+        if (!profiles.length) {
+          throw new UsageError('say who is seated: vouy-hermes teams create "Name" --with profile1,profile2.')
+        }
+        const team = await createTeam(groups, name, profiles, options)
+        if (args.json) return emit(io, { team })
+        io.out(`Created "${team.name}" (${team.roomId}) with ${team.seats} seats: ${names(team)}.\n`)
+        return 0
+      }
+      case 'rename': {
+        const roomId = words[0]
+        const name = words.slice(1).join(' ').trim()
+        if (!roomId) throw new UsageError('say which team: vouy-hermes teams rename <room> "new name".')
+        if (!name) throw new UsageError('say the new name: vouy-hermes teams rename <room> "new name".')
+        const before = await teamNamed(groups, roomId, options)
+        const team = await renameTeam(groups, roomId, name, options)
+        if (args.json) return emit(io, { team })
+        io.out(`Renamed "${before.name}" (${roomId}) to "${team.name}".\n`)
+        return 0
+      }
+      case 'members': {
+        const roomId = words[0]
+        if (!roomId) throw new UsageError('say which team: vouy-hermes teams members <room> --with a,b.')
+        const profiles = profilesFrom(args)
+        if (!profiles.length) throw new UsageError('say who is seated: vouy-hermes teams members <room> --with a,b.')
+        const before = await teamNamed(groups, roomId, options)
+        const team = await setTeamMembers(groups, roomId, profiles, options)
+        if (args.json) return emit(io, { team })
+        io.out(`"${before.name}" (${roomId}) now seats ${team.seats}: ${names(team)}.\n`)
+        return 0
+      }
+      case 'stop': {
+        const roomId = words[0]
+        if (!roomId) throw new UsageError('say which team: vouy-hermes teams stop <room>.')
+        const before = await teamNamed(groups, roomId, options)
+        const stopped = await stopTeam(groups, roomId, options)
+        if (args.json) return emit(io, { roomId, ...stopped })
+        io.out(`Asked "${before.name}" to stop: ${stopped.cancelled} ${stopped.cancelled === 1 ? 'turn' : 'turns'} cancelled.\n`)
+        return 0
+      }
+      case 'continue': {
+        const roomId = words[0]
+        if (!roomId) throw new UsageError('say which team: vouy-hermes teams continue <room>.')
+        const before = await teamNamed(groups, roomId, options)
+        const carried = await continueTeam(groups, roomId, options)
+        if (args.json) return emit(io, { roomId, ...carried })
+        io.out(`Continued "${before.name}" from the point it paused at (${when(carried.at)}).\n`)
+        return 0
+      }
+      case 'approve': {
+        const [roomId, actionId, choice] = words
+        if (!roomId || !actionId || !choice) {
+          throw new UsageError('say which team, which action and how to answer it: vouy-hermes teams approve <room> <actionId> once|deny.')
+        }
+        const before = await teamNamed(groups, roomId, options)
+        const answered = await approveTeam(groups, roomId, actionId, choice, options)
+        if (args.json) return emit(io, { roomId, ...answered })
+        io.out(
+          answered.choice === 'deny'
+            ? `Denied "${answered.action.summary}" in "${before.name}".\n`
+            : `Allowed "${answered.action.summary}" once in "${before.name}".\n`,
+        )
+        return 0
+      }
+      case 'disband': {
+        const roomId = words[0]
+        if (!roomId) throw new UsageError('say which team: vouy-hermes teams disband <room> --yes.')
+        const before = await teamNamed(groups, roomId, options)
+        if (!has(args, '--yes')) {
+          if (args.json) {
+            io.out(`${JSON.stringify({ ok: false, refused: 'disband needs --yes', team: before })}\n`)
+            return 1
+          }
+          io.out(`Would disband "${before.name}" (${roomId}): its log of ${before.latestSeq} events, its ${before.seats} seats and its name, for good.\n`)
+          io.out('Run the same command with --yes if that is the team you mean.\n')
+          return 1
+        }
+        const gone = await disbandTeam(groups, roomId, options)
+        if (args.json) return emit(io, { team: before, ...gone })
+        io.out(`Disbanded "${before.name}" (${roomId}). It is gone from the room list, with its log and its seats.\n`)
+        return 0
+      }
+      case 'context': {
+        const roomId = words[0]
+        if (!roomId) throw new UsageError('say which team: vouy-hermes teams context <room>.')
+        const context = await teamContext(groups, roomId, options)
+        if (args.json) return emit(io, { roomId, context })
+        io.out(`Purpose  ${context.purpose || '(none set)'}\n`)
+        io.out(`Notes    ${context.notes || '(none)'}\n`)
+        io.out(`Routing  ${context.routing}${context.lead ? ` (${context.lead})` : ''}\n`)
+        return 0
+      }
+      default:
+        return 2
+    }
+  } catch (error) {
+    // A gateway older than group chats says so in one sentence, not in a JSON-RPC code.
+    if (isMissingMethod(error)) throw new Error('this Hermes has no hosted rooms, so it is older than teams in Vouy')
+    throw error
+  } finally {
+    api.close()
+  }
+}
+
+async function listTeamsFor(groups: GroupsApi, args: Args, io: Io, options: { profile?: string }): Promise<number> {
+  const limit = has(args, '--limit') ? count(args, '--limit', TEAM_LIST_LIMIT) : undefined
+  const teams = await listTeams(groups, { ...options, limit })
+  if (args.json) return emit(io, { teams })
+  if (!teams.length) {
+    io.out(`No teams on this Hermes yet${options.profile ? ` for '${options.profile}'` : ''}.\n`)
+    return 0
+  }
+  const rows = teams.map((team) => [
+    team.roomId,
+    clip(team.name, 28),
+    String(team.seats),
+    clip(team.members.length ? names(team) : '(nobody seated)', 40),
+    String(team.latestSeq),
+    `${team.run}${team.pending ? `, ${team.pending} waiting` : ''}`,
+  ])
+  io.out(`${table(['ROOM', 'NAME', 'SEATS', 'MEMBERS', 'LATEST', 'STATE'], rows)}\n`)
+  return 0
+}
+
+async function logTeam(
+  groups: GroupsApi,
+  args: Args,
+  io: Io,
+  words: string[],
+  options: { profile?: string },
+): Promise<number> {
+  const roomId = words[0]
+  if (!roomId) throw new UsageError('say which team: vouy-hermes teams log <room> [--since <seq>] [--limit n].')
+  const sinceSeq = has(args, '--since') ? sequence(args, '--since') : undefined
+  const limit = has(args, '--limit') ? count(args, '--limit', TEAM_LOG_LIMIT) : undefined
+  const log = await teamLog(groups, roomId, { ...options, sinceSeq, limit })
+  if (args.json) return emit(io, { roomId, ...log })
+  if (!log.messages.length) {
+    io.out(`Nothing has happened in ${roomId} yet.\n`)
+    return 0
+  }
+  const rows = log.messages.map((said) => [
+    String(said.seq),
+    when(said.at),
+    clip(said.from, 20),
+    said.kind,
+    clip(said.text, 64),
+  ])
+  io.out(`${table(['SEQ', 'WHEN', 'WHO', 'KIND', 'SAID'], rows)}\n`)
+  if (log.hasMore) io.out(`\nMore after ${log.cursor}: vouy-hermes teams log ${roomId} --since ${log.cursor}\n`)
+  return 0
+}
+
+/** A sequence number, which unlike a count may be zero: the start of the log. */
+function sequence(args: Args, name: string): number {
+  const parsed = Number(value(args, name))
+  if (!Number.isInteger(parsed) || parsed < 0) throw new UsageError(`${name} needs a whole number, zero or more.`)
+  return parsed
+}
+
+function profilesFrom(args: Args): string[] {
+  const raw = value(args, '--with') ?? ''
+  return raw.split(',').map((profile) => profile.trim()).filter((profile) => profile !== '')
+}
+
+function names(team: Team): string {
+  return team.members.map((member) => member.name).join(', ')
+}
+
+/** One room as it is now: what a write is about to change has to be named first. */
+async function teamNamed(groups: GroupsApi, roomId: string, options: { profile?: string }): Promise<Team> {
+  const found = (await listTeams(groups, options)).find((team) => team.roomId === roomId)
+  if (!found) throw new TeamError(`No team "${roomId}" on this Hermes.`)
+  return found
+}
+
+/** One JSON document for a write that landed. */
+function emit(io: Io, data: Record<string, unknown>): number {
+  io.out(`${JSON.stringify({ ok: true, data })}\n`)
+  return 0
 }
 
 // ── usage ────────────────────────────────────────────────────────────────────
