@@ -45,13 +45,13 @@ impl Act {
     pub fn icon(self) -> &'static str {
         match self {
             Act::Read => "file-read",
-            Act::Find => "search-code",
+            Act::Find => "search",
             Act::Edit => "file-edit",
             Act::New => "file-new",
             Act::Delete => "trash",
             Act::Move => "file",
             Act::Run => "terminal",
-            Act::Web => "search-web",
+            Act::Web => "search",
             Act::Page => "browser-window",
             Act::Memory => "memory",
             Act::Image => "image",
@@ -847,15 +847,11 @@ impl VouyApp {
         if failed > 0 {
             step = step.right(div().flex_none().text_size(px(12.)).text_color(t.danger).child(crate::tf!("{n} failed", n = failed)));
         }
-        let secs: f32 = calls.iter().filter_map(|c| s.details.get(&c.id)?.secs).sum();
-        if now.is_none() && secs >= 0.95 {
-            step = step.right(detail_text(span(secs), &t));
-        }
         step = step.opens(open);
         if open {
             let every = format!("all-{key}");
             let shown = if self.open_tools.contains(&every) { n } else { 12 };
-            let mut list = card(&t).p(px(4.));
+            let mut list = div().w_full().min_w_0().flex().flex_col();
             for ((c, act), f) in calls.iter().zip(&acts).zip(&all).take(shown) {
                 list = list.child(self.render_line(s, c, *act, f, cx));
             }
