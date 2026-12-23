@@ -573,7 +573,7 @@ impl VouyApp {
             Entry::new("user-account", "Edit profile", Act::EditProfile),
             Entry::new("settings", "Settings", Act::LastSettings).detail(format!("{m},")).line(),
             Entry::new("s-usage", "Usage", Act::Settings(Section::Usage)),
-            Entry::new("s-appearance", "Theme", Act::Themes),
+            Entry::new("s-appearance", "Theme", Act::Settings(Section::Appearance)),
             Entry::new("s-shortcuts", "Shortcuts", Act::Settings(Section::Shortcuts)).detail(format!("{m}/")),
         ]
     }
@@ -841,8 +841,8 @@ impl VouyApp {
                     .gap(px(10.))
                     .rounded(px(14.))
                     .cursor_pointer()
-                    .bg(if open { t.selected } else { t.hover })
-                    .hover(|s| s.bg(t.selected))
+                    .when(open, |d| d.bg(t.selected))
+                    .when(!open, |d| d.hover(|s| s.bg(t.hover)))
                     .child(avatar(&p.picture, &p.name, 30., cx))
                     .child(
                         div()
@@ -1070,7 +1070,7 @@ impl VouyApp {
                             .p(px(3.))
                             .rounded_full()
                             .cursor_pointer()
-                            .when(on, |d| d.bg(t.info))
+                            .when(on, |d| d.bg(t.text))
                             .when(!on, |d| d.hover(|s| s.bg(t.selected)))
                             .child(div().size(px(42.)).rounded_full().bg(t.menu).when(i < self.side.faces, |d| d.child(avatar(&pic, "", 42., cx))))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1092,7 +1092,7 @@ impl VouyApp {
                         .p(px(3.))
                         .rounded_full()
                         .cursor_pointer()
-                        .when(on, |d| d.bg(t.info))
+                        .when(on, |d| d.bg(t.text))
                         .when(!on, |d| d.hover(|s| s.bg(t.selected)))
                         .child(avatar(&pic, &name, 42., cx))
                         .on_click(cx.listener(move |this, _, _, cx| {

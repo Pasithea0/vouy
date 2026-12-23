@@ -330,7 +330,7 @@ impl VouyApp {
 
         let tab_meta = |tb: RightTab| -> (String, &'static str, Option<usize>) {
             let (label, ic, badge) = match tb {
-                RightTab::Review => ("Review", "tab-review", (file_count > 0).then_some(file_count)),
+                RightTab::Review => ("Review", "brands/github", (file_count > 0).then_some(file_count)),
                 RightTab::Files => ("Files", "tab-files", None),
                 RightTab::Browser => ("Browser", "tab-browser", (self.preview_errors > 0).then_some(self.preview_errors)),
                 RightTab::Simulator => ("iOS", "tab-ios", None),
@@ -386,7 +386,7 @@ impl VouyApp {
                     .when(!active, |d| d.hover(|s| s.bg(t.hover).text_color(t.text)))
                     .child(icon(ic, 13., if active { t.text } else { t.muted }))
                     .child(div().max_w(px(if self.right_width < 340. { 60. } else if self.right_width < 400. { 84. } else { 140. })).truncate().child(label))
-                    .children(badge.map(|n| div().text_size(px(11.)).text_color(t.muted).child(n.to_string())))
+                    .children(badge.map(|n| div().text_size(px(11.)).text_color(t.muted).child(if n > 99 { "99+".to_string() } else { n.to_string() })))
                     .child(
                         div()
                             .id(SharedString::from(format!("rt-x-{i}")))
@@ -789,7 +789,7 @@ impl VouyApp {
                         .cursor_pointer()
                         .when(inspecting, |s| s.bg(t.selected))
                         .hover(|s| s.bg(t.hover))
-                        .child(icon("explore", 14., if inspecting { t.text } else { t.muted }))
+                        .child(icon("cursor", 14., if inspecting { t.text } else { t.muted }))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.preview_inspect = !this.preview_inspect;
                             if let Some(id) = this.preview_id {
@@ -799,7 +799,7 @@ impl VouyApp {
                         })),
                 )
                 .child(
-                    icon_button("pv-shot", "image", 14., cx, cx.listener(|this, _, _, cx| {
+                    icon_button("pv-shot", "camera", 14., cx, cx.listener(|this, _, _, cx| {
                         this.attach_preview_screenshot(cx);
                     }))
                     .size(px(28.))

@@ -19,7 +19,7 @@ fn mode_look(cat: &str, mode: &str) -> Option<(&'static str, Option<gpui::Hsla>)
     }
     Some(match mode {
         "ask" => ("hand", None),
-        "full-access" => ("alert", Some(gpui::rgb(0xe58a3c).into())),
+        "full-access" => ("alert", None),
         _ => ("shield", None),
     })
 }
@@ -278,7 +278,7 @@ impl VouyApp {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(div().size(px(28.)).flex_none().flex().items_center().justify_center().rounded(px(9.)).bg(tint.opacity(0.15)).child(icon(act.icon(), 16., tint)))
+                    .child(icon(act.icon(), 16., tint))
                     .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(what)),
             )
             .child(
@@ -825,7 +825,7 @@ impl VouyApp {
         Some(
             div()
                 .relative()
-                .child(icon_chip(SharedString::from(format!("chip-{cat}")), mode_look(cat, &opt.current), if cat == "mode" && opt.current == "ask" { tr("Ask first") } else { opt.current_name() }, open, cx).on_click(cx.listener(move |this, _, _, cx| {
+                .child(icon_chip(SharedString::from(format!("chip-{cat}")), mode_look(cat, &opt.current), opt.current_name(), open, cx).on_click(cx.listener(move |this, _, _, cx| {
                     this.menu = if this.menu.as_deref() == Some(cat) { None } else { Some(cat.to_string()) };
                     cx.notify();
                 })))
@@ -834,6 +834,7 @@ impl VouyApp {
         )
     }
 
+    #[allow(dead_code)]
     fn project_chip(&self, cx: &mut Context<Self>) -> AnyElement {
         let open = self.menu.as_deref() == Some("project");
         let home_str = dirs::home_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
@@ -1140,6 +1141,7 @@ impl VouyApp {
     /// The message box of the chat on screen: the main one's, or an open
     /// subagent's, which takes text only and keeps the model it started with.
     /// An attached file: its kind in color, its name, and what it is.
+    #[allow(dead_code)]
     fn file_card(&self, i: usize, path: &str, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let file = std::path::Path::new(path);
@@ -1200,8 +1202,7 @@ impl VouyApp {
         let running = if sub { self.sub_running() } else { self.session().is_some_and(|s| s.running) };
         let send_on = !empty || has_attachments || running;
         let has_tags = !sub && !self.composer_tags.is_empty();
-        // The first screen always shows the project and what Vouy may do.
-        let compact = crate::config::compact_composer() && (sub || !self.is_empty_thread())
+        let compact = crate::config::compact_composer()
             && !has_attachments && !has_tags && input.read(cx).fits_compact_row();
         let slash = if sub { None } else { self.composer_menu(cx) };
         let tag_pills: Vec<AnyElement> = self
@@ -1271,8 +1272,8 @@ impl VouyApp {
                         .id(("att-img", i))
                         .group(SharedString::from(format!("att-g-{i}")))
                         .relative()
-                        .size(px(64.))
-                        .rounded(px(12.))
+                        .size(px(44.))
+                        .rounded(px(10.))
                         .overflow_hidden()
                         .bg(if video { gpui::hsla(0., 0., 0.1, 1.) } else { t.hover })
                         .cursor_pointer()
@@ -1283,9 +1284,9 @@ impl VouyApp {
                             div()
                                 .id(("rm-att", i))
                                 .absolute()
-                                .top(px(4.))
-                                .right(px(4.))
-                                .size(px(20.))
+                                .top(px(2.))
+                                .right(px(2.))
+                                .size(px(16.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1294,7 +1295,7 @@ impl VouyApp {
                                 .cursor_pointer()
                                 .invisible()
                                 .group_hover(SharedString::from(format!("att-g-{i}")), |s| s.visible())
-                                .child(icon("close", 11., gpui::white()))
+                                .child(icon("close", 9., gpui::white()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.attachments.retain(|a| a != &path);
                                     cx.notify();
@@ -1302,22 +1303,39 @@ impl VouyApp {
                         )
                         .into_any_element()
                 } else {
-                    self.file_card(i, p, cx)
+                    div()
+                        .h(px(28.))
+                        .px(px(8.))
+                        .rounded(px(8.))
+                        .bg(t.hover)
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(12.))
+                        .text_color(t.soft)
+                        .child(icon("paperclip", 12., t.faint))
+                        .child(crate::view_steps::base(p))
+                        .child(icon_button(("rm-att", i), "close", 10., cx, cx.listener(move |this, _, _, cx| {
+                            this.attachments.retain(|a| a != &path);
+                            cx.notify();
+                        })).size(px(16.)).rounded(px(5.)))
+                        .into_any_element()
                 }
             })
             .collect();
         if extra_att > 0 {
             files.push(
                 div()
-                    .h(px(48.))
-                    .px(px(14.))
-                    .rounded(px(12.))
-                    .bg(t.hover)
+                    .h(px(28.))
+                    .px(px(9.))
+                    .rounded(px(8.))
+                    .bg(t.selected)
                     .flex()
                     .items_center()
-                    .text_size(px(13.))
+                    .font_family("Geist Mono")
+                    .text_size(px(12.))
                     .text_color(t.soft)
-                    .child(crate::tf!("{n} more", n = extra_att))
+                    .child(format!("+{extra_att}"))
                     .into_any_element(),
             );
         }
@@ -1421,10 +1439,7 @@ impl VouyApp {
                             .gap(px(2.))
                             .when(!sub, |d| d.ml(px(-8.)).child(icon_button("attach", "plus", 17., cx, cx.listener(|this, _, _, cx| this.pick_files(cx)))))
                             .when(compact, |d| d.child(div().flex_1().min_w_0().child(input.clone())))
-                            .when(!compact, |d| d.child(div().flex_1().min_w_0().overflow_hidden().flex().items_center().gap(px(2.)).when(!sub, |d| {
-                                // The project can only change before the first message.
-                                d.when(self.is_empty_thread(), |d| d.child(self.project_chip(cx))).children(self.config_chip("mode", cx))
-                            })))
+                            .when(!compact, |d| d.when(!sub && !self.is_empty_thread(), |d| d.children(self.config_chip("mode", cx))).child(spacer()))
                             .when(!sub, |d| d.children(self.model_selector(cx).or_else(|| {
                                 (self.needs_provider || !crate::config::has_connected_provider()).then(|| {
                                     div()
@@ -1532,11 +1547,13 @@ impl VouyApp {
                     div()
                         .flex()
                         .items_center()
+                        .gap(px(4.))
                         .px(px(6.))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
+                                .gap(px(4.))
                                 .child(
                                     div()
                                         .relative()
@@ -1545,7 +1562,8 @@ impl VouyApp {
                                             cx.notify();
                                         })))
                                         .children(inst_menu),
-                                ),
+                                )
+                                .children(self.config_chip("mode", cx)),
                         )
                         .children(self.worktree_hint(cx))
                         .child(spacer())
@@ -1758,7 +1776,7 @@ impl Render for VouyApp {
         let outer = if round_window { if windows { px(8.) } else { px(14.) } } else { px(0.) };
         let framed = rounded || see_through || round_window;
         // A shape inside another uses the outer radius minus the gap between them.
-        let nested = px(if cfg!(target_os = "macos") { 16. } else if linux { 14. } else { 12. } - gap);
+        let nested = px(if cfg!(target_os = "macos") { 26. } else if linux { 14. } else { 12. } - gap);
         let radius = if gap > 0. { if rounded || see_through { nested } else { px(4.) } } else if !rounded && !see_through { px(0.) } else if windows { px(16.) } else if linux { px(24.) } else { px(18.) };
         let native = cfg!(windows) || (cfg!(target_os = "macos") && !window.is_fullscreen());
         let framed = framed || gap > 0.;

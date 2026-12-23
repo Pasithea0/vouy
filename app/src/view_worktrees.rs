@@ -445,7 +445,7 @@ impl VouyApp {
                         .text_color(if open { t.text } else { t.muted })
                         .when(open, |d| d.bg(t.hover))
                         .hover(|s| s.bg(t.hover).text_color(t.text))
-                        .child(if busy { spinner("tb-wt-spin", 13., t.muted).into_any_element() } else { icon("branch", 14.5, if w.merged { t.good } else { t.muted }).into_any_element() })
+                        .child(if busy { spinner("tb-wt-spin", 13., t.muted).into_any_element() } else { icon("branch", 14.5, if w.merged { t.soft } else { t.muted }).into_any_element() })
                         .child(div().max_w(px(150.)).truncate().child(short))
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -555,7 +555,7 @@ impl VouyApp {
         } else {
             match note {
                 Some(Note::Busy(s)) => body.push(say(s.clone(), t.muted).into_any_element()),
-                Some(Note::Done(s)) => body.push(say(s.clone(), t.good).into_any_element()),
+                Some(Note::Done(s)) => body.push(say(s.clone(), t.soft).into_any_element()),
                 Some(Note::Failed(s)) => body.push(say(s.clone(), t.danger).into_any_element()),
                 Some(Note::Overlap(files)) => {
                     body.push(say(tr("Not merged. The main folder has uncommitted changes in the same files. Commit or move them first:"), t.danger).into_any_element());

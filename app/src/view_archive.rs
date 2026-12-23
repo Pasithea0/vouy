@@ -244,7 +244,7 @@ impl VouyApp {
                     .child(button("ar-delete", tr("Delete"), false, cx).text_color(t.danger).on_click(cx.listener(move |this, _, window, cx| this.ask(Dialog::DeleteChats(ids2.clone()), window, cx))))
             });
 
-        let tick = |on: bool| div().size(px(17.)).flex().flex_none().items_center().justify_center().rounded(px(6.)).bg(if on { t.info } else { t.selected }).when(on, |d| d.child(icon("check", 12., t.canvas)));
+        let tick = |on: bool| div().size(px(17.)).flex().flex_none().items_center().justify_center().rounded(px(6.)).bg(if on { t.selected } else { t.hover }).when(on, |d| d.child(icon("check", 12., t.text)));
         let bar = div()
             .pb(px(10.))
             .flex()
@@ -399,7 +399,7 @@ impl VouyApp {
                                     .flex_none()
                                     .items_center()
                                     .justify_center()
-                                    .child(div().size(px(17.)).flex().items_center().justify_center().rounded(px(6.)).bg(if on { t.info } else { t.selected }).when(on, |d| d.child(icon("check", 12., t.canvas))))
+                                    .child(div().size(px(17.)).flex().items_center().justify_center().rounded(px(6.)).bg(if on { t.selected } else { t.hover }).when(on, |d| d.child(icon("check", 12., t.text))))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         if !this.side.archive.picked.remove(&pick) {

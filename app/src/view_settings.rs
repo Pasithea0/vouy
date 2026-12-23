@@ -563,7 +563,7 @@ impl VouyApp {
     }
 
     fn host(url: &str) -> String {
-        url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_string()
+        url.trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or_default().to_string()
     }
 
     fn provider_row(&self, p: &Provider, cx: &mut Context<Self>) -> AnyElement {
@@ -625,7 +625,7 @@ impl VouyApp {
         div()
             .flex()
             .flex_col()
-            .child(div().flex().items_center().gap(px(12.)).child(lead).child(row.flex_1()))
+            .child(div().w_full().min_w_0().flex().items_center().gap(px(12.)).child(lead).child(row.flex_1().min_w_0()))
             .when(editing, |d| {
                 d.when_some(config::provider_console(&p.name), |d,url| {
                     d.child(div().pl(px(32.)).pb(px(8.)).flex().items_center().gap(px(10.))
@@ -850,7 +850,7 @@ impl VouyApp {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().text_size(px(12.5)).text_color(t.good).child(tr("Connected")))
+                    .child(div().text_size(px(12.5)).text_color(t.muted).child(tr("Connected")))
                     .child(button(SharedString::from(format!("cli-disc-{binary}")), tr("Disconnect"), false, cx).on_click(cx.listener(move |this, _, _, cx| {
                         this.disconnect_cli_provider(binary, cx);
                     })))
@@ -865,7 +865,7 @@ impl VouyApp {
                             this.connect_cli_provider(binary, cx);
                         })))
                     })
-                    .child(div().text_size(px(12.5)).text_color(t.good).child(tr("Connected")))
+                    .child(div().text_size(px(12.5)).text_color(t.muted).child(tr("Connected")))
                     .into_any_element()
             } else if installed {
                 button(SharedString::from(format!("cli-{binary}")), tr("Connect"), false, cx)
@@ -1154,31 +1154,39 @@ impl VouyApp {
         let shown = crate::wardrobe::home_shown();
         out.push(self.group(
             "Home",
-            vec![self
-                .row(
-                    tr("Vouy on the home screen"),
-                    Some(tr("Pick a character and dress it up")),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .when(shown, |d| {
-                            d.child(
-                                div()
-                                    .relative()
-                                    .child(button("home-look-open", tr("Customize"), false, cx).on_click(cx.listener(|this, _, _, cx| {
-                                        this.menu = Some("home-look".into());
-                                        cx.notify();
-                                    })))
-                                    .children(self.home_wardrobe(gpui::Anchor::TopRight, cx).map(|m| div().absolute().top_0().left_0().child(m))),
-                            )
-                        })
-                        .child(toggle("home-vouy", shown, cx).on_click(cx.listener(move |_, _, _, cx| {
-                            let _ = crate::db::set_pref("home_vouy", serde_json::json!(!shown));
-                            cx.notify();
-                        })))
-                        .into_any_element(),
-                    cx,
+            vec![div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(crate::wardrobe::home(36.))
+                .child(
+                    self.row(
+                        tr("Vouy on the home screen"),
+                        Some(tr("Show or dress up Vouy above the input")),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .when(shown, |d| {
+                                d.child(
+                                    div()
+                                        .relative()
+                                        .child(button("home-look-open", tr("Customize"), false, cx).on_click(cx.listener(|this, _, _, cx| {
+                                            this.menu = Some("home-look".into());
+                                            cx.notify();
+                                        })))
+                                        .children(self.home_wardrobe(gpui::Anchor::TopRight, cx).map(|m| div().absolute().top_0().left_0().child(m))),
+                                )
+                            })
+                            .child(toggle("home-vouy", shown, cx).on_click(cx.listener(move |_, _, _, cx| {
+                                let _ = crate::db::set_pref("home_vouy", serde_json::json!(!shown));
+                                cx.notify();
+                            })))
+                            .into_any_element(),
+                        cx,
+                    )
+                    .flex_1()
+                    .min_w_0(),
                 )
                 .into_any_element()],
             cx,
@@ -2792,7 +2800,7 @@ impl VouyApp {
                             .gap(px(8.))
                             .text_size(px(12.5))
                             .text_color(if ok { t.soft } else { t.danger })
-                            .child(icon(if ok { "info" } else { "alert" }, 14., if ok { t.good } else { t.danger }))
+                            .child(icon(if ok { "info" } else { "alert" }, 14., if ok { t.soft } else { t.danger }))
                             .child(msg)
                     }))
                     .child(body),

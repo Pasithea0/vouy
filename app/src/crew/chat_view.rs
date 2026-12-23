@@ -983,7 +983,7 @@ impl VouyApp {
         let beat = (crew::now_ms() % 1_000_000) as f32 / 1000.;
         let dots = (0..3).map(|i| {
             let up = if still { 0. } else { (beat * 5.2 - i as f32 * 0.8).sin().max(0.) };
-            div().size(px(7.)).rounded_full().bg(ink).relative().top(px(-3.5 * up)).opacity(0.45 + 0.55 * up)
+            div().size(px(7.)).rounded_full().bg(t.soft).relative().top(px(-3.5 * up)).opacity(0.45 + 0.55 * up)
         });
         let work = chat.run.as_ref().and_then(|r| r.tool.as_ref()).map(|(name, target)| {
             let (picture, verb, object) = tool_words(name, target, &cwd);
@@ -1195,7 +1195,7 @@ impl VouyApp {
                 )
             })
             .collect();
-        let task = line("crew-hint-task".into(), crate::view_tides::tile("todo", BLUE, 30.).rounded_full().into_any_element(), tr("Give them a team task")).on_click(cx.listener(|this, _, _, cx| this.new_draft(String::new(), vec![], None, cx)));
+        let task = line("crew-hint-task".into(), crate::view_tides::tile("todo", 30.).rounded_full().into_any_element(), tr("Give them a team task")).on_click(cx.listener(|this, _, _, cx| this.new_draft(String::new(), vec![], None, cx)));
         div()
             .id("crew-empty")
             .flex_1()

@@ -1,4 +1,4 @@
-use gpui::{AnyElement, Anchor, Context, Entity, FontWeight, Hsla, IntoElement, ParentElement, PathPromptOptions, SharedString, Styled, Subscription, anchored, deferred, div, prelude::*, px};
+use gpui::{AnyElement, Anchor, Context, Entity, FontWeight, IntoElement, ParentElement, PathPromptOptions, SharedString, Styled, Subscription, anchored, deferred, div, prelude::*, px};
 
 use crate::app::VouyApp;
 use crate::i18n::tr;
@@ -86,30 +86,29 @@ impl Tides {
 }
 
 /// The picture and color for a kind of work, picked from its words.
-fn kind_of(tide: &str) -> (&'static str, u32) {
+fn kind_of(tide: &str) -> &'static str {
     let low = tide.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
     if has(&["mail", "inbox", "message"]) {
-        ("chat", 0x3B82F6)
+        "chat"
     } else if has(&["bug", "test", "build", "fail"]) {
-        ("check-circle", 0x22A06B)
+        "terminal"
     } else if has(&["package", "depend", "secur", "advisor"]) {
-        ("shield", 0xE8772E)
+        "shield"
     } else if has(&["issue", "pull request", "triage"]) {
-        ("fork", 0x8B5CF6)
+        "fork"
     } else if has(&["commit", "repo", "change"]) {
-        ("branch", 0x0EA5A4)
+        "branch"
     } else if has(&["site", "web", "uptime", "news"]) {
-        ("globe", 0x0EA5E9)
+        "globe"
     } else {
-        ("clock", 0x6D7CFF)
+        "clock"
     }
 }
 
-/// A small tile in one color, with its icon in the same color.
-pub(crate) fn tile(name: &str, color: u32, size: f32) -> gpui::Div {
-    let ink: Hsla = gpui::rgb(color).into();
-    div().size(px(size)).flex_none().flex().items_center().justify_center().rounded(px(size * 0.32)).bg(ink.opacity(0.15)).child(icon(name, size * 0.5, ink))
+/// An icon with the room around it that lines up rows.
+pub(crate) fn tile(name: &str, size: f32) -> gpui::Div {
+    div().size(px(size)).flex_none().flex().items_center().justify_center().child(icon(name, (size * 0.58).max(16.), gpui::hsla(0., 0., 0.52, 1.)))
 }
 
 /// A form over the page. A click beside it closes it.
@@ -477,7 +476,7 @@ impl VouyApp {
                     .gap(px(6.))
                     .text_size(px(13.))
                     .text_color(t.muted)
-                    .child(tile("tides", 0x3B82F6, 26.))
+                    .child(tile("tides", 26.))
                     .child(self.sentence_pick("tide-s-when", "clock", tides::describe(when), times, |this, i, _| this.tides.when = i, cx))
                     .child(tr("in"))
                     .child(div().max_w(px(160.)).truncate().font_weight(FontWeight::MEDIUM).text_color(t.text).child(folder_name(&self.cwd)))
@@ -617,7 +616,7 @@ impl VouyApp {
         let t = *Theme::get(cx);
         let id = tide.id.clone();
         let open = self.tides.unfolded.as_deref() == Some(id.as_str());
-        let (picture, color) = kind_of(&format!("{} {}", tide.name, tide.prompt));
+        let picture = kind_of(&format!("{} {}", tide.name, tide.prompt));
         let paused = tide.paused;
         let failed = tide.last_status.as_deref() == Some("failed");
         let (row_id, pause_id) = (id.clone(), id.clone());
@@ -639,7 +638,7 @@ impl VouyApp {
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .child(tile(picture, color, 36.).when(paused, |d| d.opacity(0.45)))
+                    .child(tile(picture, 36.).when(paused, |d| d.opacity(0.45)))
                     .child(
                         div()
                             .flex_1()
@@ -679,7 +678,7 @@ impl VouyApp {
     fn render_starters(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let rows = STARTERS.iter().enumerate().map(|(i, (title, prompt, daily, when))| {
-            let (picture, color) = kind_of(prompt);
+            let picture = kind_of(prompt);
             let time = tides::describe(&if *daily { format!("daily {when}") } else { format!("{when}h") });
             div()
                 .id(("tide-starter", i))
@@ -691,7 +690,7 @@ impl VouyApp {
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .child(tile(picture, color, 36.))
+                .child(tile(picture, 36.))
                 .child(
                     div()
                         .flex_1()

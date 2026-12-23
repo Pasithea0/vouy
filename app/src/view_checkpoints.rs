@@ -436,9 +436,7 @@ impl VouyApp {
                     (c.path.clone(), what)
                 })
                 .collect();
-            // What Undo leaves alone is said once every file is on show.
-            let all = self.open_tools.contains(&format!("all-cp-{tag}"));
-            let notes = if all { vec![line().child(tr("Undo covers files in this project. It leaves out ignored files such as .env and node_modules, large files, and Git commits.")).into_any_element()] } else { vec![] };
+            let notes = vec![];
             col = col.child(self.render_changes(s, items, &format!("cp-{tag}"), &list, undone, last, action, notes, cx));
         }
         if r.skipped > 0 && !undone {

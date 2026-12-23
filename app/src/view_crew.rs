@@ -54,14 +54,13 @@ impl Past {
 /// The picture, word and color for how a team task stands.
 fn state_look(s: &State, t: &Theme) -> (&'static str, String, gpui::Hsla) {
     match s {
-        State::Running => ("loading", tr("Running"), gpui::rgb(BLUE).into()),
-        State::Done => ("check-circle", tr("Done"), gpui::rgb(GREEN).into()),
+        State::Running => ("loading", tr("Running"), t.soft),
+        State::Done => ("check", tr("Done"), t.muted),
         State::Stopped(_) => ("alert", tr("Stopped"), t.danger),
     }
 }
 
 const BLUE: u32 = 0x2F7BF0;
-const GREEN: u32 = 0x22A06B;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
@@ -647,6 +646,7 @@ impl VouyApp {
         row.child(self.heads(&ids, 24., t.canvas, cx))
             .child(words(tr("Crew")))
             .child(div().flex_1().h_full().map(crate::ui::titlebar_space))
+            .child(self.render_project_chip("crew-project", cx))
             .child(crate::ui::title_button("crew-top-task", "todo", 17., cx, cx.listener(|this, _, _, cx| this.new_draft(String::new(), vec![], None, cx))).tooltip(crate::studio::ui::tip(tr("New team task"))))
             .child(
                 crate::ui::title_button("crew-info", "info", 17.5, cx, cx.listener(|this, _, _, cx| {
@@ -746,10 +746,13 @@ impl VouyApp {
                 }))
                 .children(rows)
                 .child(menu_item("crew-pr-other", tr("Choose folder"), false, cx).on_click(cx.listener(|this, _, _, cx| this.choose_crew_folder(cx))));
-            deferred(anchored().anchor(gpui::Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(div().pb(px(6.)).child(list))).priority(2)
+            let in_header = id == "crew-project";
+            let anchor = if in_header { gpui::Anchor::TopRight } else { gpui::Anchor::BottomLeft };
+            deferred(anchored().anchor(anchor).snap_to_window_with_margin(px(8.)).child(div().when(in_header, |d| d.pt(px(6.))).when(!in_header, |d| d.pb(px(6.))).child(list))).priority(2)
         });
         div()
             .flex_none()
+            .when(id == "crew-project", |d| d.occlude())
             .children(menu)
             .child(
                 div()
@@ -845,8 +848,7 @@ impl VouyApp {
                                         .on_click(cx.listener(|this, _, _, cx| this.send_crew_message(cx))),
                                 ),
                         ),
-                )
-                .child(div().pt(px(4.)).pl(px(6.)).flex().child(self.render_project_chip("crew-project", cx))),
+                ),
         )
     }
 

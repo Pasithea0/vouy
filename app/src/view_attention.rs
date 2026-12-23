@@ -1791,11 +1791,7 @@ fn stacked_count_card(count: usize, t: Theme) -> impl IntoElement {
     } else {
         gpui::rgb(0xffffff).into()
     };
-    let num_color: gpui::Hsla = if t.is_dark() {
-        t.text
-    } else {
-        gpui::rgb(0x1f5c3a).into()
-    };
+    let num_color: gpui::Hsla = t.text;
 
     div()
         .relative()

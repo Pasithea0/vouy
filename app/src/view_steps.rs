@@ -60,7 +60,7 @@ impl Act {
             Act::Ask => "chat",
             Act::Skill => "book",
             Act::Server => "server",
-            Act::Think => "brain",
+            Act::Think => "thought",
             Act::Plan => "plan",
             Act::Other => "tool",
         }
@@ -407,50 +407,31 @@ pub(crate) fn pulse() -> f32 {
     (s / 1.6 * std::f32::consts::TAU).sin() * 0.5 + 0.5
 }
 
-/// The mark of a kind of file: its short name on a tinted tile, or an icon.
+/// The mark of a kind of file: its language icon in its own color, with no box behind it.
 pub(crate) fn file_mark(path: &str, size: f32, t: &Theme) -> AnyElement {
     let name = base(path).to_lowercase();
     let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     let rgb = |d: u32, l: u32| -> Hsla { gpui::rgb(if t.is_dark() { d } else { l }).into() };
-    let (label, color) = match ext {
-        "ts" | "tsx" | "mts" => ("TS", rgb(0x6cb2ff, 0x1d63d8)),
-        "js" | "jsx" | "mjs" | "cjs" => ("JS", rgb(0xf0d264, 0x8a6a00)),
-        "rs" => ("RS", rgb(0xf0986a, 0xb04a16)),
-        "py" => ("PY", rgb(0x7fb8e8, 0x2b6299)),
-        "go" => ("GO", rgb(0x6fd3e3, 0x0b7285)),
-        "zig" | "zon" => ("ZG", rgb(0xf2b25c, 0x9a5b00)),
-        "swift" => ("SW", rgb(0xff9470, 0xc03c14)),
-        "java" | "kt" => (if ext == "kt" { "KT" } else { "JV" }, rgb(0xe89a86, 0xa8402a)),
-        "c" | "h" => ("C", rgb(0x9db4f0, 0x3b56b0)),
-        "cpp" | "cc" | "hpp" => ("C+", rgb(0x9db4f0, 0x3b56b0)),
-        "rb" => ("RB", rgb(0xf28b8b, 0xb3261e)),
-        "php" => ("PH", rgb(0xb5a8ee, 0x5b4bb0)),
-        "html" | "htm" | "xml" | "vue" | "svelte" => ("<>", rgb(0xf59a7a, 0xb8431c)),
-        "css" | "scss" | "less" => ("#", rgb(0x8fb4ff, 0x3558c8)),
-        "json" | "jsonc" | "toml" | "yaml" | "yml" | "lock" => ("{}", rgb(0xd5c08a, 0x7a5c10)),
-        "md" | "mdx" | "txt" => ("M", rgb(0xb6bcc6, 0x59616e)),
-        "sh" | "bash" | "zsh" | "ps1" => ("$", rgb(0x86cfa0, 0x257547)),
-        "sql" | "db" | "sqlite" => ("DB", rgb(0x9ad0c2, 0x23705d)),
-        "csv" | "xlsx" | "tsv" => return icon("st-sheet", size, t.step_run).into_any_element(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "ico" => return icon("image", size, t.step_think).into_any_element(),
-        "pdf" | "docx" | "pptx" => return icon("st-doc", size, t.step_edit).into_any_element(),
+    let (svg_name, color) = match ext {
+        "ts" | "tsx" | "mts" => ("langs/ts", rgb(0x6cb2ff, 0x1d63d8)),
+        "js" | "jsx" | "mjs" | "cjs" => ("langs/js", rgb(0xf0d264, 0x8a6a00)),
+        "rs" => ("langs/rs", rgb(0xf0986a, 0xb04a16)),
+        "py" => ("langs/py", rgb(0x7fb8e8, 0x2b6299)),
+        "go" => ("langs/go", rgb(0x6fd3e3, 0x0b7285)),
+        "zig" | "zon" => ("langs/zig", rgb(0xf2b25c, 0x9a5b00)),
+        "swift" => ("langs/swift", rgb(0xff9470, 0xc03c14)),
+        "html" | "htm" | "xml" | "vue" | "svelte" => ("langs/html", rgb(0xf59a7a, 0xb8431c)),
+        "css" | "scss" | "less" => ("langs/css", rgb(0x8fb4ff, 0x3558c8)),
+        "json" | "jsonc" | "toml" | "yaml" | "yml" | "lock" => ("langs/json", rgb(0xd5c08a, 0x7a5c10)),
+        "md" | "mdx" | "txt" => ("langs/md", rgb(0xb6bcc6, 0x59616e)),
+        "sh" | "bash" | "zsh" | "ps1" => ("langs/sh", rgb(0x86cfa0, 0x257547)),
+        "sql" | "db" | "sqlite" => ("langs/sql", rgb(0x9ad0c2, 0x23705d)),
+        "csv" | "xlsx" | "tsv" => return icon("st-sheet", size, t.soft).into_any_element(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "ico" => return icon("image", size, t.soft).into_any_element(),
+        "pdf" | "docx" | "pptx" => return icon("st-doc", size, t.soft).into_any_element(),
         _ => return icon("file", size, t.muted).into_any_element(),
     };
-    div()
-        .size(px(size))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(size * 0.28))
-        .bg(color.opacity(0.17))
-        .font_family("Geist")
-        .font_weight(FontWeight::BOLD)
-        .text_size(px(size * 0.5))
-        .line_height(px(size))
-        .text_color(color)
-        .child(label)
-        .into_any_element()
+    icon(svg_name, size, color).into_any_element()
 }
 
 /// A site's own icon. Many are drawn for a white page, so they get one.
@@ -618,9 +599,8 @@ impl Step {
                             .gap(px(8.))
                             .when(opens, |d| d.cursor_pointer().on_click(click))
                             .child(text)
-                            .when(opens, |d| d.child(div().flex_none().when(!self.open, |d| d.invisible().group_hover(group, |s| s.visible())).child(icon(if self.open { "chevron-up" } else { "chevron-down" }, 13., t.muted))))
-                            .child(div().flex_1())
-                            .children(self.right),
+                            .children(self.right)
+                            .when(opens, |d| d.child(div().flex_none().when(!self.open, |d| d.invisible().group_hover(group, |s| s.visible())).child(icon(if self.open { "chevron-up" } else { "chevron-down" }, 13., t.muted)))),
                     )
                     .when(!self.note.is_empty(), |d| d.child(div().pb(px(2.)).text_size(px(12.5)).line_height(px(18.)).text_color(t.danger).child(self.note)))
                     .children(self.body.map(|b| div().pt(px(4.)).pb(px(6.)).child(b))),
@@ -643,7 +623,7 @@ fn line(id: String, mark: AnyElement, name: String, detail: String, mono: bool, 
         .text_size(px(13.))
         .child(mark)
         .child(div().flex_none().max_w(gpui::relative(0.62)).truncate().text_color(t.text).child(name))
-        .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).when(mono, |d| d.font_family("Geist Mono").text_size(px(12.))).text_color(t.muted).child(detail))
+        .child(div().min_w_0().truncate().text_size(px(12.5)).when(mono, |d| d.font_family("Geist Mono").text_size(px(12.))).text_color(t.muted).child(detail))
 }
 
 impl VouyApp {
@@ -705,8 +685,10 @@ impl VouyApp {
         // A turn that ended leaves nothing running.
         let live = call.running() && s.running;
         let shot = f.shot.is_some() || detail.is_some_and(|d| d.image.is_some());
-        let key = if shot { format!("shut-{}", call.id) } else { call.id.clone() };
-        let open = self.open_tools.contains(&key) != shot;
+        let live_stream = live && matches!(act, Act::Edit | Act::New | Act::Run);
+        let auto_open = shot || live_stream;
+        let key = if auto_open { format!("shut-{}", call.id) } else { call.id.clone() };
+        let open = self.open_tools.contains(&key) != auto_open;
         let has_body = match act {
             Act::Read => failed && f.out.lines().count() > 1,
             Act::Run => true,
@@ -756,11 +738,8 @@ impl VouyApp {
             };
             step = step.right(div().flex_none().h(px(20.)).px(px(7.)).flex().items_center().rounded_full().bg(t.danger.opacity(0.13)).text_size(px(12.)).text_color(t.danger).child(label));
         }
-        match detail {
-            Some(Detail { started: Some(at), .. }) if live && at.elapsed().as_secs() > 0 => step.right(detail_text(clock(*at), t)),
-            Some(Detail { secs: Some(secs), .. }) if *secs >= 0.95 => step.right(detail_text(span(*secs), t)),
-            _ => step,
-        }
+        let _ = live;
+        step
     }
 
     fn site_mark(&self, call: &ToolCall, act: Act, detail: Option<&Detail>, t: &Theme) -> Option<Mark> {
@@ -790,7 +769,7 @@ impl VouyApp {
             Act::Find if quiet => (say("Looking through the project", "Looked through the project"), String::new(), false),
             Act::Find => (say("Searching for", "Searched for"), one_line(&subject, 70), true),
             Act::Run if quiet => (say("Running a command", "Ran a command"), String::new(), false),
-            Act::Run => (say("Running", "Ran"), one_line(&subject, 110), true),
+            Act::Run => (say("Running", "Ran"), one_line(&subject, 110), false),
             Act::Web => (say("Searching the web for", "Searched the web for"), one_line(&subject, 80), true),
             Act::Page if quiet => (say("Looking at the page", "Looked at the page"), String::new(), false),
             Act::Page => (say("Opening", "Opened"), crate::markdown::short_url(&one_line(&subject, 120)), true),
@@ -924,7 +903,7 @@ impl VouyApp {
             _ if failed => detail.and_then(|d| d.exit).filter(|c| *c != 0).map_or_else(|| tr("Failed"), |code| crate::tf!("Exit {code}", code = code)),
             (Act::Read, Some(from)) => crate::tf!("line {n}", n = from),
             (Act::Find, _) if f.found > 0 => f.found.to_string(),
-            _ => detail.and_then(|d| d.secs).filter(|s| *s >= 0.95).map(span).unwrap_or_default(),
+            _ => String::new(),
         };
         if !note.is_empty() {
             row = row.child(detail_text(note, &t).when(failed, |d| d.text_color(t.danger)));
@@ -943,7 +922,7 @@ impl VouyApp {
             }
             cx.notify();
         }));
-        div().flex().flex_col().child(row).when(open && body, |d| d.child(self.render_inside(s, c, act, f, cx))).into_any_element()
+        div().flex().flex_col().child(row).when(open && body, |d| d.child(self.render_inside(s, c, act, f, true, cx))).into_any_element()
     }
 
     fn render_body(&self, s: &Session, c: &ToolCall, act: Act, f: &Rc<Facts>, cx: &mut Context<Self>) -> AnyElement {
@@ -974,17 +953,17 @@ impl VouyApp {
                 )
                 .into_any_element();
         }
-        card(&t).child(self.render_inside(s, c, act, f, cx)).into_any_element()
+        div().w_full().min_w_0().flex().flex_col().child(self.render_inside(s, c, act, f, false, cx)).into_any_element()
     }
 
     /// What a call did, without a surface of its own.
-    fn render_inside(&self, s: &Session, c: &ToolCall, act: Act, f: &Rc<Facts>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_inside(&self, s: &Session, c: &ToolCall, act: Act, f: &Rc<Facts>, in_group: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let every = format!("all-{}", c.id);
         let all = self.open_tools.contains(&every);
         let failed = c.status == "failed";
         if matches!(act, Act::Edit | Act::New) && !f.lines.is_empty() {
-            let path = c.diffs.first().map(|d| d.path.clone()).unwrap_or_default();
+            let path = c.diffs.first().map(|d| d.path.clone()).filter(|p| !p.is_empty()).unwrap_or_default();
             let shown = if all { 500 } else { 16 };
             let n = f.lines.len();
             let link = path.clone();
@@ -992,23 +971,25 @@ impl VouyApp {
                 .flex()
                 .flex_col()
                 .pb(px(6.))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("df-{}", c.id)))
-                        .h(px(34.))
-                        .px(px(12.))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .cursor_pointer()
-                        .text_size(px(12.5))
-                        .text_color(t.muted)
-                        .hover(|s| s.text_color(t.text))
-                        .child(file_mark(&path, 16., &t))
-                        .child(div().flex_1().min_w_0().truncate().child(std::path::Path::new(&path).strip_prefix(&s.cwd).map_or(path.clone(), |p| p.display().to_string())))
-                        .child(icon("external", 13., t.faint))
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_link(format!("vouy-file:{link}"), cx))),
-                )
+                .when(!in_group, |d| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("df-{}", c.id)))
+                            .h(px(34.))
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .text_color(t.muted)
+                            .hover(|s| s.text_color(t.text))
+                            .child(file_mark(&path, 16., &t))
+                            .child(div().flex_1().min_w_0().truncate().child(std::path::Path::new(&path).strip_prefix(&s.cwd).map_or(path.clone(), |p| p.display().to_string())))
+                            .child(icon("external", 13., t.faint))
+                            .on_click(cx.listener(move |this, _, _, cx| this.open_link(format!("vouy-file:{link}"), cx))),
+                    )
+                })
                 .child(diff_rows(&f.lines[..n.min(shown)], &path, &t))
                 .when(n > shown && !all, |d| d.child(self.more(every, n - shown, cx)))
                 .into_any_element();
@@ -1057,13 +1038,26 @@ impl VouyApp {
         if act == Act::Run {
             let command = subject_of(c);
             let copy = command.clone();
+            let shown_cmd = {
+                let mut lines: Vec<&str> = command.lines().take(3).collect();
+                let mut s_cmd = lines.join("\n");
+                let clipped = command.lines().count() > 3 || s_cmd.chars().count() > 180;
+                if s_cmd.chars().count() > 180 {
+                    s_cmd = s_cmd.chars().take(180).collect();
+                }
+                if clipped {
+                    s_cmd.push_str("...");
+                }
+                let _ = &mut lines;
+                s_cmd
+            };
             let exit = s.details.get(&c.id).and_then(|d| d.exit);
-            let (sign, color, words) = match exit {
-                Some(code) => (if code == 0 { "check-circle" } else { "x-circle" }, if code == 0 { t.good } else { t.danger }, crate::tf!("Exit code {code}", code = code)),
-                None if failed => ("x-circle", t.danger, tr("Failed")),
-                None if c.running() && s.running => ("clock", t.muted, tr("Running")),
-                None if c.running() => ("clock", t.muted, tr("Stopped")),
-                None => ("check-circle", t.good, tr("Finished")),
+            let footer = match exit {
+                Some(code) if code != 0 => Some(("x-circle", t.danger, crate::tf!("Exit code {code}", code = code))),
+                None if failed => Some(("x-circle", t.danger, tr("Failed"))),
+                None if c.running() && s.running => Some(("clock", t.muted, tr("Running"))),
+                None if c.running() => Some(("clock", t.muted, tr("Stopped"))),
+                _ => None,
             };
             col = col.child(
                 mono(t.text)
@@ -1071,14 +1065,14 @@ impl VouyApp {
                     .flex()
                     .items_start()
                     .gap(px(8.))
-                    .child(div().flex_none().text_color(t.step_run).child("$"))
-                    .child(div().flex_1().min_w_0().child(shell_text(&command, &t)))
+                    .child(div().flex_none().text_color(t.muted).child("$"))
+                    .child(div().flex_1().min_w_0().text_color(t.text).child(shown_cmd))
                     .child(crate::ui::icon_button(SharedString::from(format!("cc-{}", c.id)), "copy", 13., cx, move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()))).size(px(22.)).mt(px(-2.))),
             );
             if !f.out.is_empty() {
                 col = col.child(self.output(&f.out, &every, all, failed, cx));
             }
-            return col.child(div().px(px(13.)).flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.muted).child(icon(sign, 13., color)).child(words)).into_any_element();
+            return col.children(footer.map(|(sign, color, words)| div().px(px(13.)).flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.muted).child(icon(sign, 13., color)).child(words))).into_any_element();
         }
         if let Some(list) = c.input["actions"].as_array() {
             col = col.child(div().px(px(13.)).flex().flex_col().gap(px(4.)).children(list.iter().take(12).enumerate().map(|(i, a)| {
@@ -1143,19 +1137,30 @@ impl VouyApp {
             .into_any_element()
     }
 
-    /// Who works right now, and for how long.
+    /// Who works right now, and what it is doing.
     pub(crate) fn render_status(&self, s: &Session, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
-        let words = match self.sub_open_face() {
-            Some((_, name)) => crate::tf!("{name} is working", name = name),
-            None => tr("Working"),
-        };
+        let actor = self.sub_open_face().map(|(_, name)| name).unwrap_or_else(|| "Vouy".into());
+        let turn_items = s.items.iter().rev().take_while(|i| !matches!(i, Item::User { .. }));
+        let mut live_tool: Option<(String, String)> = None;
+        let mut steps = 0usize;
+        for item in turn_items {
+            if let Item::Tool(c) = item {
+                steps += 1;
+                if live_tool.is_none() && c.running() {
+                    live_tool = Some((c.name.clone(), subject_of(c)));
+                }
+            }
+        }
+        let words = crate::ui::creative_status(
+            &actor,
+            live_tool.as_ref().map(|(n, d)| (n.as_str(), d.as_str())),
+            None,
+            steps,
+        );
         div()
             .flex()
             .items_center()
-            .gap(px(10.))
             .child(crate::ui::working_indicator("chat-working", words, cx))
-            .children(s.started.filter(|at| at.elapsed().as_secs() > 0).map(|at| detail_text(clock(at), &t)))
             .into_any_element()
     }
 
@@ -1201,7 +1206,6 @@ impl VouyApp {
         let body = text.trim();
         let live = !done && s.running;
         let (verb, object) = if live {
-            // The newest thought, so the wait says something.
             let last = body.rsplit(['\n', '.']).map(str::trim).find(|l| l.chars().count() > 12).unwrap_or_default();
             (tr("Thinking"), one_line(last.trim_start_matches(['*', '#', '-', ' ']), 80).replace("**", ""))
         } else if secs > 0 {
@@ -1210,23 +1214,28 @@ impl VouyApp {
             (tr("Thought for a moment"), String::new())
         };
         let mut step = Step::new(format!("st-{key}"), Act::Think, &t).words(verb, String::new()).live(live);
+        let _ = started;
         if live {
             if !object.is_empty() && !open {
                 step = step.right(div().max_w(px(360.)).min_w_0().truncate().text_size(px(12.5)).text_color(t.faint).child(object));
-            }
-            if started.elapsed().as_secs() > 0 {
-                step = step.right(detail_text(clock(started), &t));
             }
         }
         if !body.is_empty() {
             step = step.opens(open);
             if open {
                 let every = format!("all-{key}");
-                let long = body.chars().count() > 2400 && !self.open_tools.contains(&every);
-                let shown: String = if long { body.chars().take(2400).collect() } else { body.to_string() };
+                let long = body.chars().count() > 1200 && !self.open_tools.contains(&every);
+                let shown: String = if long { body.chars().take(1200).collect() } else { body.to_string() };
                 step = step.body(
-                    card(&t)
-                        .child(div().px(px(14.)).py(px(11.)).child(crate::markdown::render_quiet(&shown, &t, 13.)))
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pl(px(12.))
+                        .border_l_2()
+                        .border_color(t.hover)
+                        .flex()
+                        .flex_col()
+                        .child(crate::markdown::render_quiet(&shown, &t, 13.))
                         .when(long, |d| d.child(self.more(every, body[shown.len()..].lines().count().max(1), cx))),
                 );
             }
@@ -1248,8 +1257,8 @@ impl VouyApp {
         } else {
             step.body(card(&t).px(px(13.)).py(px(9.)).children(entries.iter().map(|e| {
                 let (mark, color, words) = match e.status.as_str() {
-                    "completed" => ("check-circle", t.good, t.muted),
-                    "in_progress" => ("run-node", t.info, t.text),
+                    "completed" => ("check-circle", t.muted, t.muted),
+                    "in_progress" => ("run-node", t.text, t.text),
                     _ => ("circle", t.faint, t.soft),
                 };
                 let live = e.status == "in_progress" && s.running;
@@ -1379,6 +1388,7 @@ fn server_of(c: &ToolCall, detail: Option<&Detail>) -> String {
     detail.and_then(|d| d.server.clone()).or_else(|| c.name.strip_prefix("mcp__")?.split("__").next().map(str::to_string)).unwrap_or_else(|| c.title.clone())
 }
 
+#[allow(dead_code)]
 fn shell_text(command: &str, t: &Theme) -> StyledText {
     code_line(command, crate::syntax::Lang::Sh, t)
 }

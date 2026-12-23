@@ -167,10 +167,10 @@ pub fn file_look(path: &str, t: &Theme) -> (&'static str, Hsla) {
 
 fn kind_look(kind: Kind, t: &Theme) -> (&'static str, &'static str, Hsla) {
     match kind {
-        Kind::Added => ("A", "Added", t.good),
-        Kind::Changed => ("M", "Changed", t.step_edit),
+        Kind::Added => ("A", "Added", t.muted),
+        Kind::Changed => ("M", "Changed", t.muted),
         Kind::Deleted => ("D", "Deleted", t.danger),
-        Kind::Renamed => ("R", "Renamed", t.info),
+        Kind::Renamed => ("R", "Renamed", t.muted),
         Kind::Conflict => ("!", "Conflict", t.danger),
     }
 }
@@ -187,6 +187,7 @@ fn counts(adds: usize, dels: usize, t: &Theme) -> gpui::Div {
 }
 
 /// A check box: empty, full, or part of what is inside.
+#[allow(dead_code)]
 fn tick(on: bool, some: bool, t: &Theme) -> gpui::Div {
     div()
         .size(px(16.))
@@ -195,9 +196,9 @@ fn tick(on: bool, some: bool, t: &Theme) -> gpui::Div {
         .items_center()
         .justify_center()
         .rounded(px(5.))
-        .bg(if on || some { t.info.opacity(0.2) } else { t.selected })
-        .when(on, |d| d.child(icon("check", 11., t.info)))
-        .when(some && !on, |d| d.child(icon("minus", 11., t.info)))
+        .bg(if on || some { t.selected } else { t.hover })
+        .when(on, |d| d.child(icon("check", 11., t.text)))
+        .when(some && !on, |d| d.child(icon("minus", 11., t.text)))
 }
 
 impl VouyApp {
@@ -406,6 +407,7 @@ impl VouyApp {
         }
     }
 
+    #[allow(dead_code)]
     fn review_include(&mut self, node: &Node, cx: &mut Context<Self>) {
         let files = self.files_of(node);
         let r = &mut self.side.review;
@@ -729,7 +731,7 @@ impl VouyApp {
                 .gap(px(7.))
                 .text_size(px(12.5))
                 .text_color(if bad { t.danger } else { t.muted })
-                .child(icon(if bad { "alert" } else { "check-circle" }, 14., if bad { t.danger } else { t.good }))
+                .child(icon(if bad { "alert" } else { "check-circle" }, 14., if bad { t.danger } else { t.muted }))
                 .child(div().min_w_0().truncate().child(text))
                 .tooltip(move |_, cx| cx.new(|_| Note(full.clone())).into()),
         )
@@ -873,8 +875,8 @@ impl VouyApp {
                     .cursor_pointer()
                     .hover(|s| s.bg(t.hover))
                     .text_size(px(12.))
-                    .text_color(t.info)
-                    .child(icon("unfold", 14., t.info))
+                    .text_color(t.muted)
+                    .child(icon("unfold", 14., t.soft))
                     .child(crate::tf!("{n} unchanged lines", n = n))
                     .tooltip(tip(tr("Click for more lines, Shift click for all")))
                     .on_click(open)
@@ -902,9 +904,10 @@ impl VouyApp {
             Node::Folder { depth, open, .. } | Node::Group { depth, open, .. } => (*depth, *open),
             Node::File { depth, file } => (*depth, r.repo.files.get(*file).is_some_and(|f| r.open.contains(&f.path))),
         };
-        let (click, check) = (node.clone(), node.clone());
+        let click = node.clone();
         let undo = files.clone();
-        let mut row = div()
+        let _ = (all, some);
+        let row = div()
             .id(("rv-node", i))
             .group(group.clone())
             .h(px(32.))
@@ -918,14 +921,6 @@ impl VouyApp {
             .when(r.at == Some(i), |d| d.bg(t.selected))
             .hover(|s| s.bg(t.hover))
             .child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.muted));
-        if r.repo.git {
-            row = row.child(
-                div().id(("rv-in", i)).size(px(22.)).flex().flex_none().items_center().justify_center().child(tick(all, some, &t)).tooltip(tip(tr(if all { "Leave out of the commit" } else { "Add to the commit" }))).on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.review_include(&check, cx);
-                })),
-            );
-        }
         let act = |row: gpui::Stateful<gpui::Div>, view: Option<String>, cx: &mut Context<Self>| {
             row.child(
                 div()

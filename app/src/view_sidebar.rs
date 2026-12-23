@@ -348,25 +348,26 @@ impl VouyApp {
                 }))
                 .tooltip(move |_, cx| cx.new(|_| ThreadTitleTooltip(title.clone())).into())
                 .when(is_pinned, |d| d.child(icon("pin", 11.5, if sel { t.soft } else { t.faint })))
-                .children(crate::worktrees::at(&th.workspace).map(|w| icon("branch", 12., if w.merged { t.good } else if sel { t.soft } else { t.faint }).flex_none()))
+                .children(crate::worktrees::at(&th.workspace).map(|w| icon("branch", 12., if w.merged || sel { t.soft } else { t.faint }).flex_none()))
                 .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(if sel { t.text } else { t.muted }).child(th.title.clone()))
                 .when(n > 0, |d| {
                     let id = th.id.clone();
                     d.child(
                         div()
                             .id(SharedString::from(format!("ts-{}", th.id)))
-                            .h(px(20.))
-                            .px(px(3.))
+                            .h(px(19.))
+                            .px(px(6.))
                             .flex()
                             .flex_none()
                             .items_center()
-                            .gap(px(3.))
-                            .rounded(px(6.))
-                            .hover(|s| s.bg(t.hover).text_color(t.text))
-                            .text_size(px(11.5))
-                            .text_color(t.faint)
+                            .gap(px(2.))
+                            .rounded_full()
+                            .bg(t.hover)
+                            .hover(|s| s.bg(t.selected).text_color(t.text))
+                            .text_size(px(11.))
+                            .text_color(t.muted)
                             .child(n.to_string())
-                            .child(icon(if subs_open { "chevron-down" } else { "chevron-right" }, 10., t.faint))
+                            .child(icon(if subs_open { "chevron-down" } else { "chevron-right" }, 9.5, t.muted))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 if !this.collapsed_subthreads.remove(&id) {
@@ -376,17 +377,17 @@ impl VouyApp {
                             })),
                     )
                 })
-                // The time and the buttons share one place, so nothing moves on hover.
+                // The time sits tight next to the badge; hover actions float over the right edge.
                 .child(
                     div()
                         .relative()
-                        .w(px(46.))
+                        .min_w(px(24.))
                         .h(px(22.))
                         .flex_none()
                         .child(
                             div()
-                                .size_full()
-                                .pr(px(4.))
+                                .h_full()
+                                .pr(px(2.))
                                 .flex()
                                 .items_center()
                                 .justify_end()

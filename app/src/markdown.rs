@@ -314,7 +314,7 @@ impl<'a> Builder<'a> {
                 let mark = match marker {
                     Marker::Dot => mark.pl(px(6.)).child(div().size(px(5.)).rounded_full().bg(t.faint)),
                     Marker::Number(n) => mark.text_size(px(self.size)).text_color(t.muted).child(n),
-                    Marker::Done(done) => mark.child(crate::ui::icon(if done { "check-circle" } else { "circle" }, 15., if done { t.good } else { t.faint })),
+                    Marker::Done(done) => mark.child(crate::ui::icon(if done { "check-circle" } else { "circle" }, 15., if done { t.soft } else { t.faint })),
                 };
                 div().flex().gap(px(6.)).child(mark).child(div().flex_1().min_w_0().flex().flex_col().gap(px(6.)).children(children)).into_any_element()
             }
@@ -435,7 +435,7 @@ fn render_inner(src: &str, t: &Theme, size: f32, media_root: Option<&std::path::
                     b.flush();
                     let c = match kind {
                         Some(BlockQuoteKind::Note) => Container::Callout { label: "Note", color: t.link },
-                        Some(BlockQuoteKind::Tip) => Container::Callout { label: "Tip", color: t.good },
+                        Some(BlockQuoteKind::Tip) => Container::Callout { label: "Tip", color: t.soft },
                         Some(BlockQuoteKind::Important) => Container::Callout { label: "Important", color: gpui::hsla(0.75, 0.6, 0.65, 1.) },
                         Some(BlockQuoteKind::Warning) => Container::Callout { label: "Warning", color: gpui::hsla(0.11, 0.85, 0.55, 1.) },
                         Some(BlockQuoteKind::Caution) => Container::Callout { label: "Caution", color: t.danger },
@@ -817,27 +817,47 @@ fn link_chip(url: &str, label: Option<&str>, t: &Theme) -> AnyElement {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     url.hash(&mut h);
+    let _ = blue;
     div()
         .flex()
         .child(
             div()
                 .id(SharedString::from(format!("chip-{}", h.finish())))
-                .max_w(px(460.))
-                .h(px(30.))
-                .px(px(10.))
+                .max_w(px(360.))
+                .p(px(6.))
+                .pr(px(12.))
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .rounded(px(9.))
-                .bg(blue.opacity(0.08))
+                .gap(px(10.))
+                .rounded(px(16.))
+                .bg(t.hover)
                 .cursor_pointer()
-                .hover(|s| s.bg(blue.opacity(0.15)))
-                .child(match favicon(host) {
-                    Some(p) => gpui::img(p).size(px(14.)).flex_none().rounded(px(3.)).into_any_element(),
-                    None => crate::ui::icon("globe", 13., blue).into_any_element(),
-                })
-                .child(div().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(blue).child(primary))
-                .when(!detail.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.muted).child(detail)))
+                .hover(|s| s.bg(t.selected))
+                .child(
+                    div()
+                        .size(px(34.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(10.))
+                        .bg(t.canvas)
+                        .overflow_hidden()
+                        .child(match favicon(host) {
+                            Some(p) => gpui::img(p).size(px(20.)).flex_none().rounded(px(6.)).into_any_element(),
+                            None => crate::ui::icon("globe", 16., t.soft).into_any_element(),
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().min_w_0().truncate().text_size(px(13.)).line_height(px(17.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(primary))
+                        .when(!detail.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(px(11.5)).line_height(px(15.)).text_color(t.muted).child(detail))),
+                )
+                .child(crate::ui::icon("external", 13., t.faint))
                 .on_click(move |_, _, cx| open_link(open.clone(), cx)),
         )
         .into_any_element()

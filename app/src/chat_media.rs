@@ -130,37 +130,36 @@ impl RenderOnce for MediaCard {
         let inline_video = cfg!(all(target_os = "linux", not(vouy_preview)));
         let current_key = key.clone();
 
-        let container = div()
-            .id(key)
-            .w_full()
-            .max_w(px(520.))
-            .rounded(px(12.))
-            .overflow_hidden()
-            .bg(theme.code_bg);
+        let fit = |ar: f32| -> (f32, f32) {
+            let ar = ar.clamp(0.42, 2.6);
+            let (max_w, max_h) = (500.0_f32, 360.0_f32);
+            if ar >= max_w / max_h {
+                (max_w, (max_w / ar).max(120.))
+            } else {
+                ((max_h * ar).max(120.), max_h)
+            }
+        };
 
         if let Some(path) = local_image {
-            return container.child(
-                div()
-                    .w_full()
-                    .max_h(px(360.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(gpui::img(path).max_w(px(520.)).max_h(px(360.)).object_fit(gpui::ObjectFit::Contain)),
-            );
+            let (w, h) = fit(crate::media_viewer::aspect(&path));
+            return div()
+                .id(key)
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(16.))
+                .overflow_hidden()
+                .child(gpui::img(path).size_full().object_fit(gpui::ObjectFit::Cover));
         }
 
         if let Some(frame) = frame {
+            let sz = frame.size(0);
+            let ar = if sz.height.0 > 0 { sz.width.0 as f32 / sz.height.0 as f32 } else { 16. / 9. };
+            let (w, h) = fit(ar);
             let viewport = div()
                 .id("media-viewport")
-                .w_full()
-                .when(kind == Kind::Video, |d| d.aspect_ratio(640. / 360.))
-                .when(kind == Kind::Image, |d| d.max_h(px(360.)).flex().items_center().justify_center())
-                .child(
-                    gpui::img(frame)
-                        .when(kind == Kind::Video, |i| i.size_full().object_fit(gpui::ObjectFit::Fill))
-                        .when(kind == Kind::Image, |i| i.max_w(px(520.)).max_h(px(360.)).object_fit(gpui::ObjectFit::Contain)),
-                );
+                .w(px(w))
+                .h(px(h))
+                .child(gpui::img(frame).size_full().object_fit(gpui::ObjectFit::Cover));
             #[cfg(all(target_os = "linux", not(vouy_preview)))]
             let viewport = if let Some(id) = current.video_id {
                 let bounds = std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::<gpui::Pixels>::default()));
@@ -174,8 +173,16 @@ impl RenderOnce for MediaCard {
                         if x.is_finite() && y.is_finite() { crate::preview::send_click(id, x * 640., y * 360.); }
                     })
             } else { viewport };
-            return container.child(viewport);
+            return div().id(key).w(px(w)).h(px(h)).rounded(px(16.)).overflow_hidden().child(viewport);
         }
+
+        let container = div()
+            .id(key)
+            .w_full()
+            .max_w(px(500.))
+            .rounded(px(16.))
+            .overflow_hidden()
+            .bg(theme.code_bg);
 
         if kind == Kind::Video {
             let loader = state.clone();

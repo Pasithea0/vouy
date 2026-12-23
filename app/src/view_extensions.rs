@@ -1529,7 +1529,7 @@ impl VouyApp {
                     .items_center()
                     .justify_between()
                     .child(div().text_size(px(14.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text).child(tr(if running { "Telegram Bot" } else { "Telegram Bot Setup" })))
-                    .child(div().text_size(px(12.5)).text_color(if running { t.good } else { t.muted }).child(tr(if running { "Running" } else { "Stopped" }))),
+                    .child(div().text_size(px(12.5)).text_color(if running { t.soft } else { t.muted }).child(tr(if running { "Running" } else { "Stopped" }))),
             )
             .child(div().text_size(px(12.5)).text_color(t.muted).child(tr("Create a bot with @BotFather, then enter your token and numeric Telegram user ID (from @userinfobot).")))
             .child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.)).text_color(t.muted).child(tr("Bot token"))).child(field(&self.ext.tg_token, cx)))
@@ -1560,7 +1560,7 @@ impl VouyApp {
                     }))),
             )
             .children(self.ext.tg_status.as_ref().map(|(ok, msg)| {
-                div().text_size(px(12.)).text_color(if *ok { t.good } else { t.danger }).child(msg.clone())
+                div().text_size(px(12.)).text_color(if *ok { t.soft } else { t.danger }).child(msg.clone())
             }))
             .child(
                 div()
@@ -1590,7 +1590,7 @@ impl VouyApp {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(div().text_size(px(12.5)).text_color(t.good).child(tr("Running")))
+                    .child(div().text_size(px(12.5)).text_color(t.soft).child(tr("Running")))
                     .child(
                         self.ext_text_button("telegram-setup", tr(if self.ext.tg_open { "Hide" } else { "Manage" }), false, cx)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1642,7 +1642,7 @@ impl VouyApp {
                     div().text_size(px(12.5)).text_color(t.muted).child(tr("Connecting")).into_any_element()
                 } else if let Some(srv) = server {
                     if server_is_connected(srv) {
-                        div().text_size(px(12.5)).text_color(t.good).child(tr("Connected")).into_any_element()
+                        div().text_size(px(12.5)).text_color(t.soft).child(tr("Connected")).into_any_element()
                     } else {
                         detail = Some(tr("Sign in required"));
                         let s2 = sl.clone();
@@ -1820,7 +1820,7 @@ impl VouyApp {
         };
         let card_item = item.clone();
         let card_action: AnyElement = if installed {
-            div().text_size(px(12.)).text_color(t.good).child(tr("Installed")).into_any_element()
+            div().text_size(px(12.)).text_color(t.muted).child(tr("Installed")).into_any_element()
         } else if installing {
             div().text_size(px(12.)).text_color(t.muted).child(tr("Installing...")).into_any_element()
         } else {
@@ -1885,7 +1885,7 @@ impl VouyApp {
                                                 d.child(div().flex_none().px(px(6.)).py(px(1.)).rounded_full().bg(t.field).text_size(px(10.5)).text_color(t.soft).child(tr("Featured")))
                                             })
                                             .when(installed, |d| {
-                                                d.child(div().flex_none().px(px(6.)).py(px(1.)).rounded_full().bg(t.field).text_size(px(10.5)).text_color(t.good).child(tr("Installed")))
+                                                d.child(div().flex_none().px(px(6.)).py(px(1.)).rounded_full().bg(t.field).text_size(px(10.5)).text_color(t.muted).child(tr("Installed")))
                                             }),
                                     )
                                     .child(div().text_size(px(12.)).text_color(t.muted).truncate().child(meta)),

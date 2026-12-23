@@ -15,8 +15,8 @@ public func vouyWindowGlass(_ view: UnsafeMutableRawPointer?, _ on: Int32, _ dar
         return
     }
     let back = old ?? NSVisualEffectView(frame: content.bounds)
-    // The light sidebar material is close to a flat grey. The menu one keeps the color behind it.
-    back.material = dark != 0 ? .sidebar : .menu
+    // More translucent behind-window glass so desktop color breathes through cleanly.
+    back.material = dark != 0 ? .hudWindow : .popover
     back.blendingMode = .behindWindow
     // Stays the same when another app is in front, so the window never flashes.
     back.state = .active
