@@ -579,7 +579,7 @@ test('a price label is a list price, or a measured rate, or nothing at all', () 
     '$0.30/Mtok in · $1.20/Mtok out',
   )
   assert.equal(priceLabel({ list: { free: true } }), 'free')
-  assert.equal(priceLabel({ measuredPerMtok: 0.0165 }), '≈$0.02/Mtok measured')
+  assert.equal(priceLabel({ measuredPerMtok: 0.0165 }), '≈$0.02/Mtok blended')
   // A list price is Hermes's own number, so our arithmetic never replaces or outranks it.
   assert.equal(priceLabel({ list: { free: false, input: '$0.30' }, measuredPerMtok: 9 }), '$0.30/Mtok in')
   assert.equal(priceLabel({ measuredPerMtok: null }), '')

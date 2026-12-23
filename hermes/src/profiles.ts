@@ -353,7 +353,7 @@ export function priceLabel(facts: PriceFacts = {}): string {
   if (list?.cache) parts.push(`${list.cache}/Mtok cached`)
   if (parts.length) return parts.join(' · ')
   if (typeof measuredPerMtok === 'number' && Number.isFinite(measuredPerMtok) && measuredPerMtok > 0) {
-    return `≈${usd(measuredPerMtok)}/Mtok measured`
+    return `≈${usd(measuredPerMtok)}/Mtok blended`
   }
   return ''
 }

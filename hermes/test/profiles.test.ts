@@ -449,7 +449,7 @@ test('the price and vision labels say what is known and never guess the rest', (
   assert.equal(priceLabel({ list: { free: false, input: '$1.00' } }), '$1.00/Mtok in')
   assert.equal(priceLabel({ list: { free: true } }), 'free')
   // A rate we measured is said to be measured; it is never dressed up as a provider's price.
-  assert.equal(priceLabel({ measuredPerMtok: 0.0165 }), '\u2248$0.02/Mtok measured')
+  assert.equal(priceLabel({ measuredPerMtok: 0.0165 }), '\u2248$0.02/Mtok blended')
   // No list price and no measurement: nothing about money, and never the word unknown.
   assert.equal(priceLabel({}), '')
   assert.equal(priceLabel(undefined), '')

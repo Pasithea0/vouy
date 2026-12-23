@@ -1004,7 +1004,7 @@ async function commandUsage(args: Args, io: Io): Promise<number> {
       const priced = models.some((row) => priceLabel({ measuredPerMtok: effectivePricePerMtok(row) }) !== '')
       io.out(
         priced
-          ? '\n≈ marks a rate measured from this spend, not a price from the provider.\n'
+          ? '\n≈ is this spend divided by every token it moved, cached reads included — not a provider price.\n'
           : '\nHermes reports no cost for these tokens, so no rate is shown.\n',
       )
     }
