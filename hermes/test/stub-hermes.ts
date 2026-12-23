@@ -4,16 +4,27 @@
 import type {
   Agent,
   Approval,
+  AttachmentResult,
+  ByteAttachment,
   Chat,
+  ChatPage,
+  ChatQuery,
+  Command,
   ConnState,
   ConnectionInfo,
+  FileAttachment,
   HermesApi,
   HermesEvent,
+  Inbox,
+  PdfAttachment,
+  SessionOperation,
+  SessionSearchRow,
   Unsubscribe
 } from '../src/types.ts'
 
 type SubmitInput = { sessionId: string; profile?: string; text: string; attachments?: Record<string, unknown>[] }
 type AnswerInput = { sessionId: string; requestId: string; choice: string; profile?: string }
+type AttachCall = { kind: 'image' | 'file' | 'pdf' | 'media'; sessionId: string; input: Record<string, unknown> }
 
 export class StubHermes implements HermesApi {
   readonly connection: ConnectionInfo = {
@@ -29,6 +40,26 @@ export class StubHermes implements HermesApi {
   readonly answers: AnswerInput[] = []
   readonly rpcCalls: { method: string; params?: Record<string, unknown> }[] = []
   readonly historyCalls: string[] = []
+  /** Every staging call, in order: this is how a test proves bytes were handed over before submit. */
+  readonly attaches: AttachCall[] = []
+  /** Per-session command catalogues the composer is offered. */
+  readonly commandsCalls: { profile?: string; sessionId?: string }[] = []
+  /** What `dispatchCommand` was asked to run, in order. */
+  readonly dispatched: { sessionId: string; text: string; profile?: string }[] = []
+  readonly breakdownCalls: string[] = []
+  readonly infoCalls: string[] = []
+
+  /** Answers `commands()`; empty means the composer offers nothing. */
+  commandList: Command[] = []
+  /** Answers `dispatchCommand`. A `send` type makes the command a turn instead of an answer. */
+  commandAnswer: Record<string, unknown> = { type: 'exec', output: 'ran' }
+  /** Answers `sessionInfo`; the title here is what `session/list` and `session.info` report. */
+  sessionInfoValue: Record<string, unknown> = {}
+  breakdown: Record<string, unknown> = {}
+  /** When set, the next attach call fails with this message. */
+  attachFailure: string | undefined
+  /** When set, `submit` refuses `attachments` outright, as a gateway that predates them does. */
+  refuseAttachments = false
 
   readonly agentsList: Agent[] = [
     { name: 'default', isDefault: true, model: 'stub-model', provider: 'stub' },
@@ -98,6 +129,10 @@ export class StubHermes implements HermesApi {
 
   async submit(input: SubmitInput): Promise<{ status?: string }> {
     this.submits.push({ ...input })
+    if (input.attachments?.length && this.refuseAttachments) {
+      // What a gateway that has never heard of explicit attachments answers.
+      throw Object.assign(new Error('invalid_params'), { code: 4001, detail: 'invalid_params' })
+    }
     const steered = this.running.has(input.sessionId)
     // A prompt while the session is busy is steering; Hermes reports it as such.
     if (!steered) this.running.add(input.sessionId)
@@ -134,7 +169,101 @@ export class StubHermes implements HermesApi {
     this.rpcCalls.push({ method, params })
     if (method === 'model.options') return this.catalog
     if (method === 'config.set') return { key: params?.key, value: params?.value }
+    if (method === 'clarify.respond') return { answered: true }
     return {}
+  }
+
+  async sessionInfo(sessionId: string): Promise<Record<string, unknown>> {
+    this.infoCalls.push(sessionId)
+    const chat = this.chatsById.get(sessionId)
+    return { session_id: sessionId, title: chat?.title, ...this.sessionInfoValue }
+  }
+
+  async stats(_sessionId: string): Promise<Record<string, unknown>> {
+    return {}
+  }
+
+  async contextBreakdown(sessionId: string, _profile?: string): Promise<Record<string, unknown>> {
+    this.breakdownCalls.push(sessionId)
+    return this.breakdown
+  }
+
+  async spend(_days: number, _profile?: string): Promise<Record<string, unknown>> {
+    return {}
+  }
+
+  async searchSessions(_q: string, _options?: { profile?: string; limit?: number }): Promise<SessionSearchRow[]> {
+    return []
+  }
+
+  async chatPage(_query?: ChatQuery): Promise<ChatPage> {
+    return { chats: await this.chats(), scope: 'stored' }
+  }
+
+  async mutateSession(
+    sessionId: string,
+    operation: SessionOperation,
+    _payload?: Record<string, unknown>,
+    _options?: { profile?: string; expectedRevision?: number; expectedGeneration?: number }
+  ): Promise<Record<string, unknown>> {
+    return { session_id: sessionId, operation }
+  }
+
+  async inbox(_options?: { profile?: string; limit?: number }): Promise<Inbox> {
+    return { items: [], unreadCount: 0 }
+  }
+
+  async inboxRead(ids: string[], _profile?: string): Promise<{ read: number }> {
+    return { read: ids.length }
+  }
+
+  async commands(options: { profile?: string; sessionId?: string } = {}): Promise<Command[]> {
+    this.commandsCalls.push({ ...options })
+    return this.commandList.map(command => ({ ...command }))
+  }
+
+  async dispatchCommand(sessionId: string, text: string, profile?: string): Promise<Record<string, unknown>> {
+    this.dispatched.push({ sessionId, text, ...(profile ? { profile } : {}) })
+    return { ...this.commandAnswer }
+  }
+
+  async eventsSince(_sessionId: string, _lastSeen?: number): Promise<Record<string, unknown>> {
+    return { events: [] }
+  }
+
+  async readDataUrl(path: string): Promise<string> {
+    return `data:text/plain;base64,${Buffer.from(path).toString('base64')}`
+  }
+
+  async exportSession(sessionId: string, _format?: string): Promise<Record<string, unknown>> {
+    return { session_id: sessionId, body: '' }
+  }
+
+  async attachImage(sessionId: string, input: ByteAttachment, _profile?: string): Promise<AttachmentResult> {
+    return this.stage('image', sessionId, input as Record<string, unknown>)
+  }
+
+  async attachFile(sessionId: string, input: FileAttachment, _profile?: string): Promise<AttachmentResult> {
+    return this.stage('file', sessionId, input as Record<string, unknown>)
+  }
+
+  async attachPdf(sessionId: string, input: PdfAttachment, _profile?: string): Promise<AttachmentResult> {
+    return this.stage('pdf', sessionId, input as Record<string, unknown>)
+  }
+
+  async attachMedia(sessionId: string, input: ByteAttachment, _profile?: string): Promise<AttachmentResult> {
+    return this.stage('media', sessionId, input as Record<string, unknown>)
+  }
+
+  private stage(kind: AttachCall['kind'], sessionId: string, input: Record<string, unknown>): AttachmentResult {
+    this.attaches.push({ kind, sessionId, input })
+    if (this.attachFailure) {
+      const reason = this.attachFailure
+      this.attachFailure = undefined
+      throw new Error(reason)
+    }
+    const name = typeof input.filename === 'string' ? input.filename : typeof input.name === 'string' ? input.name : 'file'
+    return { attached: true, path: `/stub/attachments/${this.attaches.length}-${name}`, name }
   }
 
   async rest(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<unknown> {

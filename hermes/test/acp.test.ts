@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { PassThrough } from 'node:stream'
 import { AcpServer } from '../src/acp.ts'
+import { noteRestart, restartInFlight, restartSettled } from '../src/messaging.ts'
 import { StubHermes } from './stub-hermes.ts'
 
 type Frame = Record<string, any>
@@ -244,7 +245,7 @@ test('a full prompt turn maps message, thinking, tool and plan events', async ()
     h.api.emit('message.start', { session_id: session })
     h.api.emit('message.delta', { session_id: session, text: 'Hello ' })
     h.api.emit('thinking.delta', { text: 'considering' })
-    h.api.emit('tool.start', { session_id: session, tool_id: 't1', name: 'edit_file', args: { path: 'src/a.ts' }, preview: 'Edit src/a.ts' })
+    h.api.emit('tool.start', { session_id: session, tool_id: 't1', name: 'edit_file', args: { path: 'src/a.ts' }, context: 'Edit src/a.ts' })
     h.api.emit('tool.complete', {
       session_id: session,
       tool_id: 't1',
@@ -277,6 +278,8 @@ test('a full prompt turn maps message, thinking, tool and plan events', async ()
     assert.equal(call.params.update.sessionUpdate, 'tool_call')
     assert.equal(call.params.update.toolCallId, 't1')
     assert.equal(call.params.update.kind, 'edit')
+    // The title is the gateway's own preview (`context`), not the raw path.
+    assert.equal(call.params.update.title, 'Edit src/a.ts')
     assert.equal(call.params.update.status, 'in_progress')
     assert.deepEqual(call.params.update.locations, [{ path: 'src/a.ts' }])
 
@@ -580,9 +583,13 @@ test('prompt content blocks become Hermes text and attachments', async () => {
       }
     })
     await waitFor('the prompt to reach Hermes', () => h.api.submits.length === 1)
+    // The image is staged first and named by the path Hermes stored it at: the inline block shape
+    // is what `prompt.submit` refuses, so nothing of it may appear on the wire.
+    assert.deepEqual(h.api.attaches.map(call => call.kind), ['image'])
+    assert.equal(h.api.attaches[0].input.dataBase64, 'aGVsbG8=')
     const submitted = h.api.submits[0]
     assert.equal(submitted.text, 'look at this\nfile:///work/notes.md\nAttached file: data.csv')
-    assert.deepEqual(submitted.attachments, [{ type: 'image', mimeType: 'image/png', data: 'aGVsbG8=' }])
+    assert.deepEqual(submitted.attachments, [{ path: '/stub/attachments/1-pasted-1.png', mime: 'image/png' }])
 
     h.api.emit('message.complete', { session_id: session, status: 'complete' })
     const { reply } = await h.untilReply(promptId)
@@ -668,6 +675,385 @@ test('a lost connection resolves an open turn instead of leaving it dangling', a
     const { reply } = await h.untilReply(promptId)
     assert.equal(reply.result.stopReason, 'cancelled')
   } finally {
+    h.close()
+  }
+})
+
+// ── attachments ───────────────────────────────────────────────────────────────────────────────
+
+test('a prompt with a PDF and a binary resource stages both before it submits', async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    const promptId = 'p1'
+    h.send({
+      jsonrpc: '2.0',
+      id: promptId,
+      method: 'session/prompt',
+      params: {
+        sessionId: session,
+        prompt: [
+          { type: 'text', text: 'read these' },
+          { type: 'resource', resource: { uri: 'file:///work/paper.pdf', mimeType: 'application/pdf', blob: 'JVBERi0=' } },
+          { type: 'resource', resource: { uri: 'file:///work/blob.bin', mimeType: 'application/octet-stream', blob: 'AAEC' } }
+        ]
+      }
+    })
+    await waitFor('the prompt to reach Hermes', () => h.api.submits.length === 1)
+    assert.deepEqual(h.api.attaches.map(call => call.kind), ['pdf', 'file'])
+    // The text carries no bytes: the staged paths do.
+    const submitted = h.api.submits[0]
+    assert.equal(submitted.text, 'read these\nfile:///work/paper.pdf\nfile:///work/blob.bin')
+    assert.deepEqual(
+      submitted.attachments?.map(entry => entry.path),
+      ['/stub/attachments/1-pasted-1.pdf', '/stub/attachments/2-blob.bin']
+    )
+
+    h.api.emit('message.complete', { session_id: session, status: 'complete' })
+    const { reply } = await h.untilReply(promptId)
+    assert.equal(reply.result.stopReason, 'end_turn')
+  } finally {
+    h.close()
+  }
+})
+
+test('an attachment Hermes refuses fails the turn with a notice and no submit', async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    h.api.attachFailure = 'disk full'
+    const promptId = 'p1'
+    h.send({
+      jsonrpc: '2.0',
+      id: promptId,
+      method: 'session/prompt',
+      params: { sessionId: session, prompt: [{ type: 'text', text: 'see' }, { type: 'image', mimeType: 'image/png', data: 'aGVsbG8=' }] }
+    })
+
+    const notice = await h.next()
+    assert.equal(notice.params.update.sessionUpdate, 'notice')
+    assert.equal(notice.params.update.severity, 'error')
+    assert.equal(notice.params.update.title, 'Could not attach that file')
+    assert.match(notice.params.update.detail, /disk full/)
+
+    const { reply } = await h.untilReply(promptId)
+    assert.equal(reply.result?.stopReason, 'refusal')
+    // Nothing went to the model, and the turn is not left open.
+    assert.equal(h.api.submits.length, 0)
+    assert.equal(h.idle(), true)
+  } finally {
+    h.close()
+  }
+})
+
+test('a gateway that does not know the attachments key still gets the text', async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    h.api.refuseAttachments = true
+    const promptId = 'p1'
+    h.send({
+      jsonrpc: '2.0',
+      id: promptId,
+      method: 'session/prompt',
+      params: { sessionId: session, prompt: [{ type: 'text', text: 'look' }, { type: 'image', mimeType: 'image/png', data: 'aGVsbG8=' }] }
+    })
+    await waitFor('the text to reach Hermes', () => h.api.submits.length === 2)
+
+    // The bytes went through the staging call, so the retry only drops the key it refused.
+    assert.equal(h.api.attaches.length, 1)
+    assert.equal(h.api.submits[0].attachments?.length, 1)
+    assert.equal(h.api.submits[1].attachments, undefined)
+    assert.equal(h.api.submits[1].text, 'look')
+
+    h.api.emit('message.complete', { session_id: session, status: 'complete' })
+    const { reply } = await h.untilReply(promptId)
+    assert.equal(reply.result.stopReason, 'end_turn')
+  } finally {
+    h.close()
+  }
+})
+
+// ── questions ─────────────────────────────────────────────────────────────────────────────────
+
+test('a clarify question becomes a permission card and the parked frame gets the answer', async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    const promptId = 'p1'
+    h.send({ jsonrpc: '2.0', id: promptId, method: 'session/prompt', params: { sessionId: session, prompt: [{ type: 'text', text: 'deploy' }] } })
+    await waitFor('the prompt to reach Hermes', () => h.api.submits.length === 1)
+
+    h.api.emit('clarify.request', {
+      session_id: session,
+      prompt_id: 'prompt-77',
+      execution_generation: 4,
+      question: 'Which colour?',
+      choices: ['Red', 'Blue']
+    })
+
+    const ask = await h.next()
+    assert.equal(ask.method, 'session/request_permission')
+    assert.equal(ask.params.sessionId, session)
+    // The GUI draws a question card, not an approval, from this flag.
+    assert.equal(ask.params.toolCall._meta.vouy.question, true)
+    assert.equal(ask.params.toolCall.title, 'Which colour?')
+    assert.deepEqual(
+      (ask.params.options as Frame[]).map(option => [option.optionId, option.name]),
+      [
+        ['q0', 'Red'],
+        ['q1', 'Blue']
+      ]
+    )
+
+    h.send({ jsonrpc: '2.0', id: ask.id, result: { outcome: { outcome: 'selected', optionId: 'q1' } } })
+    await waitFor('the answer', () => h.api.rpcCalls.some(call => call.method === 'clarify.respond'))
+    const answered = h.api.rpcCalls.find(call => call.method === 'clarify.respond')!
+    assert.deepEqual(answered.params, {
+      session_id: session,
+      prompt_id: 'prompt-77',
+      execution_generation: 4,
+      answer: 'Blue'
+    })
+
+    // A dismissed card answers nothing, which Hermes reads as the question being skipped.
+    h.api.emit('clarify.request', { session_id: session, prompt_id: 'prompt-78', question: 'Which one?', choices: ['A'] })
+    const second = await h.next()
+    h.send({ jsonrpc: '2.0', id: second.id, result: { outcome: { outcome: 'cancelled' } } })
+    await waitFor('the skipped answer', () => h.api.rpcCalls.filter(call => call.method === 'clarify.respond').length === 2)
+    const skipped = h.api.rpcCalls.filter(call => call.method === 'clarify.respond')[1]
+    assert.equal(skipped.params?.answer, '')
+
+    h.api.emit('message.complete', { session_id: session, status: 'complete' })
+    await h.untilReply(promptId)
+  } finally {
+    h.close()
+  }
+})
+
+test('a question answered as free text sends the text, not the option id', async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    h.api.emit('clarify.request', { session_id: session, prompt_id: 'prompt-90', question: 'Name it', choices: ['keep'] })
+    const ask = await h.next()
+    h.send({ jsonrpc: '2.0', id: ask.id, result: { outcome: { outcome: 'selected', optionId: '__text__:my own answer' } } })
+    await waitFor('the answer', () => h.api.rpcCalls.some(call => call.method === 'clarify.respond'))
+    assert.equal(h.api.rpcCalls.find(call => call.method === 'clarify.respond')!.params?.answer, 'my own answer')
+  } finally {
+    h.close()
+  }
+})
+
+// ── commands and titles ───────────────────────────────────────────────────────────────────────
+
+test('the command catalogue is announced once the session exists', async () => {
+  const h = new Harness()
+  try {
+    h.api.commandList = [
+      { name: '/title', description: 'Set a title for the current session', hint: '[name]' },
+      { name: '/model', description: 'Switch the model' }
+    ]
+    await h.open()
+    const announced = await h.next()
+    assert.equal(announced.params.update.sessionUpdate, 'available_commands_update')
+    assert.deepEqual(
+      announced.params.update.availableCommands.map((command: Frame) => command.name),
+      ['title', 'model']
+    )
+    assert.deepEqual(announced.params.update.availableCommands[0].input, { hint: '[name]' })
+    assert.equal(h.api.commandsCalls.length, 1)
+  } finally {
+    h.close()
+  }
+})
+
+test('/title renames the session through Hermes instead of prompting the model', async () => {
+  const h = new Harness()
+  try {
+    h.api.commandList = [{ name: '/title', description: 'Set a title for the current session', hint: '[name]' }]
+    const session = await h.open()
+    await h.next() // the catalogue announcement
+    h.api.sessionInfoValue = { title: 'Quarterly numbers' }
+    h.api.commandAnswer = { type: 'exec', output: 'Title set.' }
+
+    const promptId = 'p1'
+    h.send({ jsonrpc: '2.0', id: promptId, method: 'session/prompt', params: { sessionId: session, prompt: [{ type: 'text', text: '/title Quarterly numbers' }] } })
+    await waitFor('the command to run', () => h.api.dispatched.length === 1)
+    assert.equal(h.api.dispatched[0].text, '/title Quarterly numbers')
+    assert.equal(h.api.submits.length, 0)
+
+    const output = await h.next()
+    assert.equal(output.params.update.sessionUpdate, 'agent_message_chunk')
+    assert.equal(output.params.update.content.text, 'Title set.')
+    const { reply, seen } = await h.untilReply(promptId)
+    assert.equal(reply.result.stopReason, 'end_turn')
+
+    // The rename is in the session record, so it is re-read rather than guessed from the output.
+    await waitFor('the info re-read', () => h.api.infoCalls.length === 1)
+    const update =
+      seen.find(frame => frame.params?.update?.sessionUpdate === 'session_info_update') ?? (await h.next())
+    assert.equal(update.params.update.sessionUpdate, 'session_info_update')
+    assert.equal(update.params.update.title, 'Quarterly numbers')
+  } finally {
+    h.close()
+  }
+})
+
+test('an unknown slash command is an ordinary prompt', async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    const promptId = 'p1'
+    h.send({ jsonrpc: '2.0', id: promptId, method: 'session/prompt', params: { sessionId: session, prompt: [{ type: 'text', text: '/nonsense now' }] } })
+    await waitFor('the prompt to reach Hermes', () => h.api.submits.length === 1)
+    assert.equal(h.api.submits[0].text, '/nonsense now')
+    assert.equal(h.api.dispatched.length, 0)
+    h.api.emit('message.complete', { session_id: session, status: 'complete' })
+    await h.untilReply(promptId)
+  } finally {
+    h.close()
+  }
+})
+
+test('session.info drives the title, and a placeholder is not a title', async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    h.api.emit('session.info', { session_id: session, title: 'New chat' })
+    assert.equal(h.idle(), true)
+
+    h.api.emit('session.info', { session_id: session, title: 'Ledger reconciliation' })
+    const update = await h.next()
+    assert.equal(update.params.update.sessionUpdate, 'session_info_update')
+    assert.equal(update.params.update.title, 'Ledger reconciliation')
+
+    // The same title again would only redraw the header.
+    h.api.emit('session.info', { session_id: session, title: 'Ledger reconciliation' })
+    assert.equal(h.idle(), true)
+
+    // A rename that arrives as a session operation carries its title in the payload.
+    h.api.emit('session.updated', { session_id: session, operation: 'rename', payload: { title: 'Ledger, v2' } })
+    const viaOp = await h.next()
+    assert.equal(viaOp.params.update.sessionUpdate, 'session_info_update')
+    assert.equal(viaOp.params.update.title, 'Ledger, v2')
+  } finally {
+    h.close()
+  }
+})
+
+test('the fast chip appears only when Hermes reports a service tier', async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    const before = await h.request('session/set_config_option', { sessionId: session, configId: 'fast', value: 'fast' })
+    assert.equal(before.reply.error.code, -32602)
+
+    h.api.emit('session.info', { session_id: session, service_tier: 'fast' })
+    const update = await h.next()
+    assert.equal(update.params.update.sessionUpdate, 'config_option_update')
+    const fast = (update.params.update.configOptions as Frame[]).find(option => option.id === 'fast')!
+    assert.equal(fast.currentValue, 'fast')
+    assert.deepEqual(
+      (fast.options as Frame[]).map(option => option.value),
+      ['normal', 'fast']
+    )
+
+    // A route with no tier of its own takes the chip away again.
+    h.api.emit('session.info', { session_id: session, service_tier: '' })
+    const gone = await h.next()
+    assert.equal(
+      (gone.params.update.configOptions as Frame[]).some(option => option.id === 'fast'),
+      false
+    )
+  } finally {
+    h.close()
+  }
+})
+
+// ── tool shapes ───────────────────────────────────────────────────────────────────────────────
+
+test('a tool update for a call nobody started opens the row instead of vanishing', async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    h.api.emit('tool.progress', { session_id: session, tool_id: 't-orphan', name: 'bash', message: 'still running' })
+    const opened = await h.next()
+    assert.equal(opened.params.update.sessionUpdate, 'tool_call')
+    assert.equal(opened.params.update.toolCallId, 't-orphan')
+    assert.equal(opened.params.update.status, 'in_progress')
+    assert.equal(opened.params.update.content[0].content.text, 'still running')
+
+    h.api.emit('tool.complete', { session_id: session, tool_id: 't-late', name: 'bash', summary: 'done', is_error: true })
+    const closed = await h.next()
+    assert.equal(closed.params.update.sessionUpdate, 'tool_call')
+    assert.equal(closed.params.update.status, 'failed')
+    assert.equal(closed.params.update.content[0].content.text, 'done')
+  } finally {
+    h.close()
+  }
+})
+
+test('the context meter carries the breakdown once, from a cached read', async () => {
+  const h = new Harness()
+  try {
+    const session = await h.open()
+    h.api.breakdown = { categories: [{ name: 'system', tokens: 900 }], total: 900 }
+    const promptId = 'p1'
+    h.send({ jsonrpc: '2.0', id: promptId, method: 'session/prompt', params: { sessionId: session, prompt: [{ type: 'text', text: 'work' }] } })
+    await waitFor('the prompt to reach Hermes', () => h.api.submits.length === 1)
+
+    h.api.emit('session.usage', { session_id: session, context_used: 1000, context_max: 128000 })
+    const first = await h.next()
+    assert.equal(first.params.update.sessionUpdate, 'usage_update')
+    // The fetch is in flight on the first delta; the meter is never held up waiting for it.
+    await waitFor('the breakdown read', () => h.api.breakdownCalls.length === 1)
+    const second = await h.next()
+    assert.equal(second.params.update.sessionUpdate, 'usage_update')
+    assert.deepEqual(second.params.update._meta.vouy.context, h.api.breakdown)
+
+    // A second delta reuses the cached breakdown rather than fetching again.
+    h.api.emit('session.usage', { session_id: session, context_used: 1100, context_max: 128000 })
+    const third = await h.next()
+    assert.deepEqual(third.params.update._meta.vouy.context, h.api.breakdown)
+    assert.equal(h.api.breakdownCalls.length, 1)
+
+    h.api.emit('message.complete', { session_id: session, status: 'complete' })
+    await h.untilReply(promptId)
+  } finally {
+    h.close()
+  }
+})
+
+// ── restarts ──────────────────────────────────────────────────────────────────────────────────
+
+test('a restart this window asked for is announced as a restart, not a crash', async () => {
+  const h = new Harness()
+  try {
+    restartSettled()
+    const session = await h.open()
+    const promptId = 'p1'
+    h.send({ jsonrpc: '2.0', id: promptId, method: 'session/prompt', params: { sessionId: session, prompt: [{ type: 'text', text: 'work' }] } })
+    await waitFor('the prompt to reach Hermes', () => h.api.submits.length === 1)
+
+    noteRestart()
+    h.api.status('reconnecting')
+    const restarted = await h.next()
+    assert.equal(restarted.params.update.sessionUpdate, 'notice')
+    assert.equal(restarted.params.update.severity, 'info')
+    assert.equal(restarted.params.update.title, 'Restarting Hermes…')
+    const { reply } = await h.untilReply(promptId)
+    assert.equal(reply.result.stopReason, 'cancelled')
+
+    h.api.status('ready')
+    const back = await h.next()
+    assert.equal(back.params.update.severity, 'info')
+    assert.equal(back.params.update.title, 'Hermes is back')
+
+    // Once it is back, the marker is spent: the next drop is an outage and says so.
+    assert.equal(restartInFlight(), false)
+  } finally {
+    restartSettled()
     h.close()
   }
 })

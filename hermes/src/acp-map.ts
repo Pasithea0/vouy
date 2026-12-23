@@ -73,9 +73,14 @@ function subjectOf(args: Record<string, unknown> | undefined): string {
   return ''
 }
 
-function titleOf(name: string, kind: string, args: Record<string, unknown> | undefined, preview?: string): string {
+/**
+ * The title Hermes itself would put on the row. `context` is the gateway's own preview of the call
+ * (`agent.display.build_tool_preview`), which is what a person recognises; the args are the
+ * fallback for a backend that sends none.
+ */
+function titleOf(name: string, kind: string, args: Record<string, unknown> | undefined, context?: string): string {
   const subject = subjectOf(args)
-  if (preview) return preview
+  if (context) return context
   if (!subject) return name
   switch (kind) {
     case 'read':
@@ -246,6 +251,7 @@ export class SessionMapper {
   private messageId: string | null = null
   private textSeen = false
   private readonly kinds = new Map<string, string>()
+  private title: string | null = null
 
   constructor(sessionId: string) {
     this.sessionId = sessionId
@@ -260,6 +266,54 @@ export class SessionMapper {
   private openMessage(): string {
     if (this.messageId === null) this.messageId = `message-${++this.seq}`
     return this.messageId
+  }
+
+  /**
+   * A `session_info_update` for a title the GUI would actually show. Repeats are dropped here so a
+   * `session.info` every turn does not redraw the header, and Hermes's placeholders count as no
+   * title at all.
+   */
+  titleUpdate(value: unknown): AcpUpdate | null {
+    const title = meaningfulTitle(value)
+    if (!title || title === this.title) return null
+    this.title = title
+    return { sessionUpdate: 'session_info_update', title }
+  }
+
+  /**
+   * A `tool_call` for work the client never saw start. Without it the GUI has no row to update and
+   * the call would run invisibly; the title and kind come from whatever the frame does carry.
+   */
+  private openingCall(id: string, p: Record<string, unknown>, content?: Record<string, unknown>[]): AcpUpdate & {
+    status: string
+  } {
+    const name = str(p.name) ?? str(p.tool_name) ?? 'tool'
+    const kind = this.kinds.get(id) ?? toolKind(name)
+    this.kinds.set(id, kind)
+    const args = asRecord(p.args)
+    const update: AcpUpdate & { status: string } = {
+      sessionUpdate: 'tool_call',
+      toolCallId: id,
+      name,
+      title: titleOf(name, kind, args, str(p.context) ?? str(p.message)),
+      kind,
+      status: 'in_progress',
+      rawInput: args ?? {}
+    }
+    if (content?.length) update.content = content
+    const locations = pathsOf(args)
+    if (locations) update.locations = locations
+    return update
+  }
+
+  /**
+   * The reply to a slash command, as one assistant message. A command answers in the transcript the
+   * way a turn would, so the GUI needs no special case for it.
+   */
+  commandOutput(text: string): AcpUpdate[] {
+    if (!text) return []
+    this.textSeen = true
+    return [agentChunk(this.openMessage(), text)]
   }
 
   onEvent(event: HermesEvent): AcpUpdate[] {
@@ -317,7 +371,7 @@ export class SessionMapper {
           sessionUpdate: 'tool_call',
           toolCallId: id,
           name,
-          title: titleOf(name, kind, args, str(p.preview)),
+          title: titleOf(name, kind, args, str(p.context)),
           kind,
           status: 'in_progress',
           rawInput: args ?? {}
@@ -331,27 +385,31 @@ export class SessionMapper {
         if (!id) return []
         const message = str(p.message)
         if (!message) return []
-        return [
-          {
-            sessionUpdate: 'tool_call_update',
-            toolCallId: id,
-            status: 'in_progress',
-            content: [{ type: 'content', content: textBlock(message) }]
-          }
-        ]
+        const content = [{ type: 'content', content: textBlock(message) }]
+        // A row nobody started (a resumed turn, a lost frame) has to be created: an update the GUI
+        // cannot find is dropped, and the work would run invisibly.
+        if (!this.kinds.has(id)) return [this.openingCall(id, p, content)]
+        return [{ sessionUpdate: 'tool_call_update', toolCallId: id, status: 'in_progress', content }]
       }
       case 'tool.complete': {
         const id = str(p.tool_id) ?? `tool-${++this.seq}`
         const name = str(p.name) ?? 'tool'
+        const known = this.kinds.has(id)
         const kind = this.kinds.get(id) ?? toolKind(name)
         const args = asRecord(p.args)
         const summary = str(p.summary)
-        const status = failedResult(p.result, summary) ? 'failed' : 'completed'
+        // `is_error` is the gateway's own verdict; the result body is the fallback for older routes.
+        const status = p.is_error === true || failedResult(p.result, summary) ? 'failed' : 'completed'
         const content: Record<string, unknown>[] = []
         const text = str(p.result_text) ?? summary ?? (typeof p.result === 'string' ? p.result : undefined)
         if (text) content.push({ type: 'content', content: textBlock(text) })
         for (const diff of diffsFor(name, kind, args, str(p.inline_diff))) {
           content.push({ type: 'diff', path: diff.path, oldText: diff.old, newText: diff.new })
+        }
+        if (!known) {
+          const opening = this.openingCall(id, p, content)
+          opening.status = status
+          return [opening]
         }
         const update: AcpUpdate = { sessionUpdate: 'tool_call_update', toolCallId: id, status }
         if (content.length) update.content = content
@@ -363,9 +421,13 @@ export class SessionMapper {
         const plan = planUpdate(p.todos)
         return plan ? [plan] : []
       }
-      case 'session.title': {
-        const title = str(p.title)
-        return title ? [{ sessionUpdate: 'session_info_update', title }] : []
+      case 'session.title':
+      case 'session.info':
+      case 'session.updated': {
+        // `session.info` is what a live gateway sends (with the whole status record); `session.title`
+        // is the narrow shape older ones use, and `session.updated` nests the rename in its payload.
+        const update = this.titleUpdate(str(p.title) ?? str(asRecord(p.payload)?.title))
+        return update ? [update] : []
       }
       case 'session.usage':
       case 'usage.bars': {
@@ -442,7 +504,7 @@ export function historyUpdates(history: unknown): AcpUpdate[] {
         sessionUpdate: 'tool_call',
         toolCallId: str(message.tool_call_id) ?? `history-tool-${++seq}`,
         name,
-        title: titleOf(name, kind, args),
+        title: titleOf(name, kind, args, str(message.context)),
         kind,
         status: 'completed',
         rawInput: args ?? {}
@@ -539,6 +601,101 @@ export function selectedOptionId(frame: unknown): string | null {
   }
   // Tolerate the flat form some clients use instead of the ACP outcome union.
   return str(result.selected) ?? str(result.optionId) ?? null
+}
+
+// ── Questions ────────────────────────────────────────────────────────────────────────────────
+
+/** One thing Hermes is blocked on: its `clarify` question, in either wire shape. */
+export type ClarifyQuestion = {
+  /** Hermes's own id for the question (`qid` on a batch, the prompt id on a single one). */
+  id: string
+  text: string
+  choices: string[]
+  multi: boolean
+}
+
+function choiceLabels(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const labels: string[] = []
+  for (const entry of value) {
+    // A plain string is the documented shape; an object is what a newer gateway sends.
+    const label = typeof entry === 'string' ? entry : str(asRecord(entry)?.label) ?? str(asRecord(entry)?.text)
+    if (label) labels.push(label)
+  }
+  return labels
+}
+
+/**
+ * The questions in a `clarify` request. A live gateway asks one at a time with the question at the
+ * top level; a classic-CLI batch nests them under `questions`, which is the shape a parked
+ * server→client frame carries.
+ */
+export function clarifyQuestions(params: Record<string, unknown>): ClarifyQuestion[] {
+  const batch = Array.isArray(params.questions) ? params.questions : []
+  if (batch.length) {
+    const out: ClarifyQuestion[] = []
+    for (const entry of batch) {
+      const q = asRecord(entry)
+      if (!q) continue
+      const text = str(q.question) ?? str(q.text) ?? ''
+      const choices = choiceLabels(q.choices)
+      if (!text && !choices.length) continue
+      out.push({
+        id: str(q.qid) ?? str(q.id) ?? `q${out.length}`,
+        text,
+        choices,
+        multi: q.multi_select === true || q.multiSelect === true
+      })
+    }
+    return out
+  }
+  const text = str(params.question) ?? str(params.text) ?? ''
+  if (!text) return []
+  return [
+    {
+      id: str(params.qid) ?? str(params.prompt_id) ?? str(params.request_id) ?? 'q0',
+      text,
+      choices: choiceLabels(params.choices),
+      multi: params.multi_select === true || params.multiSelect === true
+    }
+  ]
+}
+
+/** Free text typed into a question card arrives with this prefix (`app/src/view_chat.rs`). */
+const TYPED_ANSWER = '__text__:'
+
+/**
+ * A question as a `session/request_permission`, the only blocking question ACP has. `_meta.vouy.
+ * question` is what makes the GUI draw numbered choices and a free-text box instead of an approval,
+ * and option ids are indices so a label with any punctuation in it still round-trips.
+ */
+export function questionPlan(question: ClarifyQuestion): PermissionPlan {
+  const options: PermissionOption[] = question.choices.map((label, index) => ({
+    optionId: `q${index}`,
+    name: label,
+    kind: 'allow_once'
+  }))
+  const toolCall: Record<string, unknown> = {
+    toolCallId: `question-${question.id}`,
+    name: 'clarify',
+    title: question.text,
+    kind: 'other',
+    status: 'pending',
+    rawInput: question.choices.length ? { choices: question.choices } : {},
+    _meta: { vouy: { question: true, multiSelect: question.multi } }
+  }
+  const choiceFor = (optionId: string | null): string => {
+    if (optionId === null) return ''
+    if (optionId.startsWith(TYPED_ANSWER)) return optionId.slice(TYPED_ANSWER.length)
+    if (optionId.startsWith('q')) {
+      const index = Number(optionId.slice(1))
+      // A pick that names no offered choice (a stale card) answers nothing rather than a guess.
+      const label = Number.isInteger(index) ? question.choices[index] : undefined
+      if (label !== undefined) return label
+    }
+    return optionId
+  }
+  return { toolCall, options, choiceFor }
 }
 
 // ── Config options ───────────────────────────────────────────────────────────────────────────
@@ -690,4 +847,47 @@ export function effortOption(
     options: effortEntries(values),
     _meta: { vouy: { efforts: effortEntries(values) } }
   }
+}
+
+/**
+ * The `fast` chip. Hermes reports the route's service tier as a word (`normal`, `fast`, `auto`,
+ * `cold`, `ultrafast`); an empty one means this route has no tier to choose, so there is no chip —
+ * a control that cannot do anything is worse than none.
+ */
+export function fastOption(tier: string | undefined): Record<string, unknown> | null {
+  const current = str(tier)?.trim().toLowerCase()
+  if (!current) return null
+  const values = ['normal', 'fast']
+  if (!values.includes(current)) values.push(current)
+  return {
+    id: 'fast',
+    name: 'Fast',
+    category: 'fast',
+    type: 'select',
+    currentValue: current,
+    options: values.map(value => ({ value, name: value === 'fast' ? 'On' : value === 'normal' ? 'Off' : value }))
+  }
+}
+
+/** The GUI's own list of titles that mean "no title yet" (`app/src/threads.rs`). */
+const PLACEHOLDER_TITLES = [
+  'new task',
+  'new chat',
+  'untitled',
+  'untitled session',
+  'untitled chat',
+  'untitled task',
+  'untitled conversation'
+]
+
+/**
+ * A title worth showing, or nothing. Hermes writes `<session …>` style placeholders before it has
+ * a real name, and the GUI's list has to be honoured here too: a placeholder that arrives as an
+ * update would erase the name it already shows.
+ */
+export function meaningfulTitle(value: unknown): string | undefined {
+  const title = str(value)?.trim()
+  if (!title || title.startsWith('<')) return undefined
+  if (PLACEHOLDER_TITLES.includes(title.toLowerCase())) return undefined
+  return title
 }

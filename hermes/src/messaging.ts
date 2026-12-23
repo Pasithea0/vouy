@@ -300,6 +300,29 @@ async function change(
 
 // ── Applying it ──────────────────────────────────────────────────────────────
 
+/** How long a restart we asked for is allowed to explain a dropped connection. */
+const RESTART_WINDOW_MS = 120_000
+
+let deliberateRestartAt: number | null = null
+
+/**
+ * Remember that this process asked for a restart. The socket drops either way, so without this the
+ * ACP layer cannot tell the restart it caused from a crash it should report as one.
+ */
+export function noteRestart(at: number = Date.now()): void {
+  deliberateRestartAt = at
+}
+
+/** True while a restart we asked for is recent enough to explain a lost connection. */
+export function restartInFlight(now: number = Date.now()): boolean {
+  return deliberateRestartAt !== null && now - deliberateRestartAt < RESTART_WINDOW_MS
+}
+
+/** The redial landed (or gave up): a later drop is an outage again, not this restart. */
+export function restartSettled(): void {
+  deliberateRestartAt = null
+}
+
 /**
  * Ask the gateway to restart once, so everything saved since it started takes effect. Hermes runs
  * the restart in the background, so this returns as soon as the request is admitted; `settle`
@@ -309,6 +332,7 @@ export async function apply(api: HermesApi, options: Options = {}): Promise<Rest
   await refusing('Could not restart the gateway', () =>
     api.rest('POST', `/api/gateway/restart${query(options)}`),
   )
+  noteRestart()
   return { id: randomUUID(), startedAt: Date.now(), ...(options.profile ? { profile: options.profile } : {}) }
 }
 

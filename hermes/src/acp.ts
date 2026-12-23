@@ -6,21 +6,27 @@
 
 import { createInterface } from 'node:readline'
 import type { Readable, Writable } from 'node:stream'
-import type { Approval, Chat, HermesApi, HermesEvent } from './types.ts'
-import type { AcpUpdate, ModelCatalog, Mode } from './acp-map.ts'
+import type { Approval, Chat, Command, HermesApi, HermesEvent } from './types.ts'
+import type { AcpUpdate, ClarifyQuestion, ModelCatalog, Mode } from './acp-map.ts'
 import {
   SessionMapper,
+  clarifyQuestions,
   effortOption,
+  fastOption,
   historyUpdates,
+  meaningfulTitle,
   modeOption,
   modesPayload,
   modelOption,
   notice,
   permissionPlan,
   promptUsage,
+  questionPlan,
   selectedOptionId,
   splitModelValue
 } from './acp-map.ts'
+// A restart this process asked for is not an outage; messaging.ts is the only thing that restarts.
+import { restartInFlight, restartSettled } from './messaging.ts'
 
 // Kept in step with hermes/package.json. The GUI shows it, it never gates anything.
 const AGENT_VERSION = '0.1.0'
@@ -89,13 +95,27 @@ type Session = {
   model?: string
   provider?: string
   effort?: string
+  /** `service_tier` as Hermes reports it; empty means this route has no fast chip. */
+  serviceTier?: string
   mode: Mode
   mapper: SessionMapper
   turn?: Turn
+  /** The gateway's command catalogue, fetched once: the composer's list and what `/x` may run. */
+  commands?: Command[]
+  /** Where this chat's context went, fetched at most once and then carried on every meter update. */
+  breakdown?: Json
+  breakdownPending?: boolean
+  /** The last token window seen, so the breakdown can be added to it when it arrives late. */
+  usage?: { used: number; size: number }
   /** Updates seen before the opening reply are held back: the client registers the session first. */
   ready: boolean
   pending: AcpUpdate[]
 }
+
+/** One prompt block that has to be handed to Hermes before the turn can carry it. */
+type PromptAttachment =
+  | { kind: 'image' | 'media' | 'pdf'; dataBase64: string; mime: string; filename: string }
+  | { kind: 'file'; name: string; dataUrl?: string; path?: string }
 
 export type AcpServerOptions = {
   input: Readable
@@ -123,6 +143,8 @@ export class AcpServer {
   private nextOutboundId = 1
   private initialized = false
   private client = { notices: false, configOptionUpdates: false }
+  /** A restart we told the client about is in flight; the redial's `ready` closes it out. */
+  private restarting = false
   private stopped = false
 
   constructor(options: AcpServerOptions) {
@@ -390,6 +412,8 @@ export class AcpServer {
     if (this.client.configOptionUpdates) this.emitConfigUpdate(session, configOptions)
     this.flush(session)
     this.surfacePendingApprovals(session)
+    // After the reply: the client only accepts session updates for a session it already knows.
+    await this.announceCommands(session)
   }
 
   private async handleLoad(id: unknown, params: Json): Promise<void> {
@@ -427,6 +451,7 @@ export class AcpServer {
     if (this.client.configOptionUpdates) this.emitConfigUpdate(session, configOptions)
     this.flush(session)
     this.surfacePendingApprovals(session)
+    await this.announceCommands(session)
   }
 
   private async handleResume(id: unknown, params: Json): Promise<void> {
@@ -483,27 +508,126 @@ export class AcpServer {
       await this.steer(id, session, text, attachments)
       return
     }
+    // A line that is only a command belongs to Hermes. With a pasted file on it, it is a turn:
+    // the file has nowhere to go in a command, and dropping it silently is worse than ignoring `/`.
+    const command = attachments.length ? null : await this.commandAt(session, text)
+    if (command) {
+      await this.runCommand(id, session, text)
+      return
+    }
     await this.runTurn(id, session, text, attachments)
   }
 
-  private async runTurn(
-    id: unknown,
-    session: Session,
-    text: string,
-    attachments: Record<string, unknown>[]
-  ): Promise<void> {
+  /** The command a `/name …` prompt names, when the gateway's catalogue has that name. */
+  private async commandAt(session: Session, text: string): Promise<string | null> {
+    const trimmed = text.trim()
+    if (!trimmed.startsWith('/')) return null
+    const name = trimmed.slice(1).split(/\s/, 1)[0]?.toLowerCase()
+    if (!name) return null
+    const commands = await this.commandsFor(session)
+    const known = commands.find(command => command.name.replace(/^\//, '').toLowerCase() === name)
+    return known ? known.name : null
+  }
+
+  /** The catalogue, fetched once per session. A failure is not cached: the next prompt asks again. */
+  private async commandsFor(session: Session): Promise<Command[]> {
+    if (session.commands) return session.commands
+    try {
+      // The session already names its profile; sending one alongside it is refused as a mismatch
+      // when the two spellings differ (a local gateway calls the same profile `default`).
+      const commands = await this.api.commands({ sessionId: session.hermesId })
+      session.commands = Array.isArray(commands) ? commands : []
+      return session.commands
+    } catch (err) {
+      debug(`commands unavailable: ${message(err)}`)
+      return []
+    }
+  }
+
+  /** Hermes's command names carry a leading slash; ACP wants the bare name. */
+  private async announceCommands(session: Session): Promise<void> {
+    const commands = await this.commandsFor(session)
+    if (!commands.length) return
+    this.notifyUpdate(session, {
+      sessionUpdate: 'available_commands_update',
+      availableCommands: commands.map(command => ({
+        name: command.name.replace(/^\//, ''),
+        description: command.description,
+        ...(command.hint ? { input: { hint: command.hint } } : {})
+      }))
+    })
+  }
+
+  /**
+   * A slash command runs against the stored session and answers in the transcript, so the GUI
+   * needs no special case for it. `/title x` and friends change the session itself, which is why
+   * the info is re-read afterwards: nothing about that is in the command's output.
+   */
+  private async runCommand(id: unknown, session: Session, text: string): Promise<void> {
     const turn = makeTurn()
     session.turn = turn
     session.mapper.reset()
 
+    let answer: Json
+    try {
+      answer = await this.api.dispatchCommand(session.hermesId, text.trim(), session.profile)
+    } catch (err) {
+      session.turn = undefined
+      turn.done({ stopReason: 'refusal' })
+      this.replyError(id, INTERNAL_ERROR, `Hermes could not run ${text.trim()}: ${message(err)}`)
+      return
+    }
+
+    const noticeText = str(answer.notice)
+    if (noticeText && this.client.notices) this.notifyUpdate(session, notice('info', noticeText))
+
+    // `send` and `skill` commands answer with a prompt to run: they are a turn, not text.
+    const prompt = str(answer.message)
+    const wantsTurn = (str(answer.type) === 'send' || str(answer.type) === 'skill') && Boolean(prompt)
+    if (!wantsTurn) {
+      for (const update of session.mapper.commandOutput(str(answer.output) ?? '')) this.emitUpdate(session, update)
+    }
+
+    try {
+      if (wantsTurn && prompt) await this.submitPrompt(session, prompt, [])
+    } catch (err) {
+      if (session.turn === turn) session.turn = undefined
+      turn.done({ stopReason: 'refusal' })
+      this.replyError(id, INTERNAL_ERROR, `Hermes could not take the prompt: ${message(err)}`)
+      return
+    }
+
+    if (!wantsTurn) {
+      void this.refreshSession(session)
+      this.endTurn(session, { stopReason: 'end_turn' })
+    }
+    this.reply(id, await turn.result)
+  }
+
+  private async runTurn(id: unknown, session: Session, text: string, attachments: PromptAttachment[]): Promise<void> {
+    const turn = makeTurn()
+    session.turn = turn
+    session.mapper.reset()
+
+    // Stage first: `prompt.submit` names the files it carries by the path Hermes stored them at,
+    // and inline bytes are refused outright. A failure here leaves nothing to submit.
+    let refs: Json[] = []
+    if (attachments.length) {
+      try {
+        refs = await this.stage(session, attachments)
+      } catch (err) {
+        if (session.turn === turn) session.turn = undefined
+        turn.done({ stopReason: 'refusal' })
+        // A notice, not an error frame: the turn is over, but the reason has to be readable.
+        if (this.client.notices) this.notifyUpdate(session, notice('error', 'Could not attach that file', message(err)))
+        this.reply(id, { stopReason: 'refusal' })
+        return
+      }
+    }
+
     let failure: unknown = null
     try {
-      await this.api.submit({
-        sessionId: session.hermesId,
-        profile: session.profile,
-        text,
-        attachments: attachments.length ? attachments : undefined
-      })
+      await this.submitPrompt(session, text, refs)
     } catch (err) {
       failure = err
     }
@@ -521,22 +645,82 @@ export class AcpServer {
   }
 
   /**
+   * Stage each attachment with Hermes and answer the `{path, mime}` refs the prompt carries.
+   * The refs are by name because that is all `prompt.submit` accepts.
+   */
+  private async stage(session: Session, attachments: PromptAttachment[]): Promise<Json[]> {
+    const refs: Json[] = []
+    for (const attachment of attachments) {
+      let result: Record<string, unknown>
+      try {
+        result = await this.attachOne(session, attachment)
+      } catch (err) {
+        throw new Error(`${attachment.name}: ${message(err)}`)
+      }
+      const path = str(result.path)
+      if (!path) {
+        // A gateway that predates explicit attachments queued the bytes for the next plain submit.
+        debug(`attachment ${attachment.name} staged without a path`)
+        continue
+      }
+      // A PDF is stored as page images, one path per page.
+      refs.push({ path, mime: str(result.mime) ?? (attachment.kind === 'file' ? 'text/plain' : attachment.mime) })
+    }
+    return refs
+  }
+
+  private attachOne(session: Session, attachment: PromptAttachment): Promise<Record<string, unknown>> {
+    if (attachment.kind === 'image') {
+      return this.api.attachImage(
+        session.hermesId,
+        { dataBase64: attachment.dataBase64, mime: attachment.mime, filename: attachment.filename },
+        session.profile
+      )
+    }
+    if (attachment.kind === 'pdf') {
+      return this.api.attachPdf(
+        session.hermesId,
+        { dataBase64: attachment.dataBase64, filename: attachment.filename },
+        session.profile
+      )
+    }
+    if (attachment.kind === 'media') {
+      return this.api.attachMedia(
+        session.hermesId,
+        { dataBase64: attachment.dataBase64, mime: attachment.mime, filename: attachment.filename },
+        session.profile
+      )
+    }
+    return this.api.attachFile(
+      session.hermesId,
+      { ...(attachment.path ? { path: attachment.path } : {}), ...(attachment.dataUrl ? { dataUrl: attachment.dataUrl } : {}), name: attachment.name },
+      session.profile
+    )
+  }
+
+  /** One submit, with the staged refs when there are any. */
+  private async submitPrompt(session: Session, text: string, refs: Json[]): Promise<{ status?: string }> {
+    const base = { sessionId: session.hermesId, profile: session.profile, text }
+    if (!refs.length) return this.api.submit(base)
+    try {
+      return await this.api.submit({ ...base, attachments: refs })
+    } catch (err) {
+      // An older gateway refuses the key at all; it has already queued the staged bytes, so the
+      // text still goes. The old block shape is never sent, on any gateway.
+      if (!refusedAttachments(err)) throw err
+      debug(`attachments refused, sending the text alone: ${message(err)}`)
+      return this.api.submit(base)
+    }
+  }
+
+  /**
    * A prompt while a turn runs is steering, not a second turn. Hermes admits it and reports
    * `status: 'steered'`; the turn itself keeps its own `session/prompt` open.
    */
-  private async steer(
-    id: unknown,
-    session: Session,
-    text: string,
-    attachments: Record<string, unknown>[]
-  ): Promise<void> {
+  private async steer(id: unknown, session: Session, text: string, attachments: PromptAttachment[]): Promise<void> {
     try {
-      const admitted = await this.api.submit({
-        sessionId: session.hermesId,
-        profile: session.profile,
-        text,
-        attachments: attachments.length ? attachments : undefined
-      })
+      const refs = attachments.length ? await this.stage(session, attachments) : []
+      const admitted = await this.submitPrompt(session, text, refs)
       const absorbed = admitted?.status !== 'failed'
       this.reply(id, {
         stopReason: 'end_turn',
@@ -650,6 +834,31 @@ export class AcpServer {
       return
     }
 
+    if (configId === 'fast') {
+      const value = str(params.value)
+      // No tier reported means no chip, so the id is as unknown as any other.
+      if (!value || !session.serviceTier) {
+        this.replyError(id, INVALID_PARAMS, 'Unknown config option')
+        return
+      }
+      try {
+        await this.api.rpc('config.set', {
+          profile: session.profile,
+          session_id: session.hermesId,
+          key: 'fast',
+          value
+        })
+      } catch (err) {
+        this.replyError(id, INTERNAL_ERROR, `Could not change the service tier: ${message(err)}`)
+        return
+      }
+      session.serviceTier = value
+      const configOptions = await this.configOptions(session)
+      this.reply(id, { configOptions })
+      this.emitConfigUpdate(session, configOptions)
+      return
+    }
+
     this.replyError(id, INVALID_PARAMS, 'Unknown config option')
   }
 
@@ -698,6 +907,8 @@ export class AcpServer {
       catalog
     )
     if (effort) options.push(effort)
+    const fast = fastOption(session.serviceTier)
+    if (fast) options.push(fast)
     return options
   }
 
@@ -734,13 +945,26 @@ export class AcpServer {
       return
     }
 
+    if (event.method === 'clarify.request') {
+      const session = this.sessionForEvent(params)
+      if (!session) {
+        debug('clarify for an unknown session dropped')
+        return
+      }
+      void this.handleClarify(params, session)
+      return
+    }
+
     const session = this.sessionForEvent(params)
     if (!session) {
       debug(`event ${event.method} had no session to land in`)
       return
     }
 
-    for (const update of session.mapper.onEvent(event)) this.notifyUpdate(session, update)
+    for (const update of session.mapper.onEvent(event)) this.emitUpdate(session, update)
+    // The chips come from the session record, not from the turn: `fast` appears and disappears
+    // with the route, and only `session.info` says which one this chat is on.
+    if (event.method === 'session.info' || event.method === 'session.updated') this.applyInfo(session, params)
 
     if (event.method === 'message.complete') {
       const status = str(params.status)
@@ -748,6 +972,75 @@ export class AcpServer {
       const stopReason = status === 'interrupted' ? 'cancelled' : failed ? 'refusal' : 'end_turn'
       const usage = promptUsage(params.usage)
       this.endTurn(session, usage ? { stopReason, usage } : { stopReason })
+    }
+  }
+
+  /** One update out, with the two things every session keeps in step with it. */
+  private emitUpdate(session: Session, update: AcpUpdate): void {
+    if (update.sessionUpdate === 'session_info_update' && typeof update.title === 'string') {
+      session.title = update.title
+    }
+    this.notifyUpdate(session, this.decorateUsage(session, update))
+  }
+
+  /**
+   * The context meter carries the breakdown, but that is a REST call: it is fetched once per
+   * session, never per delta, and added to the next meter update when it lands.
+   */
+  private decorateUsage(session: Session, update: AcpUpdate): AcpUpdate {
+    if (update.sessionUpdate !== 'usage_update') return update
+    const used = typeof update.used === 'number' ? update.used : undefined
+    const size = typeof update.size === 'number' ? update.size : undefined
+    if (used !== undefined && size !== undefined) session.usage = { used, size }
+    if (session.breakdown) return withBreakdown(update, session.breakdown)
+    if (!session.breakdownPending) void this.fillBreakdown(session)
+    return update
+  }
+
+  private async fillBreakdown(session: Session): Promise<void> {
+    session.breakdownPending = true
+    try {
+      const breakdown = await this.api.contextBreakdown(session.hermesId, session.profile)
+      const categories = Array.isArray(breakdown?.categories) ? breakdown.categories : []
+      // Nothing to show is a supported answer: no categories means no breakdown on the meter.
+      if (!categories.length) return
+      session.breakdown = breakdown
+      const usage = session.usage
+      if (usage && session.turn) {
+        this.notifyUpdate(session, withBreakdown({ sessionUpdate: 'usage_update', ...usage }, breakdown))
+      }
+    } catch (err) {
+      debug(`context breakdown unavailable: ${message(err)}`)
+    } finally {
+      session.breakdownPending = false
+    }
+  }
+
+  /** Title, model and service tier as the gateway reports them — the same fields a turn mutates. */
+  private applyInfo(session: Session, info: Json): void {
+    const title = meaningfulTitle(info.title)
+    if (title) {
+      const update = session.mapper.titleUpdate(title)
+      if (update) this.emitUpdate(session, update)
+    }
+    const model = str(info.model)
+    if (model) session.model = model
+    // Absent rather than empty means the payload says nothing about tiers at all.
+    if (!('service_tier' in info) && !('fast' in info)) return
+    const tier = str(info.service_tier)?.trim().toLowerCase() ?? ''
+    const next = tier || (info.fast === true ? 'fast' : '')
+    if (next === (session.serviceTier ?? '')) return
+    session.serviceTier = next || undefined
+    // The chip is part of the config options, so removing it is an update like any other.
+    this.emitConfigUpdate(session, null)
+  }
+
+  /** Re-read the session after something that changed it without a turn (a `/title`, mostly). */
+  private async refreshSession(session: Session): Promise<void> {
+    try {
+      this.applyInfo(session, await this.api.sessionInfo(session.hermesId))
+    } catch (err) {
+      debug(`session.info unavailable: ${message(err)}`)
     }
   }
 
@@ -765,10 +1058,28 @@ export class AcpServer {
   }
 
   private onStatus(state: string): void {
-    if (state !== 'error' && state !== 'closed') return
+    if (state === 'ready') {
+      if (!this.restarting) return
+      this.restarting = false
+      restartSettled()
+      for (const session of this.sessions.values()) {
+        if (this.client.notices) this.notifyUpdate(session, notice('info', 'Hermes is back'))
+      }
+      return
+    }
+    if (state !== 'error' && state !== 'closed' && state !== 'reconnecting') return
+    // A restart this window asked for drops the socket exactly like a crash does. Say which one
+    // it is, once, and keep the error notice for an outage nobody asked for.
+    const deliberate = restartInFlight()
+    if (deliberate && this.restarting) return
+    this.restarting = deliberate
+    if (!deliberate) restartSettled()
     for (const session of this.sessions.values()) {
-      if (!session.turn) continue
-      if (this.client.notices) this.notifyUpdate(session, notice('error', 'Lost the connection to Hermes'))
+      if (deliberate) {
+        if (this.client.notices) this.notifyUpdate(session, notice('info', 'Restarting Hermes…'))
+      } else if (session.turn && this.client.notices) {
+        this.notifyUpdate(session, notice('error', 'Lost the connection to Hermes'))
+      }
       this.endTurn(session, { stopReason: 'cancelled' })
     }
   }
@@ -841,6 +1152,75 @@ export class AcpServer {
     }
   }
 
+  // ── questions ──────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * Hermes blocks its tool on a question; the only blocking ask ACP has is a permission request,
+   * so the question goes out as a card whose `_meta.vouy.question` tells the GUI to draw numbered
+   * choices and a text box instead of Allow/Deny.
+   *
+   * One card per request, answering the first question only: a response frame carries a single
+   * answer string, and a live gateway asks one question per request anyway, so a batch's later
+   * questions come as their own requests rather than being guessed at here.
+   */
+  private async handleClarify(raw: Json, session: Session): Promise<void> {
+    const questions = clarifyQuestions(raw)
+    const question = questions[0]
+    if (!question) {
+      debug('clarify without a question dropped')
+      return
+    }
+    if (questions.length > 1) debug(`clarify carried ${questions.length} questions; asking the first`)
+
+    const plan = questionPlan(question)
+    const request = this.sendRequest('session/request_permission', {
+      sessionId: session.id,
+      toolCall: plan.toolCall,
+      options: plan.options
+    })
+    const turn = session.turn
+    if (turn) turn.approvals.add(request.id)
+
+    let frame: Json | null = null
+    try {
+      frame = await request.reply
+    } finally {
+      if (turn) turn.approvals.delete(request.id)
+    }
+
+    // A dismissed card answers nothing, which both wire shapes read as the question being skipped.
+    const answer = plan.choiceFor(selectedOptionId(frame))
+    try {
+      await this.answerClarify(raw, session, answer)
+    } catch (err) {
+      debug(`could not answer the clarify request: ${message(err)}`)
+    }
+  }
+
+  /**
+   * Hand the answer back. A live gateway asks through `clarify.respond`, fenced on the prompt id
+   * and the turn it belongs to; an older one parks a server→client frame, which `answer` settles.
+   */
+  private async answerClarify(raw: Json, session: Session, answer: string): Promise<void> {
+    const promptId = str(raw.prompt_id)
+    const generation = typeof raw.execution_generation === 'number' ? raw.execution_generation : undefined
+    if (promptId) {
+      await this.api.rpc('clarify.respond', {
+        session_id: session.hermesId,
+        prompt_id: promptId,
+        ...(generation !== undefined ? { execution_generation: generation } : {}),
+        answer
+      })
+      return
+    }
+    const requestId = str(raw.request_id)
+    if (requestId) {
+      await this.api.answer({ sessionId: session.hermesId, requestId, choice: answer, profile: session.profile })
+      return
+    }
+    throw new Error('the clarify request carried no prompt id')
+  }
+
   // ── helpers ────────────────────────────────────────────────────────────────────────────────
 
   private addSession(id: string, hermesId: string, profile: string, cwd?: string, model?: string): Session {
@@ -894,10 +1274,54 @@ function allowedDuringTurn(method: string, params: Json): boolean {
   return method === 'session/set_config_option' && str(params.configId) === 'mode'
 }
 
-/** ACP prompt blocks in, Hermes's `{text, attachments}` out. */
-export function promptParts(prompt: unknown): { text: string; attachments: Record<string, unknown>[] } {
+/**
+ * A token window with the breakdown attached. The GUI's meter reads `used`/`size` and ignores
+ * `_meta`, so this is additive for whoever draws the split later.
+ */
+function withBreakdown(update: AcpUpdate, breakdown: Json): AcpUpdate {
+  const meta = asRecord(update._meta) ?? {}
+  const vouy = asRecord(meta.vouy) ?? {}
+  return { ...update, _meta: { ...meta, vouy: { ...vouy, context: breakdown } } }
+}
+
+/**
+ * Whether the gateway refused `prompt.submit` because of a key it does not know. Hermes answers
+ * unknown params with `4001 invalid_params`; a JSON-RPC `-32602` is the same complaint.
+ */
+function refusedAttachments(error: unknown): boolean {
+  const code = asRecord(error)?.code
+  if (code === -32602 || code === 4000 || code === 4001) return true
+  const detail = asRecord(error)?.detail
+  if (typeof detail === 'string' && detail.includes('invalid_params')) return true
+  return message(error).includes('invalid_params')
+}
+
+/** A data URL as bytes plus the mime it declares; anything else is not one. */
+function dataUrlParts(value: string): { mime: string; base64: string } | null {
+  if (!value.startsWith('data:')) return null
+  const comma = value.indexOf(',')
+  if (comma < 0) return null
+  const meta = value.slice(5, comma)
+  if (!meta.endsWith(';base64')) return null
+  return { mime: meta.slice(0, -';base64'.length) || 'application/octet-stream', base64: value.slice(comma + 1) }
+}
+
+/** A filename the gateway can log: its extension is what the stored copy keeps. */
+function uploadName(mime: string, index: number): string {
+  const extension = mime.split('/')[1]?.split('+')[0]?.replace(/[^a-z0-9]/gi, '') || 'bin'
+  return `pasted-${index}.${extension}`
+}
+
+/**
+ * ACP prompt blocks in, a Hermes prompt out.
+ *
+ * Nothing here is a block shape for `prompt.submit`: Hermes refuses inline bytes outright, so an
+ * image, a PDF, audio/video or a binary resource comes back as something to stage first, and
+ * `runTurn` submits the text with the staged paths. Text resources stay inline — they are text.
+ */
+export function promptParts(prompt: unknown): { text: string; attachments: PromptAttachment[] } {
   const texts: string[] = []
-  const attachments: Record<string, unknown>[] = []
+  const attachments: PromptAttachment[] = []
   for (const block of Array.isArray(prompt) ? prompt : []) {
     const b = asRecord(block)
     if (!b) continue
@@ -917,24 +1341,45 @@ export function promptParts(prompt: unknown): { text: string; attachments: Recor
       const resource = asRecord(b.resource)
       const text = str(resource?.text)
       const uri = str(resource?.uri)
+      const mime = str(resource?.mimeType) ?? str(resource?.mime) ?? 'application/octet-stream'
+      const blob = str(resource?.blob)
       if (text) texts.push(text)
       else if (uri) texts.push(uri)
-      const blob = str(resource?.blob)
       if (blob) {
-        attachments.push({
-          type: 'resource',
-          uri: uri ?? '',
-          mimeType: str(resource?.mimeType) ?? 'application/octet-stream',
-          data: blob
-        })
+        // A blob is bytes: they cannot ride the prompt, whatever the mime says.
+        if (mime.startsWith('image/')) {
+          attachments.push({ kind: 'image', dataBase64: blob, mime, filename: uploadName(mime, attachments.length + 1) })
+        } else if (mime === 'application/pdf') {
+          attachments.push({ kind: 'pdf', dataBase64: blob, mime, filename: uploadName(mime, attachments.length + 1) })
+        } else if (mime.startsWith('audio/') || mime.startsWith('video/')) {
+          attachments.push({ kind: 'media', dataBase64: blob, mime, filename: uploadName(mime, attachments.length + 1) })
+        } else {
+          const name = uri ? decodeURIComponent(uri.split('/').pop() ?? '') : ''
+          attachments.push({
+            kind: 'file',
+            dataUrl: `data:${mime};base64,${blob}`,
+            name: name || uploadName(mime, attachments.length + 1)
+          })
+        }
+      } else if (!text) {
+        // A resource with neither text nor bytes is a path the gateway can read itself.
+        const path = uri?.startsWith('file://') ? decodeURIComponent(uri.slice('file://'.length)) : undefined
+        if (path) attachments.push({ kind: 'file', path, name: path.split('/').pop() ?? path })
       }
       continue
     }
     if (type === 'image') {
       const data = str(b.data)
-      const mimeType = str(b.mimeType) ?? 'image/png'
-      if (data) attachments.push({ type: 'image', mimeType, data })
-      else {
+      const mime = str(b.mimeType) ?? 'image/png'
+      if (data) {
+        const embedded = dataUrlParts(data)
+        attachments.push({
+          kind: 'image',
+          dataBase64: embedded?.base64 ?? data,
+          mime: embedded?.mime ?? mime,
+          filename: uploadName(embedded?.mime ?? mime, attachments.length + 1)
+        })
+      } else {
         const uri = str(b.uri)
         if (uri) texts.push(uri)
       }
