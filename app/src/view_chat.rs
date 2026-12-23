@@ -2857,10 +2857,11 @@ impl Render for VouyApp {
         let rounded = crate::theme::rounded_canvas();
         let see_through = crate::theme::blur();
         let linux = cfg!(target_os = "linux");
-        let round_window = (linux || cfg!(windows)) && !window.is_maximized() && !window.is_fullscreen();
-        let outer = if round_window { px(14.) } else { px(0.) };
+        let windows = cfg!(windows);
+        let round_window = (linux || windows) && !window.is_maximized() && !window.is_fullscreen();
+        let outer = if round_window { if windows { px(8.) } else { px(14.) } } else { px(0.) };
         let framed = rounded || see_through || round_window;
-        let radius = if !rounded && !see_through { px(0.) } else if linux || cfg!(windows) { px(24.) } else { px(18.) };
+        let radius = if !rounded && !see_through { px(0.) } else if windows { px(16.) } else if linux { px(24.) } else { px(18.) };
         let native = cfg!(windows) || (cfg!(target_os = "macos") && !window.is_fullscreen());
         let left = if (linux || native) && sidebar.is_none() { outer } else { radius };
         let right = if (linux || native) && right_sidebar.is_none() { outer } else { radius };

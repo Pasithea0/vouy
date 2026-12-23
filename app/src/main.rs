@@ -379,7 +379,7 @@ fn open_main(cx: &mut App) {
             app_id: Some("uy.vo.app".into()),
             window_background: if theme::blur() {
                 WindowBackgroundAppearance::Blurred
-            } else if cfg!(target_os = "linux") {
+            } else if cfg!(target_os = "linux") || cfg!(windows) {
                 WindowBackgroundAppearance::Transparent
             } else {
                 WindowBackgroundAppearance::Opaque
