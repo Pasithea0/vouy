@@ -104,7 +104,17 @@ async function acp(): Promise<number> {
 }
 
 async function main(argv: string[]): Promise<number> {
-  const [command = 'acp'] = argv
+  const [command] = argv
+  // No verb at all is not "start the bridge": `acp` reads stdin, so on a terminal it looks like a
+  // program that did nothing. Say what this is, and what to run to check a connection.
+  if (command === undefined) {
+    const code = await runCli(['help'])
+    if (code === 0) {
+      console.log('\nCheck a connection with `vouy-hermes status`, look for a server with `vouy-hermes discover`,')
+      console.log('or run `vouy-hermes acp` — that is what the window speaks to.')
+    }
+    return code
+  }
   if (command === 'acp') return acp()
   // The command line prints its own usage and its own one-line failures, so nothing is duplicated
   // here: an unknown command is its problem to report, with exit code 2.
@@ -117,6 +127,15 @@ async function main(argv: string[]): Promise<number> {
 // format a single-executable build needs — and reading it as "not the entry point" turns the binary
 // into a program that exits 0 and does nothing. No `import.meta.url` means it was bundled, and a
 // bundle is the program.
+// A closed pipe is not a failure: `vouy-hermes status | head -3` should stop quietly, the way every
+// other command line does, rather than print a stack trace over the answer.
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EPIPE') process.exit(0)
+    throw err
+  })
+}
+
 const entryUrl: string | undefined = typeof import.meta !== 'undefined' ? (import.meta as { url?: string }).url : undefined
 if (process.argv[1] && (entryUrl === undefined || entryUrl === pathToFileURL(process.argv[1]).href)) {
   main(process.argv.slice(2))

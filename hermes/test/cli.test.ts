@@ -6,6 +6,7 @@
 
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -229,6 +230,24 @@ test('--help lists every command and exits 0', async () => {
     assert.match(h.out(), new RegExp(`\\b${command}\\b`))
   }
   assert.equal(h.err(), '')
+})
+
+test('run with no verb it says what it is, instead of starting a bridge on a terminal', async () => {
+  // `main.ts` is the entry point: `node src/main.ts` with nothing after it is what a person types
+  // first, and it must not look like a program that does nothing.
+  const script = `
+    import { writeFileSync, mkdtempSync } from 'node:fs'
+    import { tmpdir } from 'node:os'
+    import { join } from 'node:path'
+    process.env.VOUY_HERMES_STATE = mkdtempSync(join(tmpdir(), 'vouy-noargs-'))
+    const { main } = await import(${JSON.stringify(new URL('../src/main.ts', import.meta.url).href)})
+    process.exitCode = await main([])
+  `
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 20_000 })
+
+  assert.equal(child.status, 0, child.stderr)
+  assert.match(child.stdout, /Usage: vouy-hermes/)
+  assert.match(child.stdout, /vouy-hermes acp/)
 })
 
 test('an unknown command is a usage error: one line, exit 2, nothing on stdout', async () => {

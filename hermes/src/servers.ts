@@ -556,7 +556,6 @@ export function browseAvahi(timeout = AVAHI_MS): Promise<MdnsRow[]> {
       resolve(mdnsRows(text))
     }
     const timer = setTimeout(finish, timeout)
-    timer.unref?.()
     child.stdout?.on('data', (chunk: Buffer) => {
       text += chunk.toString('utf8')
     })
@@ -622,7 +621,6 @@ function within<T>(work: () => Promise<T>, ms: number, fallback: T): Promise<T> 
       resolve(value)
     }
     const timer = setTimeout(() => done(fallback), Math.max(1, ms))
-    timer.unref?.()
     work().then(done, () => done(fallback))
   })
 }

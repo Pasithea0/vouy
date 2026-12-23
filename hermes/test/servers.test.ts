@@ -9,6 +9,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { after, beforeEach, test } from 'node:test'
 import { ConnectError } from '../src/gateway.ts'
 import type { ProbeReport } from '../src/connect.ts'
@@ -374,6 +375,25 @@ test('a scan stops at its budget even when an address never answers', async () =
 
   assert.deepEqual(found, [])
   assert.ok(Date.now() - started < 1_000, 'the budget is the whole run, not one address')
+})
+
+test('the budget is a real timer, not one node may drop: a quiet scan still answers in its own process', () => {
+  // With the deadline timer unref'd and a probe that never settles, nothing holds the loop: node
+  // exits with the promise pending and prints nothing, which is exactly how this failed on a Mac
+  // (`Promise resolution is still pending but the event loop has already resolved`).
+  const script = `
+    import { discover } from ${JSON.stringify(new URL('../src/servers.ts', import.meta.url).href)}
+    const found = await discover({
+      gateway: async () => null, saved: () => [],
+      probe: () => new Promise(() => {}), root: async () => null,
+      avahi: async () => [], lan: () => null, timeout: 120
+    })
+    console.log('resolved', JSON.stringify(found))
+  `
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 20_000 })
+
+  assert.equal(child.status, 0, child.stderr || child.stdout)
+  assert.match(child.stdout, /^resolved \[\]$/m)
 })
 
 // ── probe ───────────────────────────────────────────────────────────────────

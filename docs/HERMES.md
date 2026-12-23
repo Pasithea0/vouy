@@ -12,28 +12,62 @@ Matrix) is configured on Hermes, so Hermes answers your phone with Vouy closed.
 Vouy.app ──stdio ACP──▶ vouy-hermes acp ──HTTP + WebSocket──▶ your Hermes gateway
 ```
 
-## Point Vouy at it
+## Run it, every day
 
-Three ways to get a `vouy-hermes` to point at, pick one:
+Requirements: **node 22.18 or newer** (`node -v`). That is all the backend needs — it is TypeScript
+that node runs as it is, so while you work there is nothing to build.
 
 ```bash
 cd hermes
-bun build src/main.ts --compile --outfile bin/vouy-hermes   # one file, ~60 MB, no runtime needed
-sh scripts/build-sea.sh                                     # same idea via node, ~150 MB, needs esbuild
-                                                            # and postject; use it where bun cannot run
+
+node src/main.ts status            # what Vouy is pointed at, and whether it answers
+node src/main.ts discover          # who answers on this machine and its network
+node src/main.ts agents            # the first page, as text
+node src/main.ts --help            # every command, with its options
+
+node --test                        # the backend suite (376 tests, ~10 s)
+node --test test/servers.test.ts   # one file, while you work on it
 ```
 
-Or none of them: `hermes/bin/vouy-hermes` is a launcher that runs the same code with the node already
-on the machine, so a checkout works as it stands.
+`hermes/bin/vouy-hermes status` is the same thing with two words fewer: it finds `node`, says so
+plainly if that node is older than 22.18, and runs `src/main.ts`. With no command it prints the usage.
+`vouy-hermes acp` is the one the window runs — it waits on stdin, so on a terminal it looks silent.
 
-Either way the window finds it the same way: beside the app, in `hermes/bin`, or on `PATH`.
-
-Put it beside the app (the GUI looks for `vouy-hermes` in its own folder, then in `hermes/bin`), or
-be explicit:
+To run the window against the checkout instead of a built binary:
 
 ```bash
-VOUY_BIN=/path/to/vouy-hermes ./Vouy.app
+cd app && cargo run
+# or, from anywhere:
+VOUY_BIN=/path/to/checkout/hermes/bin/vouy-hermes /path/to/Vouy.app/Contents/MacOS/Vouy
 ```
+
+The first screen is the server page: it asks `status`, then `discover`, and offers what answered.
+
+## Building the backend into one file
+
+Only when you ship it. **These are alternatives — pick one, do not run both.**
+
+With bun (smaller, ~60 MB). This overwrites the launcher script, which is committed:
+
+```bash
+cd hermes
+bun build src/main.ts --compile --outfile bin/vouy-hermes
+git checkout bin/vouy-hermes      # put the launcher back afterwards
+```
+
+With node's single-executable support (bigger, ~150 MB, and the path where bun cannot run — it needs
+SSE4.2). It needs two tools, and it names its output after the platform:
+
+```bash
+npm i -g esbuild postject
+cd hermes
+sh scripts/build-sea.sh           # → bin/vouy-hermes-<os>-<arch>
+```
+
+The window looks for a file named exactly `vouy-hermes`: rename that output, copy it beside the app, or
+point at it with `VOUY_BIN` as above. Either way it looks beside the app, then in `hermes/bin`, then on
+`PATH`. If it finds none, or the one it finds does not answer, it shows a page with Retry and Manage
+servers — it does not quietly fall back to an engine.
 
 No Hermes is bundled, pinned or downloaded: this fork has nothing to keep up to date. Connecting to
 a newer Hermes is the whole upgrade path.

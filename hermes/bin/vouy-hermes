@@ -5,8 +5,23 @@
 # a machine that has node 22.18+ (or 23+), where node runs the TypeScript as it is. The window finds
 # it the same way either way: beside the app, in hermes/bin, or on PATH.
 set -e
-here=$(cd "$(dirname "$0")" && pwd)
+# Follow a symlink first: a copy linked into ~/bin or /usr/local/bin must still find src/main.ts.
+target=$0
+while [ -L "$target" ]; do
+  dir=$(cd "$(dirname "$target")" && pwd)
+  target=$(readlink "$target")
+  case $target in
+    /*) ;;
+    *) target=$dir/$target ;;
+  esac
+done
+here=$(cd "$(dirname "$target")" && pwd)
 root=$(dirname "$here")
+
+if [ ! -f "$root/src/main.ts" ]; then
+  echo "vouy-hermes: $root/src/main.ts is missing — this launcher belongs in hermes/bin of a checkout." >&2
+  exit 127
+fi
 
 node=$(command -v node 2>/dev/null || true)
 if [ -z "$node" ]; then

@@ -45,19 +45,26 @@ reads its own local store.
 
 ## Setup
 
-### 1. Build the backend once
+### 1. Run the backend (nothing to build)
+
+Needs **node 22.18+** and nothing else; it is TypeScript that node runs as it is.
 
 ```bash
 cd hermes
-node --test                                  # the backend's own tests
-
-bun build src/main.ts --compile --outfile bin/vouy-hermes   # single file, no runtime needed
-sh scripts/build-sea.sh                                     # same thing through node's SEA, where bun cannot run
+node --test                        # the backend's own tests (376)
+node src/main.ts status            # what it points at, and whether that answers
+node src/main.ts --help            # every command
 ```
 
-Or skip both: `hermes/bin/vouy-hermes` is a launcher that runs the code with the `node` already on
-your machine, so a checkout works as it stands. The window looks for the backend beside the app, in
-`hermes/bin`, then on `PATH`; `VOUY_BIN` overrides that.
+`hermes/bin/vouy-hermes status` is the same command with two words fewer — it runs `src/main.ts` with
+your `node`, and prints the usage when given no command. The window looks for the backend beside the
+app, in `hermes/bin`, then on `PATH`; `VOUY_BIN` overrides that.
+
+Build it into one file only when shipping: `bun build src/main.ts --compile --outfile bin/vouy-hermes`
+(smaller; overwrites the launcher, `git checkout bin/vouy-hermes` restores it) or
+`sh scripts/build-sea.sh` after `npm i -g esbuild postject` (bigger, names its output
+`bin/vouy-hermes-<os>-<arch>`). One or the other — see `docs/HERMES.md` → "Building the backend into
+one file".
 
 ### 2. Point it at your Hermes
 
@@ -79,19 +86,23 @@ of its own — that is the whole point of this fork.
 
 ### 3. Build the app
 
-Requirements are upstream's: Zig 0.17.1, stable Rust, Bun.
+Requirements are upstream's: Zig 0.17.x (the build script fetches it if absent), stable Rust, Bun.
 
 ```bash
 bun run build:mac       # or build:windows / build:linux
 ```
 
-Put `vouy-hermes` beside the built app, or leave it on `PATH`. If the app cannot find it, it falls back
-to its built-in engine, so `vouy-hermes status` is the way to be sure which one is answering.
+For a development loop, `cd app && cargo run` is faster. Either way the backend is found beside the
+app, in `hermes/bin`, or on `PATH`; `VOUY_BIN` overrides it. If none is found or the one it finds does
+not answer, the app shows a page with Retry and Manage servers rather than pretending to work — so
+`vouy-hermes status` is the way to be sure which backend is answering.
 
 ## Command line
 
 ```bash
-vouy-hermes                       # what this is connected to, and whether it answers
+vouy-hermes                       # usage: what the commands are
+vouy-hermes status                # what this is connected to, and whether it answers
+vouy-hermes discover              # who answers on this machine and its network
 vouy-hermes index                 # refresh the window's chat list
 vouy-hermes search "silo mount"   # search every chat
 vouy-hermes sessions list         # chats with pin/archive/unread marks
