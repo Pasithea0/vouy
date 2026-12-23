@@ -77,6 +77,35 @@ pub fn command() -> Command {
     cmd
 }
 
+/// One question, one answer. `status`, `discover`, `probe` and `servers` each print a single
+/// JSON document, so the window can ask about the backend without opening an ACP session.
+///
+/// It goes through `command()`, exactly as the ACP child does, so both see the same environment
+/// and therefore the same saved server: `servers use` writes the backend's own config file, and
+/// nothing here keeps a second copy of the address or the credential.
+pub fn ask(args: &[&str]) -> Result<Value, String> {
+    let mut cmd = command();
+    cmd.args(args).arg("--json").stdin(Stdio::null());
+    if let Some(home) = dirs::home_dir() {
+        cmd.current_dir(home);
+    }
+    let out = cmd.output().map_err(|e| format!("Couldn't run {}: {e}", binary().display()))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    // A document that came whole, first; then the last line of a noisy stdout.
+    if let Ok(doc) = serde_json::from_str::<Value>(text.trim()) {
+        return Ok(doc);
+    }
+    if let Some(doc) = text.lines().rev().filter(|l| !l.trim().is_empty()).find_map(|l| serde_json::from_str::<Value>(l.trim()).ok()) {
+        return Ok(doc);
+    }
+    let err = String::from_utf8_lossy(&out.stderr).lines().filter(|l| !l.trim().is_empty()).last().unwrap_or_default().trim().to_string();
+    Err(if err.is_empty() {
+        format!("{} answered nothing for `{}`.", binary().display(), args.join(" "))
+    } else {
+        err
+    })
+}
+
 fn read_json(path: PathBuf) -> Value {
     std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
 }

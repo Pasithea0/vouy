@@ -29,6 +29,8 @@ pub enum Section {
 
 pub struct Prefs {
     pub section: Section,
+    /// The Hermes server page is showing in place of the section it was opened from.
+    pub server_open: bool,
     pub active: Option<String>,
     pub providers: Vec<Provider>,
     pub key_for: Option<String>,
@@ -107,6 +109,7 @@ impl Prefs {
         (
             Self {
                 section: Section::Providers,
+                server_open: false,
                 active,
                 providers,
                 key_for: None,
@@ -158,6 +161,7 @@ impl VouyApp {
         }
         self.menu = None;
         self.prefs.section = section;
+        self.prefs.server_open = false;
         self.prefs.status = None;
         if section == Section::Import && !self.prefs.importing {
             self.prefs.scans = None;
@@ -809,6 +813,22 @@ impl VouyApp {
         }
         let custom: Vec<Provider> = self.prefs.providers.iter().filter(|p| !p.builtin && !p.oauth).cloned().collect();
         let mut out = vec![self.heading("Providers", "Connect accounts or add API keys. Keys stay on this device.", cx)];
+        // The one server the window talks to. The same page the first run shows, reachable here
+        // later so a server that stopped answering is never a dead end.
+        out.push(self.group(
+            "Hermes",
+            vec![self
+                .icon_row(
+                    "server",
+                    tr("Hermes server"),
+                    Some(self.server_line()),
+                    None,
+                    self.link("pref-hermes", tr("Manage"), true, cx).on_click(cx.listener(|this, _, _, cx| this.server_settings(cx))).into_any_element(),
+                    cx,
+                )
+                .into_any_element()],
+            cx,
+        ));
         out.push(
             div()
                 .h(px(36.))
@@ -2755,6 +2775,11 @@ impl VouyApp {
     }
 
     pub fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        // The server page stands in for the section it was opened from, so it is reachable from
+        // anywhere in Settings without a sidebar entry of its own.
+        if self.prefs.server_open {
+            return self.render_server_settings(cx);
+        }
         if self.ext.open {
             return self.render_extensions(cx);
         }

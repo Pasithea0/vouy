@@ -201,6 +201,8 @@ pub struct VouyApp {
     pub mention_files: Option<(String, std::sync::Arc<Vec<String>>)>,
     pub onboarding: Option<usize>,
     pub onboarding_at: Instant,
+    /// The first-run server page: where Hermes is, and what the backend said when it was not there.
+    pub server: crate::view_onboarding::ServerPage,
     /// Next redraw of the moving sky.
     pub sky_tick: Option<gpui::Task<()>>,
     pub(crate) sky_ahead: Option<(bool, usize)>,
@@ -588,6 +590,7 @@ impl VouyApp {
             draft_writer: draft_writer(),
             inputs: HashMap::new(),
             onboarding: (!crate::config::onboarded()).then_some(0),
+            server: crate::view_onboarding::ServerPage::new(cx),
             tx,
             owners: HashMap::new(),
             worktree: Default::default(),
@@ -620,6 +623,9 @@ impl VouyApp {
             app.restoring = false;
         }
         app.start_draft(cx);
+        // Ask where Hermes is before the window settles. A saved server that no longer answers
+        // becomes a page with a Retry, never a silent fall back to nothing.
+        app.server_start(cx);
         app.refresh_git(cx);
         std::thread::spawn(crate::tides::ensure_runner);
         #[cfg(target_os = "linux")]
