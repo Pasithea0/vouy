@@ -76,8 +76,12 @@ anything in the chain is broken.
 
 ## Not done yet
 
-- Stripping the Zig engine out of the repo (`src/`, `build.zig`, the FFI in `app/src/engine_ffi.rs`).
-  It is unreachable from the window now, and the app still builds against it; removing it is a
-  separate change so the fork stays buildable in the meantime.
+- Deleting the Zig engine from the tree. The agent path no longer goes through it — the window spawns
+  `vouy-hermes` — but the same static library also backs the tray status item, the pet windows, the
+  macOS preview view and some config helpers (`tray.rs`, `pet_window.rs`, `preview.rs`,
+  `config.rs`, `engine_ffi.rs`). Removing it means porting those to Rust or Swift, which is a piece
+  of work on its own, not a deletion. Until then the fork keeps building the engine and simply never
+  asks it for an agent turn. If no backend is found the GUI falls back to the built-in engine, so put
+  `vouy-hermes` beside the app (or set `VOUY_BIN`) to be sure which one is answering.
 - SSO sign-in (Umbrel's own login, OIDC). Everything above it is already mode-agnostic.
 - A Hermes page inside the app's own settings. The backend's settings page covers it today.
