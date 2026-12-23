@@ -1,0 +1,119 @@
+// Entry point. The GUI runs exactly one command: `vouy-hermes acp`.
+//
+// Wiring only: read the saved config, open the Hermes connection, hand the result to the ACP
+// server on stdio. The connect layer is imported lazily so this file still loads (and reports a
+// clear error) when src/connect.ts has not been written yet.
+
+import { pathToFileURL } from 'node:url'
+import { loadConfig, resolveConnection } from './config.ts'
+import type { Auth } from './config.ts'
+import { AcpServer } from './acp.ts'
+import type { HermesApi } from './types.ts'
+
+const USAGE = `Usage: vouy-hermes acp
+
+  acp    Speak Agent Client Protocol on stdin/stdout (what Vouy runs)
+`
+
+type ConnectOptions = { url: string; auth?: Auth; profile?: string }
+type ConnectFn = (options: ConnectOptions) => Promise<HermesApi>
+
+function fail(text: string): void {
+  process.stderr.write(`[vouy-hermes] ${text}\n`)
+}
+
+/**
+ * `connect.ts` is owned by the connection layer. Its one required export is
+ * `connect({url, auth, profile}) -> HermesApi`; the other names are tolerated so the two layers
+ * can land in either order.
+ */
+async function loadConnect(): Promise<ConnectFn> {
+  let module: Record<string, unknown>
+  try {
+    // `connect.ts` belongs to the connection layer and may not exist in this worktree yet; the
+    // import is resolved at runtime and a missing file is turned into a clear message below.
+    // @ts-ignore -- a missing module is the expected state until that layer lands.
+    module = (await import('./connect.ts')) as Record<string, unknown>
+  } catch (err) {
+    const code = (err as { code?: string }).code
+    if (code === 'ERR_MODULE_NOT_FOUND') {
+      throw new Error(
+        'the connection layer is missing (src/connect.ts). It must export connect({url, auth, profile}) returning a HermesApi.'
+      )
+    }
+    throw err
+  }
+  const candidate = module.connect ?? module.connectHermes ?? module.openConnection ?? module.default
+  if (typeof candidate !== 'function') {
+    throw new Error(
+      'src/connect.ts does not export connect(). It must export connect({url, auth, profile}) returning a HermesApi.'
+    )
+  }
+  return candidate as ConnectFn
+}
+
+async function acp(): Promise<number> {
+  const config = loadConfig()
+  const { url, auth } = resolveConnection()
+  if (!url) {
+    fail('no Hermes is configured. Run `vouy-hermes connect <url>` or set VOUY_HERMES_URL.')
+    return 1
+  }
+
+  let connect: ConnectFn
+  try {
+    connect = await loadConnect()
+  } catch (err) {
+    fail(err instanceof Error ? err.message : String(err))
+    return 1
+  }
+
+  let api: HermesApi
+  try {
+    api = await connect({ url, auth, profile: config.agent })
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    fail(`could not connect to ${url}: ${detail}`)
+    return 1
+  }
+
+  const server = new AcpServer({
+    input: process.stdin,
+    output: process.stdout,
+    api,
+    profile: config.agent,
+    // stdin EOF is the stop signal: close the socket and leave, whatever the event loop thinks.
+    onClose: () => {
+      api.close()
+      process.exit(0)
+    }
+  })
+  server.start()
+  return 0
+}
+
+async function main(argv: string[]): Promise<number> {
+  const [command = 'acp'] = argv
+  if (command === 'acp') return acp()
+  if (command === '-h' || command === '--help' || command === 'help') {
+    process.stdout.write(USAGE)
+    return 0
+  }
+  fail(`unknown command "${command}".`)
+  process.stderr.write(USAGE)
+  return 2
+}
+
+// Only run when executed; importing this file (a test, a bundler) must not start a server.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main(process.argv.slice(2))
+    .then(code => {
+      process.exitCode = code
+    })
+    .catch(err => {
+      fail(err instanceof Error ? err.message : String(err))
+      process.exitCode = 1
+    })
+}
+
+export { main }
