@@ -25,8 +25,9 @@ import {
   type PairingStatus,
   type PairingStep,
 } from './pairing.ts'
+import { models as modelCatalog, priceLabel, visionLabel, type ModelCatalog, type ModelProvider } from './profiles.ts'
 import type { Minter } from './tickets.ts'
-import type { Agent, Chat, HermesApi } from './types.ts'
+import type { Agent, Chat, HermesApi, Inbox, SessionSearchRow } from './types.ts'
 
 /** A request this page refuses, worded for the person who typed it. */
 class RequestError extends Error {}
@@ -38,6 +39,10 @@ const MAX_BODY = 64 * 1024
 const CHATS = 12
 const MEMORY = 50
 const MESSAGES = 20
+/** Search hits per page, inbox items, and the days a spend rollup covers. */
+const HITS = 10
+const INBOX = 10
+const DAYS = 7
 
 export type PageDeps = {
   probe: (url: string) => Promise<ProbeReport>
@@ -169,6 +174,15 @@ export async function startSettings(options: SettingsOptions = {}): Promise<Sett
         case 'POST /api/memory/forget':
           return ok(res, await memoryForget(await session(), await body(req)))
 
+        case 'GET /api/search':
+          return ok(res, await searchView(await session(), url, deps))
+        case 'GET /api/usage':
+          return ok(res, await usageView(await session(), url, deps))
+        case 'GET /api/inbox':
+          return ok(res, await inboxView(await session(), url, deps))
+        case 'GET /api/models':
+          return ok(res, await modelsView(await session(), url, deps))
+
         case 'GET /api/messaging':
           return ok(res, await messagingView(await session(), url, deps))
         case 'POST /api/messaging/enable':
@@ -232,6 +246,10 @@ const KNOWN = new Set([
   '/api/memory',
   '/api/memory/edit',
   '/api/memory/forget',
+  '/api/search',
+  '/api/usage',
+  '/api/inbox',
+  '/api/models',
   '/api/messaging',
   '/api/messaging/enable',
   '/api/messaging/pair',
@@ -434,6 +452,34 @@ async function memoryForget(api: HermesApi, input: Record<string, unknown>): Pro
   return { agent, ...(await forgetMemory(api, { agent, id })) }
 }
 
+async function searchView(api: HermesApi, url: URL, deps: PageDeps): Promise<Record<string, unknown>> {
+  const q = url.searchParams.get('q')?.trim() ?? ''
+  if (!q) throw new RequestError('Say what to search for with ?q=.')
+  const agent = chosenAgent(url, await profileListOf(api), deps.loadConfig().agent)
+  const results = await api.searchSessions(q, { profile: agent, limit: HITS })
+  return { q, agent, count: results.length, results }
+}
+
+async function usageView(api: HermesApi, url: URL, deps: PageDeps): Promise<Record<string, unknown>> {
+  const agent = chosenAgent(url, await profileListOf(api), deps.loadConfig().agent)
+  const days = daysOf(url)
+  const spend = await api.spend(days, agent)
+  const daily = dayRows(spend.daily)
+  return { agent, days, period: numOf(spend.period_days) ?? days, daily, totals: totalsOf(spend.totals) }
+}
+
+async function inboxView(api: HermesApi, url: URL, deps: PageDeps): Promise<Record<string, unknown>> {
+  const agent = chosenAgent(url, await profileListOf(api), deps.loadConfig().agent)
+  const inbox = await api.inbox({ profile: agent, limit: INBOX })
+  return { agent, ...inbox }
+}
+
+async function modelsView(api: HermesApi, url: URL, deps: PageDeps): Promise<Record<string, unknown>> {
+  const agent = chosenAgent(url, await profileListOf(api), deps.loadConfig().agent)
+  const catalog = await modelCatalog(api, { agent })
+  return { agent, ...catalog }
+}
+
 async function messagingView(api: HermesApi, url: URL, deps: PageDeps): Promise<Record<string, unknown>> {
   const agent = chosenAgent(url, await profileListOf(api), deps.loadConfig().agent)
   const options = { profile: agent }
@@ -526,6 +572,16 @@ type View = {
   memory?: Entries
   memoryError?: string
   query?: string
+  search?: { q: string; results: SessionSearchRow[] }
+  searchError?: string
+  spend?: { days: number; period: number; daily: DaySpend[]; totals: DaySpend }
+  spendError?: string
+  inbox?: Inbox
+  inboxError?: string
+  models?: ModelCatalog
+  modelsError?: string
+  context?: ContextInfo
+  contextError?: string
   platforms: Platform[]
   platformsError?: string
   selected?: Platform
@@ -610,6 +666,51 @@ async function viewOf(
     view.memoryError = plain(error)
   }
 
+  // Search, spend, the inbox and the model list are one call each, and each can be missing on an
+  // older gateway: a section that cannot answer says why instead of stopping the page.
+  if (view.query) {
+    try {
+      view.search = {
+        q: view.query,
+        results: await api.searchSessions(view.query, { profile: view.agent, limit: HITS }),
+      }
+    } catch (error) {
+      view.searchError = plain(error)
+    }
+  }
+
+  try {
+    const spend = await api.spend(DAYS, view.agent)
+    view.spend = {
+      days: DAYS,
+      period: numOf(spend.period_days) ?? DAYS,
+      daily: dayRows(spend.daily),
+      totals: totalsOf(spend.totals),
+    }
+  } catch (error) {
+    view.spendError = plain(error)
+  }
+
+  try {
+    view.inbox = await api.inbox({ profile: view.agent, limit: INBOX })
+  } catch (error) {
+    view.inboxError = plain(error)
+  }
+
+  try {
+    view.models = await modelCatalog(api, { agent: view.agent })
+  } catch (error) {
+    view.modelsError = plain(error)
+  }
+
+  if (view.chat) {
+    try {
+      view.context = contextOf(await api.contextBreakdown(view.chat.id, view.agent))
+    } catch (error) {
+      view.contextError = plain(error)
+    }
+  }
+
   try {
     const options = { profile: view.agent }
     view.platforms = await platformList(api, options)
@@ -658,6 +759,10 @@ ${STYLE}
 ${renderConnection(view)}
 ${renderAgents(view)}
 ${renderChats(view)}
+${renderSearch(view)}
+${renderUsage(view)}
+${renderInbox(view)}
+${renderModels(view)}
 ${renderMemory(view)}
 ${renderMessaging(view)}
 </main>
@@ -758,6 +863,11 @@ function renderChats(view: View): string {
   <h2>Chats</h2>
   <p class="muted">Read-only: chats are conversations in Hermes, and Vouy writes to them by talking
   to an agent, not by editing this page.</p>
+  <form method="get" action="/#search" class="inline">
+    <input type="hidden" name="agent" value="${esc(view.agent)}">
+    <input type="search" name="q" value="${esc(view.query ?? '')}" placeholder="Search what was said" aria-label="Search chats">
+    <button type="submit">Search</button>
+  </form>
   ${view.chatsError ? `<p class="bad">${esc(view.chatsError)}</p>` : ''}
   <div class="split">
     <ul class="list">
@@ -765,9 +875,242 @@ ${list.length ? list.join('\n') : '      <li class="muted">No chats for this age
     </ul>
     <div class="transcript">
       <h3>${view.chat ? esc(view.chat.title || '(untitled)') : 'No chat chosen'}</h3>
+${renderContext(view)}
 ${transcript}
     </div>
   </div>
+</section>`
+}
+
+function renderContext(view: View): string {
+  if (!view.chat) return ''
+  if (view.contextError) return `      <p class="muted small">Context: ${esc(view.contextError)}</p>`
+  const context = view.context
+  if (!context) return ''
+
+  const measured = context.parts.some((part) => part.tokens > 0)
+  if (!measured && context.used === undefined) {
+    return `      <p class="muted small">Context: Hermes reports no figures for this chat. It answers an
+      all-zero breakdown for a chat it has not measured, so nothing here is a measurement of zero.</p>`
+  }
+
+  const summary = context.used !== undefined
+    ? context.max !== undefined
+      ? `${spaced(context.used)} of ${spaced(context.max)} tokens (${percentOf(context.used, context.max)})`
+      : `${spaced(context.used)} tokens`
+    : 'window not reported'
+  const rows = context.parts
+    .map(
+      (part) =>
+        `        <tr><td>${esc(part.label)}</td><td>${esc(part.tokens ? spaced(part.tokens) : 'nothing yet')}</td></tr>`,
+    )
+    .join('\n')
+  const missing = CONTEXT_PARTS.filter((id) => !context.parts.some((part) => part.id === id)).map((id) =>
+    id.replace(/_/g, ' '),
+  )
+
+  return `      <details class="context">
+        <summary>Context: ${esc(summary)}${context.estimated ? ', estimated' : ', measured'}${
+          context.source ? ` (${esc(context.source)})` : ''
+        }</summary>
+        <div class="scroll"><table class="settings">
+          <thead><tr><th>Part</th><th>Tokens</th></tr></thead>
+          <tbody>
+${rows}
+          </tbody>
+        </table></div>
+        ${
+          missing.length
+            ? `<p class="muted small">Hermes did not report: ${esc(missing.join(', '))}. It leaves a part
+        out when it found nothing in it, so those are either empty or unmeasured, and it does not say which.</p>`
+            : ''
+        }
+      </details>`
+}
+
+function renderSearch(view: View): string {
+  const form = `  <form method="get" action="/#search" class="inline">
+    <input type="hidden" name="agent" value="${esc(view.agent)}">
+    <input type="search" name="q" value="${esc(view.query ?? '')}" placeholder="Words from a chat" aria-label="Search chats">
+    <button type="submit">Search</button>
+  </form>`
+
+  if (!view.query) {
+    return `<section id="search">
+  <h2>Search</h2>
+  <p class="muted">Hermes keeps every chat it has written, and can find a word in any of them.</p>
+${form}
+</section>`
+  }
+
+  if (view.searchError) {
+    return `<section id="search">
+  <h2>Search</h2>
+${form}
+  <p class="bad">${esc(view.searchError)}</p>
+  <p class="muted">Searching is the dashboard's own route, so it needs a dashboard sign-in, and a
+  Hermes older than this feature has no route to search at all.</p>
+</section>`
+  }
+
+  const results = view.search?.results ?? []
+  const items = results.map((hit) => {
+    // Only link a hit the chat list already has: a stored id it does not know would open the wrong chat.
+    const known = view.chats.some((chat) => chat.id === hit.sessionId)
+    const name = esc(hit.title || '(untitled)')
+    const title = known
+      ? `<a href="/?agent=${encodeURIComponent(view.agent)}&chat=${encodeURIComponent(hit.sessionId)}">${name}</a>`
+      : name
+    return `      <li>${title}${hit.archived ? ' <span class="tag">archived</span>' : ''}
+        <span class="muted small">${esc(hit.profile ?? 'agent not reported')} · ${esc(String(hit.messageCount))} messages · ${esc(when(hit.lastActive))}</span>
+        <div class="small">${markedHtml(clip(hit.snippet, 400))}</div></li>`
+  })
+
+  return `<section id="search">
+  <h2>Search</h2>
+${form}
+  <p class="muted">${results.length ? `${results.length} chats with "${esc(view.query)}".` : `Nothing found for "${esc(view.query)}".`}</p>
+  ${results.length ? `<ul class="list">\n${items.join('\n')}\n  </ul>` : ''}
+</section>`
+}
+
+function renderUsage(view: View): string {
+  if (view.spendError) {
+    return `<section id="usage">
+  <h2>Usage</h2>
+  <p class="bad">${esc(view.spendError)}</p>
+  <p class="muted">Spend comes from the dashboard's analytics route; a gateway older than this
+  feature has none.</p>
+</section>`
+  }
+
+  const spend = view.spend
+  if (!spend) return ''
+  if (!spend.daily.length) {
+    return `<section id="usage">
+  <h2>Usage</h2>
+  <p class="muted">Hermes has recorded no usage in the last ${spend.days} days.</p>
+</section>`
+  }
+
+  const rows = [...spend.daily, spend.totals].map(
+    (day) => `      <tr><td>${esc(day.day === 'total' ? 'Total' : day.day)}</td>
+        <td>${esc(spaced(day.tokensIn))}</td><td>${esc(spaced(day.tokensOut))}</td>
+        <td>${esc(spaced(day.cacheRead))}</td><td>${esc(spaced(day.reasoning))}</td>
+        <td>${esc(money(day.estimatedCost))}</td><td>${esc(String(day.sessions))}</td></tr>`,
+  )
+  const unpriced = spend.totals.estimatedCost <= 0 && spend.totals.tokensIn + spend.totals.tokensOut > 0
+
+  return `<section id="usage">
+  <h2>Usage</h2>
+  <p class="muted">Tokens and cost over ${spend.days} days, as Hermes counts them for
+  <strong>${esc(view.agent || 'this agent')}</strong>.</p>
+  <div class="scroll"><table>
+    <thead><tr><th>Day</th><th>In</th><th>Out</th><th>Cached</th><th>Reasoning</th><th>Est. cost</th><th>Chats</th></tr></thead>
+    <tbody>
+${rows.join('\n')}
+    </tbody>
+  </table></div>
+  <p class="muted small">${
+    unpriced
+      ? 'Hermes has not put a price on these tokens, so the cost is unknown rather than free.'
+      : "Cost is Hermes's estimate from published prices, not a bill."
+  }</p>
+</section>`
+}
+
+function renderInbox(view: View): string {
+  if (view.inboxError) {
+    return `<section id="inbox">
+  <h2>Inbox</h2>
+  <p class="bad">${esc(view.inboxError)}</p>
+  <p class="muted">The inbox is a socket call, so this Hermes either has no inbox or is not
+  answering yet.</p>
+</section>`
+  }
+
+  const inbox = view.inbox
+  if (!inbox) return ''
+  const items = inbox.items.map(
+    (item) => `      <li>${item.unread ? '<span class="tag">unread</span> ' : ''}${esc(item.jobName || '(no name)')}
+        <span class="muted small">${esc(when(item.deliveredAt))}${item.running ? ' · running' : ''}</span>
+        <div class="small">${esc(clip(item.preview, 400))}</div></li>`,
+  )
+
+  return `<section id="inbox">
+  <h2>Inbox</h2>
+  <p class="muted">${esc(String(inbox.unreadCount))} unread${
+    items.length ? ` · the newest ${items.length}` : ''
+  }. These are finished jobs and digests, not chats; opening one is done in Hermes.</p>
+  ${items.length ? `<ul class="list">\n${items.join('\n')}\n  </ul>` : '<p class="muted">Nothing has arrived yet.</p>'}
+</section>`
+}
+
+/** How many models of one provider the page spells out before it starts counting. */
+const MODELS_SHOWN = 12
+
+function renderModels(view: View): string {
+  if (view.modelsError) {
+    return `<section id="models">
+  <h2>Models</h2>
+  <p class="bad">${esc(view.modelsError)}</p>
+</section>`
+  }
+
+  const catalog = view.models
+  if (!catalog) return ''
+  const blocks = catalog.providers.map((provider) => {
+    const shortlist = provider.featuredModels.length ? provider.featuredModels : provider.models
+    const shown = shortlist.slice(0, MODELS_SHOWN)
+    const rest = provider.models.length - shown.length
+    const rows = shown.map((id) => {
+      const price = priceLabel(provider.pricing[id], provider.pricingPending)
+      const capability = provider.capabilities[id]
+      const facts = [price, visionLabel(capability)]
+      if (capability?.contextWindow) facts.push(`${spaced(capability.contextWindow)} tokens`)
+      return `        <tr><td>${esc(id)}</td><td class="muted small">${esc(facts.join(' · '))}</td></tr>`
+    })
+
+    const state = [
+      provider.isCurrent ? 'in use' : '',
+      provider.authenticated ? 'signed in' : 'not signed in',
+      provider.authType ?? '',
+      provider.freeTier === true ? 'free tier' : provider.freeTierPending ? 'free tier not fetched yet' : '',
+    ].filter(Boolean)
+
+    return `    <div class="detail">
+      <h3>${esc(provider.name)}${provider.isCurrent ? ' <span class="tag">current</span>' : ''}</h3>
+      <p class="muted small">${esc(state.join(' · '))}${provider.warning ? ` · ${esc(provider.warning)}` : ''}</p>
+      ${
+        provider.pricingPending
+          ? "<p class=\"muted small\">Hermes has not fetched this provider's prices yet, so a price below is unknown, not free.</p>"
+          : ''
+      }
+      ${
+        rows.length
+          ? `<div class="scroll"><table class="settings">
+        <thead><tr><th>Model</th><th>Price per Mtok · images</th></tr></thead>
+        <tbody>
+${rows.join('\n')}
+        </tbody>
+      </table></div>`
+          : '<p class="muted">This provider reports no models.</p>'
+      }
+      ${rest > 0 ? `<p class="muted small">and ${rest} more.</p>` : ''}
+      ${provider.aliases.length ? `<p class="muted small">Also answers to: ${esc(provider.aliases.join(', '))}.</p>` : ''}
+      ${
+        provider.unavailableModels.length
+          ? `<p class="muted small">Not available here: ${esc(provider.unavailableModels.slice(0, 20).join(', '))}.</p>`
+          : ''
+      }
+    </div>`
+  })
+
+  return `<section id="models">
+  <h2>Models</h2>
+  <p class="muted">What Hermes offers, with its own prices and capabilities. A price Hermes has not
+  fetched is shown as unknown; only a model Hermes calls free is free.</p>
+  ${blocks.length ? blocks.join('\n') : '<p class="muted">This Hermes reports no providers.</p>'}
 </section>`
 }
 
@@ -951,6 +1294,106 @@ function limitOf(url: URL): number {
   return Number.isInteger(raw) && raw > 0 && raw <= 100 ? raw : CHATS
 }
 
+function daysOf(url: URL): number {
+  const raw = Number(url.searchParams.get('days'))
+  return Number.isInteger(raw) && raw > 0 && raw <= 365 ? raw : DAYS
+}
+
+/** One day of spend, read from the row Hermes sends without trusting its shape. */
+type DaySpend = {
+  day: string
+  tokensIn: number
+  tokensOut: number
+  cacheRead: number
+  reasoning: number
+  estimatedCost: number
+  actualCost: number
+  sessions: number
+  apiCalls: number
+}
+
+function dayRows(value: unknown): DaySpend[] {
+  const rows = Array.isArray(value) ? value.filter(isRecord) : []
+  return rows.map((row) => ({
+    day: str(row.day) ?? '',
+    tokensIn: numOf(row.input_tokens) ?? 0,
+    tokensOut: numOf(row.output_tokens) ?? 0,
+    cacheRead: numOf(row.cache_read_tokens) ?? 0,
+    reasoning: numOf(row.reasoning_tokens) ?? 0,
+    estimatedCost: numOf(row.estimated_cost) ?? 0,
+    actualCost: numOf(row.actual_cost) ?? 0,
+    sessions: numOf(row.sessions) ?? 0,
+    apiCalls: numOf(row.api_calls) ?? 0,
+  }))
+}
+
+function totalsOf(value: unknown): DaySpend & { total: true } {
+  const row = isRecord(value) ? value : {}
+  return {
+    total: true,
+    day: 'total',
+    tokensIn: numOf(row.total_input) ?? 0,
+    tokensOut: numOf(row.total_output) ?? 0,
+    cacheRead: numOf(row.total_cache_read) ?? 0,
+    reasoning: numOf(row.total_reasoning) ?? 0,
+    estimatedCost: numOf(row.total_estimated_cost) ?? 0,
+    actualCost: numOf(row.total_actual_cost) ?? 0,
+    sessions: numOf(row.total_sessions) ?? 0,
+    apiCalls: numOf(row.total_api_calls) ?? 0,
+  }
+}
+
+function numOf(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+/**
+ * What a chat's prompt is made of, as Hermes measures it. Hermes drops a category it found nothing
+ * in, and answers an all-zero breakdown for a chat it never measured, so both a missing part and a
+ * zero are reported as "not measured" rather than drawn as an empty slice of the window.
+ */
+type ContextInfo = {
+  parts: { id: string; label: string; tokens: number }[]
+  used?: number
+  max?: number
+  estimated: boolean
+  source?: string
+}
+
+function contextOf(value: Record<string, unknown>): ContextInfo {
+  const rows = Array.isArray(value.categories) ? value.categories.filter(isRecord) : []
+  const parts = rows
+    .map((row) => ({
+      id: str(row.id) ?? '',
+      label: str(row.label) ?? str(row.id) ?? 'part',
+      tokens: numOf(row.tokens) ?? 0,
+    }))
+    // A zero row is something every chat has and Hermes measured as empty; the rest are left out.
+    .filter((part) => part.tokens > 0 || part.id === 'conversation')
+
+  const used = numOf(value.context_used)
+  const max = numOf(value.context_max)
+  return {
+    parts,
+    used: used && used > 0 ? used : undefined,
+    max: max && max > 0 ? max : undefined,
+    estimated: value.context_estimated === true,
+    source: str(value.context_source),
+  }
+}
+
+/** The parts Hermes sends, in its display order, so a missing one can be named. */
+const CONTEXT_PARTS = [
+  'system_prompt',
+  'tool_definitions',
+  'rules',
+  'skills',
+  'mcp',
+  'subagent_definitions',
+  'memory',
+  'conversation',
+]
+
 function messagesOf(history: { messages?: unknown[] }): { role: string; text: string }[] {
   const rows = Array.isArray(history.messages) ? history.messages : []
   const out: { role: string; text: string }[] = []
@@ -1050,6 +1493,35 @@ function when(seconds: number): string {
 
 function clip(text: string, width: number): string {
   return text.length > width ? `${text.slice(0, width - 1)}…` : text
+}
+
+/** Thousands separated, because a token count is read by its digits. */
+function spaced(value: number): string {
+  return String(Math.round(value)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+}
+
+/** Dollars, with enough places to show a small day's cost as something other than zero. */
+function money(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '—'
+  return value >= 0.01 ? `$${value.toFixed(2)}` : `$${value.toFixed(4)}`
+}
+
+function percentOf(part: number, whole: number): string {
+  if (whole <= 0) return 'not known'
+  const share = (part / whole) * 100
+  return `${share >= 10 ? Math.round(share) : share.toFixed(1)}%`
+}
+
+/** Hermes wraps each hit in `>>>like this<<<`; in a document that is emphasis, escaped as always. */
+function markedHtml(text: string): string {
+  let out = ''
+  let at = 0
+  const marks = />>>([\s\S]*?)<<</g
+  for (let match = marks.exec(text); match; match = marks.exec(text)) {
+    out += esc(text.slice(at, match.index)) + `<b>${esc(match[1])}</b>`
+    at = match.index + match[0].length
+  }
+  return out + esc(text.slice(at))
 }
 
 /** Only links the platforms actually hand out, so a payload cannot become a script: URL. */

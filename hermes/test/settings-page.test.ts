@@ -11,7 +11,7 @@ import { after, test } from 'node:test'
 import { loadConfig, patchConfig } from '../src/config.ts'
 import { RpcError } from '../src/gateway.ts'
 import { startSettings } from '../src/settings-page.ts'
-import type { Agent, Chat, ConnState, ConnectionInfo, HermesApi, HermesEvent } from '../src/types.ts'
+import type { Agent, Chat, ConnState, ConnectionInfo, HermesApi, HermesEvent, Inbox, SessionSearchRow } from '../src/types.ts'
 
 // A state directory of this test's own: saving the connection is one of the things being checked.
 const state = mkdtempSync(join(tmpdir(), 'vouy-page-'))
@@ -49,9 +49,11 @@ class FakePage {
 
   private readonly rpcAnswers = new Map<string, unknown>()
   private readonly restAnswers = new Map<string, Answer>()
+  readonly rpcParams = new Map<string, unknown>()
 
-  rpc(method: string): Promise<unknown> {
+  rpc(method: string, params?: unknown): Promise<unknown> {
     this.rpcCalls.push(method)
+    this.rpcParams.set(method, params)
     if (!this.rpcAnswers.has(method)) return Promise.reject(new RpcError(-32601, `no such method: ${method}`))
     return Promise.resolve(this.rpcAnswers.get(method))
   }
@@ -86,6 +88,26 @@ class FakePage {
 
   history(): Promise<{ messages: unknown[] }> {
     return Promise.resolve({ messages: this.messages })
+  }
+
+  searchSessions(q: string, options?: { profile?: string; limit?: number }): Promise<SessionSearchRow[]> {
+    const query = new URLSearchParams({ q, limit: String(options?.limit ?? 10) })
+    if (options?.profile) query.set('profile', options.profile)
+    return this.rest('GET', `/api/sessions/search?${query.toString()}`) as Promise<SessionSearchRow[]>
+  }
+
+  spend(days: number, profile?: string): Promise<Record<string, unknown>> {
+    const query = new URLSearchParams({ days: String(days) })
+    if (profile) query.set('profile', profile)
+    return this.rest('GET', `/api/analytics/usage?${query.toString()}`) as Promise<Record<string, unknown>>
+  }
+
+  inbox(options?: { profile?: string; limit?: number }): Promise<Inbox> {
+    return this.rpc('inbox.list', options) as Promise<Inbox>
+  }
+
+  contextBreakdown(sessionId: string, profile?: string): Promise<Record<string, unknown>> {
+    return this.rpc('session.context_breakdown', { session_id: sessionId, profile }) as Promise<Record<string, unknown>>
   }
 
   on(_handler: (event: HermesEvent) => void): () => void {
@@ -146,6 +168,81 @@ function wired(fake = new FakePage()): FakePage {
     .route('GET', '/api/messaging/telegram/onboarding/pair-1', { status: 'ready', owner_user_id: '42', bot_username: 'vouybot' })
     .route('DELETE', '/api/messaging/telegram/onboarding/pair-1', { ok: true })
     .route('POST', '/api/messaging/telegram/onboarding/pair-1/apply', { restart_started: true })
+    .route('GET', '/api/sessions/search', [
+      {
+        sessionId: 's1',
+        title: 'Release notes',
+        snippet: 'the >>>tea<<< pot and the >>>tea<<< cups',
+        role: 'user',
+        source: 'local',
+        profile: 'default',
+        startedAt: 1_700_000_000,
+        lastActive: 1_700_000_500,
+        messageCount: 4,
+        archived: false,
+      },
+    ])
+    .route('GET', '/api/analytics/usage', {
+      period_days: 7,
+      daily: [
+        { day: '2026-12-20', input_tokens: 550359, output_tokens: 161348, cache_read_tokens: 18801920, reasoning_tokens: 93893, estimated_cost: 0.31969212, actual_cost: 0, sessions: 2, api_calls: 230 },
+      ],
+      totals: {
+        total_input: 550359,
+        total_output: 161348,
+        total_cache_read: 18801920,
+        total_reasoning: 93893,
+        total_estimated_cost: 0.31969212,
+        total_actual_cost: 0,
+        total_sessions: 2,
+        total_api_calls: 230,
+      },
+    })
+    .rpcAnswer('inbox.list', {
+      unreadCount: 1,
+      items: [
+        { sessionId: 'c1', jobName: 'GSSD mount watchdog', preview: '**GSSD repaired** — remounted.', unread: true, deliveredAt: 1_700_000_000, running: false },
+        { sessionId: 'c2', jobName: 'morning digest', preview: 'Two new issues.', unread: false, deliveredAt: 1_699_000_000, running: false },
+      ],
+    } satisfies Inbox)
+    .rpcAnswer('session.context_breakdown', {
+      categories: [
+        { id: 'system_prompt', label: 'System prompt', tokens: 1200 },
+        { id: 'tool_definitions', label: 'Tool definitions', tokens: 3400 },
+        { id: 'conversation', label: 'Conversation', tokens: 900 },
+      ],
+      estimated_total: 5500,
+      context_max: 200000,
+      context_used: 5500,
+      context_estimated: true,
+      context_source: 'provider_usage_plus_estimate',
+    })
+    .rpcAnswer('model.options', {
+      model: 'model-a',
+      provider: 'acme',
+      providers: [
+        {
+          slug: 'acme',
+          name: 'Acme Cloud',
+          authenticated: true,
+          is_current: true,
+          auth_type: 'api_key',
+          models: ['model-a', 'model-b', 'model-vision'],
+          featured_models: ['model-a', 'model-vision'],
+          aliases: ['acme-old'],
+          unavailable_models: ['model-retired'],
+          pricing: {
+            'model-a': { input: '$0.30', output: '$1.20', free: false },
+            'model-vision': { free: true },
+          },
+          capabilities: {
+            'model-a': { fast: true, reasoning: false, context_window: 200000 },
+            'model-vision': { fast: false, reasoning: true, vision: true },
+          },
+          free_tier: false,
+        },
+      ],
+    })
 }
 
 const REPORT = {
@@ -420,4 +517,197 @@ test('the page answers on loopback only and says where it is', async () => {
   } finally {
     await server.close()
   }
+})
+
+// ── Search, usage, inbox and models ─────────────────────────────────────────
+
+test('GET /api/search answers the envelope with the hits for one agent', async () => {
+  configured()
+  await withPage(async ({ url, fake }) => {
+    const answer = await json(`${url}api/search?q=tea`)
+    assert.equal(answer.ok, true)
+    const data = answer.data as Record<string, unknown>
+    assert.equal(data.q, 'tea')
+    assert.equal(data.count, 1)
+    assert.equal((data.results as SessionSearchRow[])[0].title, 'Release notes')
+    // The search stays inside the agent the page is showing.
+    assert.match(fake.restCalls.at(-1)?.path ?? '', /^\/api\/sessions\/search\?q=tea&limit=10&profile=default$/)
+  })
+})
+
+test('GET /api/search without a query is refused in the same envelope', async () => {
+  configured()
+  await withPage(async ({ url }) => {
+    const answer = await get(`${url}api/search`)
+    assert.equal(answer.status, 400)
+    const doc = JSON.parse(answer.text) as Record<string, unknown>
+    assert.equal(doc.ok, false)
+    assert.match(String(doc.error), /what to search for/)
+  })
+})
+
+test('GET /api/search says why when this Hermes has no search route', async () => {
+  configured()
+  const fake = wired().route('GET', '/api/sessions/search', new Error('Hermes answered 404 for GET /api/sessions/search?q=tea'))
+  await withPage(
+    async ({ url }) => {
+      const answer = await get(`${url}api/search?q=tea`)
+      assert.equal(answer.status, 500)
+      const doc = JSON.parse(answer.text) as Record<string, unknown>
+      assert.equal(doc.ok, false)
+      assert.match(String(doc.error), /answered 404/)
+    },
+    { fake },
+  )
+})
+
+test('GET /api/usage answers the daily rollup and its totals', async () => {
+  configured()
+  await withPage(async ({ url }) => {
+    const data = (await json(`${url}api/usage`)).data as Record<string, unknown>
+    assert.equal(data.days, 7)
+    assert.equal(data.period, 7)
+    const daily = data.daily as { day: string; tokensIn: number; estimatedCost: number }[]
+    assert.equal(daily[0].day, '2026-12-20')
+    assert.equal(daily[0].tokensIn, 550359)
+    assert.equal(daily[0].estimatedCost, 0.31969212)
+    const totals = data.totals as { cacheRead: number }
+    assert.equal(totals.cacheRead, 18801920)
+  })
+})
+
+test('GET /api/usage says why when the analytics route is missing', async () => {
+  configured()
+  const fake = wired().route('GET', '/api/analytics/usage', new Error('Hermes answered 404 for GET /api/analytics/usage?days=7'))
+  await withPage(
+    async ({ url }) => {
+      const answer = await get(`${url}api/usage`)
+      assert.equal(answer.status, 500)
+      const doc = JSON.parse(answer.text) as Record<string, unknown>
+      assert.equal(doc.ok, false)
+      assert.match(String(doc.error), /analytics/)
+    },
+    { fake },
+  )
+})
+
+test('GET /api/inbox answers the items with their previews', async () => {
+  configured()
+  await withPage(async ({ url }) => {
+    const data = (await json(`${url}api/inbox`)).data as Record<string, unknown>
+    assert.equal(data.unreadCount, 1)
+    const items = data.items as { jobName: string; preview: string; unread: boolean }[]
+    assert.equal(items[0].jobName, 'GSSD mount watchdog')
+    assert.match(items[0].preview, /GSSD repaired/)
+    assert.equal(items[0].unread, true)
+  })
+})
+
+test('GET /api/inbox says so when this Hermes has no inbox', async () => {
+  configured()
+  await withPage(
+    async ({ url }) => {
+      const answer = await get(`${url}api/inbox`)
+      assert.equal(answer.status, 500)
+      const doc = JSON.parse(answer.text) as Record<string, unknown>
+      assert.equal(doc.ok, false)
+      assert.match(String(doc.error), /no such method: inbox\.list/)
+    },
+    { fake: new FakePage() },
+  )
+})
+
+test('GET /api/models passes prices, capabilities and the rest of the provider row through', async () => {
+  configured()
+  await withPage(async ({ url }) => {
+    const data = (await json(`${url}api/models`)).data as Record<string, unknown>
+    const providers = data.providers as {
+      slug: string
+      pricing: Record<string, { input?: string; free: boolean }>
+      pricingPending: boolean
+      capabilities: Record<string, { vision?: boolean }>
+      aliases: string[]
+      unavailableModels: string[]
+    }[]
+    assert.equal(providers[0].slug, 'acme')
+    assert.equal(providers[0].pricing['model-a'].input, '$0.30')
+    assert.equal(providers[0].pricing['model-vision'].free, true)
+    assert.equal(providers[0].pricingPending, false)
+    assert.equal(providers[0].capabilities['model-vision'].vision, true)
+    assert.deepEqual(providers[0].aliases, ['acme-old'])
+    assert.deepEqual(providers[0].unavailableModels, ['model-retired'])
+  })
+})
+
+test('GET /api/models says so when Hermes has no model list', async () => {
+  configured()
+  await withPage(
+    async ({ url }) => {
+      const answer = await get(`${url}api/models`)
+      assert.equal(answer.status, 500)
+      const doc = JSON.parse(answer.text) as Record<string, unknown>
+      assert.equal(doc.ok, false)
+      assert.match(String(doc.error), /not available from this Hermes: it has no model\.options/)
+    },
+    { fake: new FakePage() },
+  )
+})
+
+test('the page shows the search hits, the spend, the inbox and the model prices', async () => {
+  configured()
+  await withPage(async ({ url }) => {
+    const html = (await get(`${url}?q=tea`)).text
+    assert.ok(html.includes('<h2>Search</h2>'), 'no search section')
+    assert.ok(html.includes('the <b>tea</b> pot and the <b>tea</b> cups'), 'the matched words are not emphasis')
+    assert.ok(!html.includes('&gt;&gt;&gt;'), 'a raw search marker reached the page')
+    assert.ok(html.includes('550,359'), 'the spend is missing')
+    assert.ok(html.includes('$0.32'), 'the estimated cost is missing')
+    assert.ok(html.includes('GSSD mount watchdog'), 'the inbox item is missing')
+    assert.ok(html.includes('GSSD repaired'), 'the inbox preview is missing')
+    assert.ok(html.includes('$0.30 in'), 'the price per Mtok is missing')
+    assert.ok(html.includes('vision'), 'the vision marker is missing')
+    assert.ok(html.includes('Context: 5,500 of 200,000 tokens'), 'the context summary is missing')
+  })
+})
+
+test('the chat context reads unmeasured, not zero, when Hermes has not measured it', async () => {
+  configured()
+  const fake = wired().rpcAnswer('session.context_breakdown', {
+    categories: [],
+    estimated_total: 0,
+    context_max: 0,
+    context_used: 0,
+    context_estimated: false,
+    context_source: 'provider_usage',
+  })
+  await withPage(
+    async ({ url }) => {
+      const html = (await get(url)).text
+      assert.ok(html.includes('reports no figures for this chat'), 'an unmeasured chat drew numbers anyway')
+    },
+    { fake },
+  )
+})
+
+test('prices Hermes has not fetched read as unknown on the page, never as free', async () => {
+  configured()
+  const fake = wired().rpcAnswer('model.options', {
+    providers: [
+      {
+        slug: 'acme',
+        name: 'Acme Cloud',
+        models: ['model-a'],
+        pricing_pending: true,
+        pricing: { 'model-a': { input: 'free', output: 'free' } },
+      },
+    ],
+  })
+  await withPage(
+    async ({ url }) => {
+      const html = (await get(url)).text
+      assert.ok(html.includes('prices not fetched yet'), 'a pending price was not called unknown')
+      assert.ok(!html.includes('>free<'), 'a pending price was shown as free')
+    },
+    { fake },
+  )
 })

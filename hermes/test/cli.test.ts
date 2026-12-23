@@ -11,8 +11,8 @@ import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { runCli, type Io } from '../src/cli.ts'
 import { loadConfig, patchConfig, resolveConnection, type Config } from '../src/config.ts'
-import { RpcError } from '../src/gateway.ts'
-import type { Agent, Chat, ConnState, ConnectionInfo, HermesApi, HermesEvent } from '../src/types.ts'
+import { RpcError, ConnectError } from '../src/gateway.ts'
+import type { Agent, Chat, ChatPage, ConnState, ConnectionInfo, HermesApi, HermesEvent, InboxItem, SessionSearchRow } from '../src/types.ts'
 
 // Nothing in this file may read the real home or pick up a Hermes from the shell.
 const state = mkdtempSync(join(tmpdir(), 'vouy-cli-'))
@@ -83,6 +83,56 @@ class FakeHermes {
   }
 
   chatsCall: { profile?: string; limit?: number } = {}
+
+  /** What search answers: rows, or the refusal a gateway without the route gives. */
+  searchAnswer: SessionSearchRow[] | Error = []
+  searchCall?: { q: string; options?: { profile?: string; limit?: number } }
+
+  spendAnswer: Record<string, unknown> | Error = {}
+  spendCall?: { days: number; profile?: string }
+
+  /** The counters `stats` answers per chat; a stored chat would answer zeros, as Hermes does. */
+  statsAnswers = new Map<string, Record<string, unknown>>()
+  liveChats: Chat[] = []
+
+  inboxAnswer: { items: InboxItem[]; unreadCount: number } | Error = new Error('no such method: inbox.list')
+
+  mutations: { id: string; operation: string; payload?: Record<string, unknown>; options?: Record<string, unknown> }[] = []
+  mutationError?: Error
+
+  searchSessions(q: string, options?: { profile?: string; limit?: number }): Promise<SessionSearchRow[]> {
+    this.searchCall = { q, options }
+    return this.searchAnswer instanceof Error ? Promise.reject(this.searchAnswer) : Promise.resolve(this.searchAnswer)
+  }
+
+  spend(days: number, profile?: string): Promise<Record<string, unknown>> {
+    this.spendCall = { days, profile }
+    return this.spendAnswer instanceof Error ? Promise.reject(this.spendAnswer) : Promise.resolve(this.spendAnswer)
+  }
+
+  stats(sessionId: string): Promise<Record<string, unknown>> {
+    return Promise.resolve(this.statsAnswers.get(sessionId) ?? {})
+  }
+
+  chatPage(query?: { scope?: 'stored' | 'live'; profile?: string; limit?: number }): Promise<ChatPage> {
+    const scope = query?.scope === 'live' ? 'live' : 'stored'
+    const rows = scope === 'live' ? this.liveChats : this.chatsList
+    return Promise.resolve({ chats: rows.slice(0, query?.limit ?? rows.length), scope })
+  }
+
+  inbox(): Promise<{ items: InboxItem[]; unreadCount: number }> {
+    return this.inboxAnswer instanceof Error ? Promise.reject(this.inboxAnswer) : Promise.resolve(this.inboxAnswer)
+  }
+
+  mutateSession(
+    id: string,
+    operation: string,
+    payload?: Record<string, unknown>,
+    options?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    this.mutations.push({ id, operation, payload, options })
+    return this.mutationError ? Promise.reject(this.mutationError) : Promise.resolve({ ok: true })
+  }
 
   history(): Promise<{ messages: unknown[] }> {
     return Promise.resolve({ messages: [] })
@@ -315,6 +365,11 @@ test('status says which capabilities work and why the others do not', async () =
   assert.match(text, /Socket   ready/)
   assert.match(text, /Agents\s+available/)
   assert.match(text, /Memory\s+unavailable — .*sign-in/)
+  // Search and usage answer through methods the fake implements, so they read as available here;
+  // the refusal path has its own tests.
+  assert.match(text, /Search\s+available/)
+  // A gateway without an inbox says nothing about one rather than showing zeroes.
+  assert.ok(!text.includes('Inbox:'), 'an inbox line appeared with no inbox behind it')
   assert.equal(h.fake.closedCount, 1, 'status closed the connection it opened')
 })
 
@@ -327,8 +382,19 @@ test('status answers one JSON document with a capability per feature', async () 
   assert.equal(await runCli(['status', '--json'], h.io), 0)
   const data = jsonOf(h.out()).data as Record<string, unknown>
   const rows = data.capabilities as { feature: string; available: boolean; reason?: string }[]
-  assert.deepEqual(rows.map((row) => row.feature), ['Agents', 'Chats', 'Memory', 'Messaging', 'Pairing', 'SSO sign-in'])
+  assert.deepEqual(rows.map((row) => row.feature), [
+    'Agents',
+    'Chats',
+    'Search',
+    'Usage',
+    'Memory',
+    'Messaging',
+    'Pairing',
+    'SSO sign-in',
+  ])
   assert.equal(rows.find((row) => row.feature === 'Memory')?.available, true)
+  // No inbox was scripted, which is what an older gateway does: the line is simply absent.
+  assert.equal(data.inbox, null)
   assert.equal(data.tokenSaved, false)
   assert.equal(data.passwordSaved, false)
 })
@@ -587,4 +653,301 @@ test('messaging --platform with a name Hermes does not have exits 1 and lists th
   const h = harness({ fake: withPlatforms(new FakeHermes()) })
   assert.equal(await runCli(['messaging', '--platform', 'signal'], h.io), 1)
   assert.match(h.out(), /no platform called 'signal'.*telegram, matrix/)
+})
+
+// ── search ──────────────────────────────────────────────────────────────────
+
+function searchHit(over: Partial<SessionSearchRow> = {}): SessionSearchRow {
+  return {
+    sessionId: 's1',
+    title: 'Release notes',
+    snippet: 'we drank >>>tea<<< and talked about >>>tea<<< pots',
+    role: 'user',
+    source: 'local',
+    profile: 'work',
+    startedAt: 1_700_000_000,
+    lastActive: 1_700_000_500,
+    messageCount: 4,
+    archived: false,
+    ...over,
+  }
+}
+
+test('search prints a block per chat, with the matched words in plain emphasis', async () => {
+  const fake = new FakeHermes()
+  fake.searchAnswer = [searchHit()]
+  const h = harness({ fake })
+  assert.equal(await runCli(['search', 'tea'], h.io), 0)
+  const text = h.out()
+  assert.match(text, /^1 chat with "tea":/m)
+  assert.match(text, /^Release notes$/m)
+  assert.match(text, /work · 4 msgs · 2023-11-14 22:21/)
+  assert.match(text, /we drank \*tea\* and talked about \*tea\* pots/)
+  assert.ok(!text.includes('>>>'), 'the raw markers were printed')
+  assert.match(text, /\* marks the words that matched\./)
+  assert.deepEqual(fake.searchCall, { q: 'tea', options: { limit: 10 } })
+})
+
+test('search with nothing found says so and still exits 0', async () => {
+  const h = harness()
+  assert.equal(await runCli(['search', 'zebra'], h.io), 0)
+  assert.equal(h.out(), 'nothing found for "zebra".\n')
+})
+
+test('search against a Hermes without the route names what is missing, exit 1', async () => {
+  const fake = new FakeHermes()
+  fake.searchAnswer = new Error('Hermes answered 404 for GET /api/sessions/search?q=tea&limit=10')
+  const h = harness({ fake })
+  assert.equal(await runCli(['search', 'tea'], h.io), 1)
+  assert.match(h.err(), /cannot search its chats: it has no \/api\/sessions\/search route/)
+  assert.equal(h.err().trim().split('\n').length, 1, 'more than one line: a stack was printed')
+})
+
+test('search against a gateway that wants a sign-in says which sign-in', async () => {
+  const fake = new FakeHermes()
+  fake.searchAnswer = new Error('This Hermes needs a sign-in for dashboard calls. Set VOUY_HERMES_TOKEN, or a username and password.')
+  const h = harness({ fake })
+  assert.equal(await runCli(['search', 'tea'], h.io), 1)
+  assert.match(h.err(), /would not search: .*sign-in/)
+})
+
+test('search needs words to look for', async () => {
+  const h = harness()
+  assert.equal(await runCli(['search'], h.io), 2)
+  assert.match(h.err(), /say what to search for/)
+})
+
+// ── sessions ────────────────────────────────────────────────────────────────
+
+test('sessions rename sends one sidebar change with the new title', async () => {
+  const h = harness()
+  assert.equal(await runCli(['sessions', 'rename', 's1', 'Release notes, again'], h.io), 0)
+  assert.deepEqual(h.fake.mutations, [
+    { id: 's1', operation: 'sidebar', payload: { title: 'Release notes, again' }, options: {} },
+  ])
+  assert.match(h.out(), /Renamed s1 to "Release notes, again"\./)
+})
+
+test('sessions pin, archive and unread set their one sidebar flag', async () => {
+  const h = harness()
+  for (const [verb, payload, said] of [
+    ['pin', { pinned: true }, /Pinned s1/],
+    ['unpin', { pinned: false }, /Unpinned s1/],
+    ['archive', { archived: true }, /Archived s1/],
+    ['unarchive', { archived: false }, /Unarchived s1/],
+    ['unread', { unread: true }, /Marked unread: s1/],
+  ] as const) {
+    h.fake.mutations.length = 0
+    assert.equal(await runCli(['sessions', verb, 's1'], h.io), 0)
+    assert.deepEqual(h.fake.mutations[0].payload, payload)
+    assert.deepEqual(h.fake.mutations[0].options, {})
+    assert.match(h.out(), said)
+  }
+})
+
+test('sessions rename passes the agent through as the profile', async () => {
+  const h = harness()
+  assert.equal(await runCli(['sessions', 'rename', 's1', 'New name', '--agent', 'work'], h.io), 0)
+  assert.deepEqual(h.fake.mutations[0].options, { profile: 'work' })
+})
+
+test('sessions delete without --yes names the chat it would delete and changes nothing', async () => {
+  const fake = new FakeHermes()
+  fake.route('GET', '/api/sessions/s1', { id: 's1', title: 'Release notes', runtime_revision: 7 })
+  const h = harness({ fake })
+  assert.equal(await runCli(['sessions', 'delete', 's1'], h.io), 1)
+  assert.match(h.out(), /Would delete s1 "Release notes", and its transcript, for good\./)
+  assert.match(h.out(), /Run the same command with --yes/)
+  assert.equal(fake.mutations.length, 0, 'something was deleted without --yes')
+})
+
+test('sessions delete --yes deletes that one chat and says which', async () => {
+  const fake = new FakeHermes()
+  fake.route('GET', '/api/sessions/s1', { id: 's1', title: 'Release notes', runtime_revision: 7 })
+  const h = harness({ fake })
+  assert.equal(await runCli(['sessions', 'delete', 's1', '--yes'], h.io), 0)
+  assert.deepEqual(fake.mutations, [{ id: 's1', operation: 'delete', payload: {}, options: {} }])
+  assert.match(h.out(), /Deleted s1 "Release notes"\./)
+})
+
+test('sessions delete falls back to the chat list for the title when the row is refused', async () => {
+  // No /api/sessions/<id> route at all: the title has to come from the list Vouy already reads.
+  const h = harness()
+  assert.equal(await runCli(['sessions', 'delete', 's2'], h.io), 1)
+  assert.match(h.out(), /Would delete s2 "Bug triage"/)
+})
+
+test('a chat that changed elsewhere says so and how to retry, not a generic failure', async () => {
+  const fake = new FakeHermes()
+  fake.mutationError = new ConnectError('conflict', 'That chat changed elsewhere. Reload it and try again.', { status: 409 })
+  const h = harness({ fake })
+  assert.equal(await runCli(['sessions', 'archive', 's1'], h.io), 1)
+  assert.match(h.err(), /changed elsewhere/)
+  assert.match(h.err(), /Run `vouy-hermes sessions archive s1` again/)
+  assert.equal(h.err().trim().split('\n').length, 1, 'a stack frame was printed')
+})
+
+test('sessions list marks unread, pinned and archived chats in one column', async () => {
+  const fake = new FakeHermes()
+  fake.route('GET', '/api/sessions', {
+    sessions: [
+      { id: 's1', unread: true, pinned: true, archived: false },
+      { id: 's2', unread: false, pinned: false, archived: true },
+    ],
+  })
+  const h = harness({ fake })
+  assert.equal(await runCli(['sessions', 'list'], h.io), 0)
+  const text = h.out()
+  assert.match(text, /^MARKS\s+WHEN/m)
+  assert.match(text, /^up\s+2023-11-14 22:13\s+work\s+Release notes/m)
+  assert.match(text, /^a\s+2023-11-03 08:26\s+work\s+Bug triage/m)
+  assert.match(text, /MARKS: u unread, p pinned, a archived\./)
+})
+
+test('sessions list still lists when the dashboard will not say, and calls the marks unknown', async () => {
+  const h = harness()
+  assert.equal(await runCli(['sessions', 'list', '--stored'], h.io), 0)
+  const text = h.out()
+  assert.match(text, /Release notes/)
+  assert.match(text, /^\?\s+2023-11-14/m)
+  assert.match(text, /MARKS: unknown/)
+})
+
+test('sessions list --json says whether the marks were known', async () => {
+  const fake = new FakeHermes()
+  fake.route('GET', '/api/sessions', { sessions: [{ id: 's1', unread: true, pinned: false, archived: false }] })
+  const h = harness({ fake })
+  assert.equal(await runCli(['sessions', 'list', '--json'], h.io), 0)
+  const data = jsonOf(h.out()).data as { marksKnown: boolean; sessions: { id: string; marks: unknown }[] }
+  assert.equal(data.marksKnown, true)
+  assert.deepEqual(data.sessions[0].marks, { unread: true, pinned: false, archived: false })
+})
+
+test('sessions refuses a verb it does not have, and a verb with no chat', async () => {
+  const h = harness()
+  assert.equal(await runCli(['sessions', 'prune', 's1'], h.io), 2)
+  assert.match(h.err(), /is not something sessions do/)
+  assert.equal(await runCli(['sessions', 'rename', 's1'], h.io), 2)
+  assert.match(h.err(), /say the new name after the id/)
+  assert.equal(await runCli(['sessions', 'delete'], h.io), 2)
+  assert.match(h.err(), /say which chat/)
+  assert.equal(h.fake.mutations.length, 0)
+})
+
+// ── usage ───────────────────────────────────────────────────────────────────
+
+function withSpend(fake: FakeHermes): FakeHermes {
+  fake.spendAnswer = {
+    period_days: 2,
+    daily: [
+      { day: '2026-12-20', input_tokens: 550359, output_tokens: 161348, cache_read_tokens: 18801920, reasoning_tokens: 93893, estimated_cost: 0.31969212, actual_cost: 0, sessions: 2, api_calls: 230 },
+      { day: '2026-12-23', input_tokens: 4127969, output_tokens: 1087561, cache_read_tokens: 148687616, reasoning_tokens: 535586, estimated_cost: 2.370256096, actual_cost: 0, sessions: 26, api_calls: 1757 },
+    ],
+    totals: {
+      total_input: 4678328,
+      total_output: 1248909,
+      total_cache_read: 167489536,
+      total_reasoning: 629479,
+      total_estimated_cost: 2.689948216,
+      total_actual_cost: 0,
+      total_sessions: 28,
+      total_api_calls: 1987,
+    },
+  }
+  fake.liveChats = [{ id: 's2', profile: 'work', title: 'Bug triage', source: 'local', startedAt: 1_699_000_000, messageCount: 9, running: true }]
+  fake.statsAnswers.set('s2', {
+    input_tokens: 310,
+    output_tokens: 61,
+    cache_read_tokens: 33280,
+    context_tokens: 16899,
+    context_length: 1000000,
+    model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
+  })
+  return fake
+}
+
+test('usage rolls the days up and counts only the chats that are running', async () => {
+  const fake = withSpend(new FakeHermes())
+  const h = harness({ fake })
+  assert.equal(await runCli(['usage', '--days', '2'], h.io), 0)
+  const text = h.out()
+  assert.match(text, /Spend over 2 days/)
+  assert.match(text, /^DAY\s+INPUT\s+OUTPUT\s+CACHE READ\s+REASONING\s+EST\. COST/m)
+  assert.match(text, /^2026-12-20\s+550,359\s+161,348\s+18,801,920\s+93,893\s+\$0\.32/m)
+  assert.match(text, /^TOTAL\s+4,678,328\s+1,248,909\s+167,489,536\s+629,479\s+\$2\.69/m)
+  assert.match(text, /Bug triage\s+deepseek-ai\/DeepSeek-V4\.1-Flash-1017\s+310\s+61\s+33,280\s+16,899 of 1,000,000/)
+  // The stored chat beside it has no counters, so it is named as not running rather than shown as zero.
+  assert.match(text, /Not running, so Hermes has no figures for them: Release notes\./)
+  assert.deepEqual(fake.spendCall, { days: 2, profile: undefined })
+})
+
+test('usage with no chat running says the counters are not there instead of zeroes', async () => {
+  const fake = withSpend(new FakeHermes())
+  fake.liveChats = []
+  const h = harness({ fake })
+  assert.equal(await runCli(['usage'], h.io), 0)
+  assert.match(h.out(), /No chat is running right now.*zeros for a stored chat/)
+})
+
+test('usage names a running chat Hermes has counted nothing for instead of printing zeroes', async () => {
+  const fake = withSpend(new FakeHermes())
+  fake.liveChats = [
+    ...fake.liveChats,
+    { id: 's3', profile: 'work', title: 'Fresh chat', source: 'local', startedAt: 1_700_000_000, messageCount: 0, running: true },
+  ]
+  const h = harness({ fake })
+  assert.equal(await runCli(['usage'], h.io), 0)
+  const text = h.out()
+  assert.match(text, /Running, but Hermes has counted nothing for them yet: Fresh chat\./)
+  assert.ok(!/^Fresh chat\s/m.test(text), 'an uncounted chat was given a row of zeroes')
+})
+
+test('usage --json is one document of days and chats', async () => {
+  const h = harness({ fake: withSpend(new FakeHermes()) })
+  assert.equal(await runCli(['usage', '--days', '2', '--json'], h.io), 0)
+  const data = jsonOf(h.out()).data as Record<string, unknown>
+  assert.equal(data.period, 2)
+  const daily = data.daily as { day: string; tokensIn: number }[]
+  assert.deepEqual(daily.map((row) => row.day), ['2026-12-20', '2026-12-23'])
+  assert.equal(daily[0].tokensIn, 550359)
+  const totals = data.totals as { estimatedCost: number; cacheRead: number }
+  assert.equal(totals.cacheRead, 167489536)
+  const chats = data.chats as { id: string; context: number }[]
+  assert.equal(chats[0].id, 's2')
+  assert.equal(chats[0].context, 16899)
+})
+
+test('usage on a Hermes without the analytics route says so and exits 1', async () => {
+  const fake = new FakeHermes()
+  fake.spendAnswer = new Error('Hermes answered 404 for GET /api/analytics/usage?days=7')
+  const h = harness({ fake })
+  assert.equal(await runCli(['usage'], h.io), 1)
+  assert.match(h.err(), /would not report spend: .*older than this feature/)
+  assert.equal(h.err().trim().split('\n').length, 1)
+})
+
+// ── status: inbox ───────────────────────────────────────────────────────────
+
+test('status adds the inbox count when the gateway has one', async () => {
+  const fake = new FakeHermes()
+  fake.rpcAnswer('profiles.list', { profiles: [] }).rpcAnswer('session.list', { sessions: [] })
+  fake.inboxAnswer = {
+    unreadCount: 1,
+    items: [
+      { sessionId: 'c1', jobName: 'morning digest', preview: 'Two new issues', unread: true, deliveredAt: 1_700_000_000, running: false },
+      { sessionId: 'c2', jobName: 'nightly review', preview: 'All green', unread: false, deliveredAt: 1_699_000_000, running: false },
+    ],
+  }
+  const h = harness({ fake })
+  assert.equal(await runCli(['status'], h.io), 0)
+  assert.match(h.out(), /^Inbox: 1 unread of 2$/m)
+})
+
+test('status --json carries the inbox counts, or null when there is none', async () => {
+  const fake = new FakeHermes()
+  fake.rpcAnswer('profiles.list', { profiles: [] }).rpcAnswer('session.list', { sessions: [] })
+  fake.inboxAnswer = { unreadCount: 2, items: [] }
+  const h = harness({ fake })
+  assert.equal(await runCli(['status', '--json'], h.io), 0)
+  assert.deepEqual((jsonOf(h.out()).data as Record<string, unknown>).inbox, { unread: 2, total: 0 })
 })

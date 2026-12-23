@@ -5,7 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { HermesApi } from '../src/types.ts'
 import { RpcError } from '../src/gateway.ts'
-import { avatar, checkName, configure, create, describe, list, models, setAvatar } from '../src/profiles.ts'
+import { avatar, checkName, configure, create, describe, list, models, priceLabel, setAvatar, visionLabel } from '../src/profiles.ts'
 
 type Call = { method: string; params: Record<string, unknown> }
 type Answer = unknown | ((params: Record<string, unknown>) => unknown)
@@ -349,4 +349,106 @@ test('models lists providers, including ones that still need a sign-in', async (
   assert.equal(catalog.providers[1].warning, 'paste OPENAI_API_KEY to activate')
   assert.equal(catalog.providers[1].authType, 'api_key')
   assert.deepEqual(fake.callsTo('model.options')[0].params, { include_unconfigured: true, profile: 'work' })
+})
+
+test('models keeps the price, capability and catalogue rows Hermes sent', async () => {
+  const fake = new FakeGateway().answer('model.options', {
+    model: 'claude-x',
+    provider: 'anthropic',
+    providers: [
+      {
+        slug: 'anthropic',
+        name: 'Anthropic',
+        authenticated: true,
+        is_current: true,
+        models: ['claude-x', 'claude-y', 'claude-old'],
+        aliases: ['anthropic-legacy'],
+        featured_models: ['claude-x'],
+        unavailable_models: ['claude-old'],
+        free_tier: false,
+        pricing: {
+          'claude-x': { input: '$3.00', output: '$15.00', cache: '$0.30' },
+          'claude-y': { input: 'free', output: 'free' },
+        },
+        capabilities: {
+          'claude-x': { fast: true, reasoning: true, context_window: 200000, reasoning_efforts: ['low', 'high'] },
+          'claude-y': { fast: false, reasoning: true },
+        },
+      },
+    ],
+  })
+
+  const provider = (await models(fake.api())).providers[0]
+
+  assert.deepEqual(provider.aliases, ['anthropic-legacy'])
+  assert.deepEqual(provider.featuredModels, ['claude-x'])
+  assert.deepEqual(provider.unavailableModels, ['claude-old'])
+  assert.equal(provider.freeTier, false)
+  assert.equal(provider.pricingPending, false)
+  assert.deepEqual(provider.pricing['claude-x'], { free: false, input: '$3.00', output: '$15.00', cache: '$0.30' })
+  assert.deepEqual(provider.pricing['claude-y'], { free: true })
+  assert.deepEqual(provider.capabilities['claude-x'], {
+    fast: true,
+    reasoning: true,
+    contextWindow: 200000,
+    reasoningEfforts: ['low', 'high'],
+  })
+  // Hermes sent no vision flag, so the answer is "not reported" rather than "cannot see images".
+  assert.equal(provider.capabilities['claude-x'].vision, undefined)
+})
+
+test('pending prices and a pending free tier read as unknown, which is not free', async () => {
+  const fake = new FakeGateway().answer('model.options', {
+    providers: [
+      {
+        slug: 'acme',
+        name: 'Acme',
+        models: ['model-a'],
+        pricing_pending: true,
+        pricing: { 'model-a': { input: 'free', output: 'free' } },
+        free_tier_pending: true,
+      },
+    ],
+  })
+
+  const provider = (await models(fake.api())).providers[0]
+
+  // The cached catalogue ships prices it has not fetched: keeping them would show every model free.
+  assert.deepEqual(provider.pricing, {})
+  assert.equal(provider.pricingPending, true)
+  assert.equal(priceLabel(provider.pricing['model-a'], provider.pricingPending), 'prices not fetched yet')
+  // Hermes did not say whether there is a free tier, which is not the same as there being none.
+  assert.equal(provider.freeTier, undefined)
+  assert.equal(provider.freeTierPending, true)
+})
+
+test('a model with no price on either side is left out of the price map', async () => {
+  const fake = new FakeGateway().answer('model.options', {
+    providers: [
+      {
+        slug: 'acme',
+        name: 'Acme',
+        models: ['model-a', 'model-b'],
+        pricing: { 'model-a': { input: '', output: '' }, 'model-b': { input: '$1.00', output: '' } },
+      },
+    ],
+  })
+
+  const provider = (await models(fake.api())).providers[0]
+
+  assert.deepEqual(Object.keys(provider.pricing), ['model-b'])
+  assert.equal(priceLabel(provider.pricing['model-a'], false), 'price unknown')
+})
+
+test('the price and vision labels say what is known and never guess the rest', () => {
+  assert.equal(priceLabel({ free: false, input: '$3.00', output: '$15.00' }), '$3.00 in / $15.00 out per Mtok')
+  assert.equal(priceLabel({ free: false, input: '$1.00' }), '$1.00 in per Mtok')
+  assert.equal(priceLabel({ free: true }), 'free')
+  assert.equal(priceLabel(undefined), 'price unknown')
+  assert.equal(priceLabel(undefined, true), 'prices not fetched yet')
+
+  assert.equal(visionLabel({ fast: true, reasoning: false, vision: true }), 'vision')
+  assert.equal(visionLabel({ fast: true, reasoning: false, vision: false }), 'no vision')
+  assert.equal(visionLabel({ fast: true, reasoning: false }), 'vision not reported')
+  assert.equal(visionLabel(undefined), 'vision not reported')
 })

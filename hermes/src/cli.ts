@@ -7,7 +7,7 @@
 
 import { configPath, loadConfig, patchConfig, resolveConnection, type Auth, type Config } from './config.ts'
 import { connect as openConnection, localMinter, probe, type ProbeReport } from './connect.ts'
-import { isMissingMethod } from './gateway.ts'
+import { ConnectError, isMissingMethod } from './gateway.ts'
 import { defaultIndexRoot, fetchChats, mirror } from './index-mirror.ts'
 import { list as listAgents } from './profiles.ts'
 import { edit as editMemory, entries as memoryEntries, forget as forgetMemory, type Entries } from './memory.ts'
@@ -31,7 +31,7 @@ import {
 } from './pairing.ts'
 import { startSettings, type SettingsServer } from './settings-page.ts'
 import type { Minter } from './tickets.ts'
-import type { HermesApi } from './types.ts'
+import type { Chat, HermesApi, SessionOperation, SessionSearchRow } from './types.ts'
 
 const USAGE = `Usage: vouy-hermes <command> [options]
 
@@ -42,6 +42,9 @@ Commands
   status                     What Vouy is pointed at, and which features work
   agents                     The agents (Hermes profiles) on that Hermes
   chats                      Recent chats, newest first
+  search <query>             Find what was said in any chat
+  sessions [<verb>]          List chats, or rename, pin, archive, mark unread, delete one
+  usage                      Tokens and cost, per day and per chat that is running
   index                      Refresh the chat list Vouy's sidebar reads
   memory <agent>             What an agent remembers
   messaging                  Platforms, setup steps and who may talk to the agent
@@ -61,6 +64,26 @@ connect
 chats
   --agent <name>             One agent's chats; the default agent otherwise
   --limit <n>                How many to list (20)
+
+search
+  --agent <name>             One agent's chats; every agent otherwise
+  --limit <n>                How many chats to show (10)
+
+sessions
+  list                       The saved chats, newest first (the same as plain \`sessions\`)
+  rename <id> <title>        Give one chat another name
+  pin|unpin <id>             Keep it at the top of the list, or stop
+  archive|unarchive <id>     Put it out of the way, or bring it back
+  unread <id>                Mark it unread again, as if a message had just arrived
+  delete <id> --yes          Remove it and its transcript, for good
+  --stored                   The saved chats, which is what this lists by default
+  --agent <name>             One agent's chats; the default agent otherwise
+  --limit <n>                How many to list (20)
+  --yes                      Confirm a delete; without it nothing is deleted
+
+usage
+  --agent <name>             One agent's day totals and chats
+  --days <n>                 How many days back to count (7)
 
 index
   --agent <name>             One agent's chats; the default agent otherwise
@@ -119,6 +142,9 @@ const COMMANDS: Record<string, { spec: Spec; run: (args: Args, io: Io) => Promis
   status: { spec: {}, run: commandStatus },
   agents: { spec: {}, run: commandAgents },
   chats: { spec: { values: ['--agent', '--limit'] }, run: commandChats },
+  search: { spec: { values: ['--agent', '--limit'] }, run: commandSearch },
+  sessions: { spec: { switches: ['--stored', '--yes'], values: ['--agent', '--limit'] }, run: commandSessions },
+  usage: { spec: { values: ['--agent', '--days'] }, run: commandUsage },
   index: { spec: { values: ['--agent', '--limit'] }, run: commandIndex },
   memory: { spec: { values: ['--query', '--edit', '--forget'] }, run: commandMemory },
   messaging: {
@@ -213,7 +239,9 @@ export async function runCli(argv: string[], overrides: Partial<Io> = {}): Promi
 function parse(argv: string[]): Args {
   const [command = '', ...tail] = argv
   if (!command) {
-    throw new UsageError('say which command to run: connect, status, agents, chats, index, memory, messaging or settings.')
+    throw new UsageError(
+      'say which command to run: connect, status, agents, chats, search, sessions, usage, index, memory, messaging or settings.',
+    )
   }
   const entry = COMMANDS[command]
   if (!entry) throw new UsageError(`"${command}" is not a command.`)
@@ -405,6 +433,7 @@ async function commandStatus(args: Args, io: Io): Promise<number> {
 
   try {
     const rows = await capabilities(api, saved.agent)
+    const inbox = await inboxLine(api, saved.agent)
     // The socket is up when a method answered. A missing method also means it answered, but that
     // case shows up as its own capability line, so there is nothing to hide here.
     const socket = rows.some((row) => row.available && (row.feature === 'Agents' || row.feature === 'Chats'))
@@ -425,6 +454,7 @@ async function commandStatus(args: Args, io: Io): Promise<number> {
             version: api.connection.version ?? null,
             socket,
             capabilities: rows,
+            inbox: inbox ?? null,
             override,
             config: io.configPath(),
           },
@@ -443,6 +473,8 @@ async function commandStatus(args: Args, io: Io): Promise<number> {
     for (const row of rows) {
       io.out(`${row.feature.padEnd(width)}  ${row.available ? 'available' : `unavailable — ${row.reason ?? 'no reason given'}`}\n`)
     }
+    // An older gateway has no inbox at all, and then this line is simply absent.
+    if (inbox) io.out(`\nInbox: ${inbox.unread} unread of ${inbox.total}\n`)
     if (rows.some((row) => !row.available)) {
       io.out('\nRun `vouy-hermes connect <url> --user <name> --password <password>` to sign in to\n')
       io.out('the dashboard itself, or `vouy-hermes settings` for the same checks in a browser.\n')
@@ -463,6 +495,10 @@ export async function capabilities(api: HermesApi, agent?: string): Promise<Capa
     await askSocket(api, 'Agents', 'profiles.list', {}),
     await askSocket(api, 'Chats', 'session.list', { limit: 1 }),
   ]
+
+  // Search and spend are dashboard routes, so they need the sign-in memory and messaging need.
+  rows.push(await askRoute(api, 'Search', (probe) => probe.searchSessions('hermes', { limit: 1 })))
+  rows.push(await askRoute(api, 'Usage', (probe) => probe.spend(1)))
 
   rows.push(await askRest(api, 'Memory', `/api/learning/graph?profile=${encodeURIComponent(agent || 'default')}`))
   const messaging = await askRest(api, 'Messaging', '/api/messaging/platforms')
@@ -498,6 +534,30 @@ async function askRest(api: HermesApi, feature: string, path: string): Promise<C
     return { feature, available: true }
   } catch (error) {
     return { feature, available: false, reason: restRefusal(error, api.connection.auth) }
+  }
+}
+
+/** A feature the typed client owns rather than a bare route, asked the way the command asks it. */
+async function askRoute(
+  api: HermesApi,
+  feature: string,
+  ask: (probe: HermesApi) => Promise<unknown>,
+): Promise<Capability> {
+  try {
+    await ask(api)
+    return { feature, available: true }
+  } catch (error) {
+    return { feature, available: false, reason: restRefusal(error, api.connection.auth) }
+  }
+}
+
+/** The inbox count for status. An older gateway has no inbox, and then there is nothing to say. */
+async function inboxLine(api: HermesApi, agent?: string): Promise<{ unread: number; total: number } | undefined> {
+  try {
+    const inbox = await api.inbox(agent ? { profile: agent } : {})
+    return { unread: inbox.unreadCount, total: inbox.items.length }
+  } catch {
+    return undefined
   }
 }
 
@@ -583,6 +643,444 @@ async function commandChats(args: Args, io: Io): Promise<number> {
     return 0
   } finally {
     api.close()
+  }
+}
+
+// ── search ───────────────────────────────────────────────────────────────────
+
+const SEARCH_LIMIT = 10
+
+async function commandSearch(args: Args, io: Io): Promise<number> {
+  const query = args.positionals.join(' ').trim()
+  if (!query) throw new UsageError('say what to search for: vouy-hermes search "words from the chat".')
+  const agent = value(args, '--agent')
+  const limit = count(args, '--limit', SEARCH_LIMIT)
+  const api = await openConnectionFor(io)
+  try {
+    let hits: SessionSearchRow[]
+    try {
+      hits = await api.searchSessions(query, { ...(agent ? { profile: agent } : {}), limit })
+    } catch (error) {
+      // A gateway older than the search route is a plain sentence, not a stack trace.
+      throw new Error(searchRefusal(error, api.connection.auth))
+    }
+    if (args.json) {
+      io.out(`${JSON.stringify({ ok: true, data: { query, agent: agent ?? null, results: hits } })}\n`)
+      return 0
+    }
+    if (!hits.length) {
+      io.out(`nothing found for "${query}".\n`)
+      return 0
+    }
+    const lines = [`${hits.length} ${hits.length === 1 ? 'chat' : 'chats'} with "${query}":`, '']
+    hits.forEach((hit, at) => {
+      if (at) lines.push('')
+      lines.push(`${clip(hit.title || '(untitled)', 72)}${hit.archived ? '  (archived)' : ''}`)
+      lines.push(`  ${hit.profile ?? 'agent not reported'} · ${hit.messageCount} msg${hit.messageCount === 1 ? '' : 's'} · ${when(hit.lastActive || hit.startedAt)}`)
+      lines.push(`  ${clip(marked(hit.snippet), 300)}`)
+      lines.push(`  id ${hit.sessionId}`)
+    })
+    lines.push('', '* marks the words that matched.')
+    io.out(`${lines.join('\n')}\n`)
+    return 0
+  } finally {
+    api.close()
+  }
+}
+
+/** Hermes wraps each hit in `>>>like this<<<`; a terminal reads `*like this*` as emphasis. */
+function marked(snippet: string): string {
+  return snippet.replace(/>>>([\s\S]*?)<<</g, '*$1*')
+}
+
+function searchRefusal(error: unknown, auth: string): string {
+  const message = plain(error)
+  // Search is its own dashboard route, so a gateway without it is simply too old; say that first.
+  if (/answered 404/.test(message)) {
+    return 'this Hermes cannot search its chats: it has no /api/sessions/search route, so it is older than this feature'
+  }
+  return `this Hermes would not search: ${restRefusal(error, auth)}`
+}
+
+// ── sessions ─────────────────────────────────────────────────────────────────
+
+const SESSIONS_LIMIT = 20
+
+/** The sidebar flags, which Hermes takes as one `sidebar` mutation with the field set. */
+const SIDEBAR_FLAGS: Record<string, { field: 'pinned' | 'archived' | 'unread'; on: boolean; done: string }> = {
+  pin: { field: 'pinned', on: true, done: 'Pinned' },
+  unpin: { field: 'pinned', on: false, done: 'Unpinned' },
+  archive: { field: 'archived', on: true, done: 'Archived' },
+  unarchive: { field: 'archived', on: false, done: 'Unarchived' },
+  unread: { field: 'unread', on: true, done: 'Marked unread:' },
+}
+
+type Marks = { unread: boolean; pinned: boolean; archived: boolean }
+
+async function commandSessions(args: Args, io: Io): Promise<number> {
+  const [verb = 'list', ...words] = args.positionals
+  if (verb === 'list') return listSessions(args, io)
+  if (!(verb in SIDEBAR_FLAGS) && verb !== 'rename' && verb !== 'delete') {
+    throw new UsageError(
+      `"${verb}" is not something sessions do: list, rename, pin, unpin, archive, unarchive, unread or delete.`,
+    )
+  }
+  const id = words[0]
+  if (!id) throw new UsageError(`say which chat: vouy-hermes sessions ${verb} <id>.`)
+  const title = words.slice(1).join(' ').trim()
+  if (verb === 'rename' && !title) {
+    throw new UsageError('say the new name after the id: vouy-hermes sessions rename <id> "new name".')
+  }
+  if (verb !== 'rename' && words.length > 1) {
+    throw new UsageError(`\`sessions ${verb}\` changes one chat and takes no other words.`)
+  }
+
+  const agent = value(args, '--agent')
+  const api = await openConnectionFor(io)
+  try {
+    // A delete names what it would remove before it removes it, and only from an explicit --yes.
+    if (verb === 'delete') {
+      const found = await findSession(api, id, agent)
+      const name = found?.title || '(untitled)'
+      if (!has(args, '--yes')) {
+        if (args.json) {
+          io.out(`${JSON.stringify({ ok: false, refused: 'delete needs --yes', session: { id, title: name } })}\n`)
+          return 1
+        }
+        io.out(`Would delete ${id} "${name}", and its transcript, for good.\n`)
+        io.out('Run the same command with --yes if that is the chat you mean.\n')
+        return 1
+      }
+      await change(api, id, 'delete', {}, agent, verb)
+      if (args.json) io.out(`${JSON.stringify({ ok: true, data: { id, verb, title: name } })}\n`)
+      else io.out(`Deleted ${id} "${name}".\n`)
+      return 0
+    }
+
+    const payload = verb === 'rename' ? { title } : { [SIDEBAR_FLAGS[verb].field]: SIDEBAR_FLAGS[verb].on }
+    await change(api, id, 'sidebar', payload, agent, verb)
+    const done = verb === 'rename' ? `Renamed ${id} to "${title}".` : `${SIDEBAR_FLAGS[verb].done} ${id}.`
+    if (args.json) io.out(`${JSON.stringify({ ok: true, data: { id, verb, title: verb === 'rename' ? title : undefined } })}\n`)
+    else io.out(`${done}\n`)
+    return 0
+  } finally {
+    api.close()
+  }
+}
+
+/**
+ * One stored-chat change. Hermes re-reads the revision and retries once; a second loss means a
+ * browser changed the same chat, and saying so beats a refusal with no way back.
+ */
+async function change(
+  api: HermesApi,
+  id: string,
+  operation: SessionOperation,
+  payload: Record<string, unknown>,
+  agent: string | undefined,
+  verb: string,
+): Promise<void> {
+  try {
+    await api.mutateSession(id, operation, payload, agent ? { profile: agent } : {})
+  } catch (error) {
+    if (error instanceof ConnectError && error.code === 'conflict') {
+      throw new Error(
+        `that chat changed elsewhere, so nothing was changed. Run \`vouy-hermes sessions ${verb} ${id}\` again.`,
+      )
+    }
+    throw error
+  }
+}
+
+/** A chat's title, from the dashboard's row or, failing that, the list Vouy already reads. */
+async function findSession(api: HermesApi, id: string, agent?: string): Promise<{ id: string; title: string } | undefined> {
+  const suffix = agent ? `?profile=${encodeURIComponent(agent)}` : ''
+  try {
+    const row = record(await api.rest('GET', `/api/sessions/${encodeURIComponent(id)}${suffix}`))
+    if (row) return { id, title: str(row.title) ?? '' }
+  } catch {
+    // No dashboard sign-in: the chat list still knows the title.
+  }
+  const chats = await api.chats(agent, 200).catch(() => [] as Chat[])
+  const found = chats.find((chat) => chat.id === id || chat.resolvedId === id)
+  return found ? { id: found.id, title: found.title } : undefined
+}
+
+async function listSessions(args: Args, io: Io): Promise<number> {
+  const agent = value(args, '--agent')
+  const limit = count(args, '--limit', SESSIONS_LIMIT)
+  const api = await openConnectionFor(io)
+  try {
+    // Stored chats are what a plain listing means, which is also what `--stored` asks for.
+    const chats = await api.chats(agent, limit)
+    const { marks, problem } = await marksOf(api, agent, Math.max(limit, 50))
+    if (args.json) {
+      io.out(
+        `${JSON.stringify({
+          ok: true,
+          data: {
+            agent: agent ?? null,
+            stored: true,
+            marksKnown: marks !== undefined,
+            ...(problem ? { marksProblem: problem } : {}),
+            sessions: chats.map((chat) => ({ ...chat, marks: marks?.get(chat.id) ?? null })),
+          },
+        })}\n`,
+      )
+      return 0
+    }
+    if (!chats.length) {
+      io.out(`${agent ? `No chats for '${agent}'` : 'No chats'} yet.\n`)
+      return 0
+    }
+    const rows = chats.map((chat) => [
+      markCell(marks, chat.id),
+      when(chat.startedAt),
+      chat.profile,
+      clip(chat.title || '(untitled)', 44),
+      String(chat.messageCount),
+      chat.id,
+    ])
+    io.out(`${table(['MARKS', 'WHEN', 'AGENT', 'TITLE', 'MSGS', 'ID'], rows)}\n`)
+    io.out(
+      marks
+        ? '\nMARKS: u unread, p pinned, a archived.\n'
+        : `\nMARKS: unknown, because the dashboard would not say: ${problem ?? 'no answer'}.\n`,
+    )
+    return 0
+  } finally {
+    api.close()
+  }
+}
+
+/**
+ * The sidebar flags per chat. The socket's session rows carry none of them on this gateway, so they
+ * come from the dashboard's own route; without an answer the column says unknown rather than empty,
+ * and says why: a ticket that has just been minted is occasionally refused once.
+ */
+async function marksOf(
+  api: HermesApi,
+  agent: string | undefined,
+  limit: number,
+): Promise<{ marks?: Map<string, Marks>; problem?: string }> {
+  const query = new URLSearchParams({ limit: String(limit) })
+  if (agent) query.set('profile', agent)
+  let last = ''
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const out = record(await api.rest('GET', `/api/sessions?${query.toString()}`))
+      const rows = out && Array.isArray(out.sessions) ? out.sessions.filter(record) : []
+      const marks = new Map<string, Marks>()
+      for (const row of rows) {
+        const id = str(row.id) ?? str(row.session_id)
+        if (!id) continue
+        marks.set(id, { unread: row.unread === true, pinned: row.pinned === true, archived: row.archived === true })
+      }
+      return { marks }
+    } catch (error) {
+      last = plain(error)
+    }
+  }
+  return { problem: last }
+}
+
+function markCell(marks: Map<string, Marks> | undefined, id: string): string {
+  if (!marks) return '?'
+  const found = marks.get(id)
+  if (!found) return ''
+  return `${found.unread ? 'u' : ''}${found.pinned ? 'p' : ''}${found.archived ? 'a' : ''}`
+}
+
+// ── usage ────────────────────────────────────────────────────────────────────
+
+const USAGE_DAYS = 7
+const USAGE_CHATS = 8
+
+type ChatUsage = {
+  id: string
+  title: string
+  model?: string
+  tokensIn: number
+  tokensOut: number
+  cacheRead: number
+  context?: number
+  contextMax?: number
+  /** False when Hermes answered nothing for this chat, which is not the same as counting zero. */
+  measured: boolean
+}
+
+async function commandUsage(args: Args, io: Io): Promise<number> {
+  const agent = value(args, '--agent')
+  const days = count(args, '--days', USAGE_DAYS)
+  const api = await openConnectionFor(io)
+  try {
+    let spend: Record<string, unknown>
+    try {
+      spend = await api.spend(days, agent)
+    } catch (error) {
+      throw new Error(`this Hermes would not report spend: ${restRefusal(error, api.connection.auth)}.`)
+    }
+    const daily = rowsOf(spend.daily).map(dayOf)
+    const totals = record(spend.totals) ?? {}
+    const running = await liveUsage(api, agent)
+    // A stored chat answers zeros from `stats`, so only the live page is worth asking.
+    const storedNames = running.known
+      ? (await api.chats(agent, USAGE_CHATS).catch(() => [] as Chat[]))
+          .filter((chat) => !running.chats.some((row) => row.id === chat.id))
+          .map((chat) => chat.title || chat.id)
+      : []
+
+    if (args.json) {
+      io.out(
+        `${JSON.stringify({
+          ok: true,
+          data: {
+            agent: agent ?? null,
+            days,
+            period: whole(spend.period_days) ?? days,
+            daily,
+            totals: {
+              tokensIn: whole(totals.total_input) ?? 0,
+              tokensOut: whole(totals.total_output) ?? 0,
+              cacheRead: whole(totals.total_cache_read) ?? 0,
+              reasoning: whole(totals.total_reasoning) ?? 0,
+              estimatedCost: whole(totals.total_estimated_cost) ?? 0,
+              actualCost: whole(totals.total_actual_cost) ?? 0,
+              sessions: whole(totals.total_sessions) ?? 0,
+              apiCalls: whole(totals.total_api_calls) ?? 0,
+            },
+            chatsKnown: running.known,
+            chats: running.chats,
+            notRunning: storedNames,
+          },
+        })}\n`,
+      )
+      return 0
+    }
+
+    io.out(`Spend over ${days} ${days === 1 ? 'day' : 'days'}, from Hermes's own analytics:\n`)
+    if (!daily.length) {
+      io.out('No usage is recorded for that period.\n')
+    } else {
+      const rows = daily.map((day) => [
+        day.day,
+        spaced(day.tokensIn),
+        spaced(day.tokensOut),
+        spaced(day.cacheRead),
+        spaced(day.reasoning),
+        money(day.estimatedCost),
+      ])
+      rows.push([
+        'TOTAL',
+        spaced(whole(totals.total_input) ?? 0),
+        spaced(whole(totals.total_output) ?? 0),
+        spaced(whole(totals.total_cache_read) ?? 0),
+        spaced(whole(totals.total_reasoning) ?? 0),
+        money(whole(totals.total_estimated_cost) ?? 0),
+      ])
+      io.out(`${table(['DAY', 'INPUT', 'OUTPUT', 'CACHE READ', 'REASONING', 'EST. COST'], rows)}\n`)
+      io.out("\nCost is Hermes's estimate from published prices, not a bill.\n")
+    }
+
+    io.out('')
+    if (!running.known) {
+      io.out('This Hermes did not say which chats are running, so there are no per-chat figures.\n')
+    } else if (!running.chats.length) {
+      io.out('No chat is running right now, so there are no per-chat figures; Hermes answers zeros for a stored chat.\n')
+    } else {
+      const counted = running.chats.filter((chat) => chat.measured)
+      const blank = running.chats.filter((chat) => !chat.measured)
+      if (!counted.length) {
+        io.out('Running chats are listed, but Hermes has counted no tokens for any of them yet.\n')
+      } else {
+        io.out("Running chats, from Hermes's own counters:\n")
+        const rows = counted.map((chat) => [
+          clip(chat.title, 32),
+          clip(chat.model ?? '—', 40),
+          spaced(chat.tokensIn),
+          spaced(chat.tokensOut),
+          spaced(chat.cacheRead),
+          chat.context === undefined
+            ? 'not known'
+            : chat.contextMax
+              ? `${spaced(chat.context)} of ${spaced(chat.contextMax)}`
+              : spaced(chat.context),
+        ])
+        io.out(`${table(['CHAT', 'MODEL', 'INPUT', 'OUTPUT', 'CACHE READ', 'CONTEXT'], rows)}\n`)
+      }
+      if (blank.length) {
+        io.out(
+          `\nRunning, but Hermes has counted nothing for them yet: ${blank
+            .map((chat) => clip(chat.title, 40))
+            .join(', ')}.\n`,
+        )
+      }
+    }
+    if (storedNames.length) {
+      io.out(`\nNot running, so Hermes has no figures for them: ${storedNames.map((name) => clip(name, 40)).join(', ')}.\n`)
+    }
+    return 0
+  } finally {
+    api.close()
+  }
+}
+
+/** Per-chat counters for the chats the gateway holds open, which are the only ones it counts. */
+async function liveUsage(api: HermesApi, agent?: string): Promise<{ chats: ChatUsage[]; known: boolean }> {
+  let chats: Chat[]
+  try {
+    const page = await api.chatPage({ ...(agent ? { profile: agent } : {}), scope: 'live', limit: USAGE_CHATS })
+    chats = page.chats.slice(0, USAGE_CHATS)
+  } catch {
+    // No live page on an older gateway: say the counters are unknown instead of showing zeroes.
+    return { chats: [], known: false }
+  }
+  const rows: ChatUsage[] = []
+  for (const chat of chats) {
+    const stats = record(await api.stats(chat.id).catch(() => undefined)) ?? {}
+    const row: ChatUsage = {
+      id: chat.id,
+      title: chat.title || '(untitled)',
+      tokensIn: whole(stats.input_tokens) ?? 0,
+      tokensOut: whole(stats.output_tokens) ?? 0,
+      cacheRead: whole(stats.cache_read_tokens) ?? 0,
+    }
+    const model = str(stats.model)
+    if (model) row.model = model
+    const context = whole(stats.context_tokens)
+    const contextMax = whole(stats.context_length)
+    if (context !== undefined) row.context = context
+    if (contextMax !== undefined) row.contextMax = contextMax
+    // A live chat Hermes has counted nothing for answers no model and no numbers: that is an
+    // answer of "not measured", so it is named apart from the chats that do have figures.
+    row.measured =
+      Boolean(model) || row.tokensIn > 0 || row.tokensOut > 0 || row.cacheRead > 0 || (context ?? 0) > 0
+    rows.push(row)
+  }
+  return { chats: rows, known: true }
+}
+
+function dayOf(row: Record<string, unknown>): {
+  day: string
+  tokensIn: number
+  tokensOut: number
+  cacheRead: number
+  reasoning: number
+  estimatedCost: number
+  actualCost: number
+  sessions: number
+  apiCalls: number
+} {
+  return {
+    day: str(row.day) ?? '',
+    tokensIn: whole(row.input_tokens) ?? 0,
+    tokensOut: whole(row.output_tokens) ?? 0,
+    cacheRead: whole(row.cache_read_tokens) ?? 0,
+    reasoning: whole(row.reasoning_tokens) ?? 0,
+    estimatedCost: whole(row.estimated_cost) ?? 0,
+    actualCost: whole(row.actual_cost) ?? 0,
+    sessions: whole(row.sessions) ?? 0,
+    apiCalls: whole(row.api_calls) ?? 0,
   }
 }
 
@@ -998,6 +1496,38 @@ function clip(text: string, width: number): string {
 
 function plain(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
+}
+
+function str(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+/** A count from a gateway answer. A missing one stays undefined, so it can be told from zero. */
+function whole(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function rowsOf(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value) ? value.reduce<Record<string, unknown>[]>((rows, row) => {
+    const found = record(row)
+    if (found) rows.push(found)
+    return rows
+  }, []) : []
+}
+
+/** Thousands separated, because a token count is read by its digits. */
+function spaced(value: number): string {
+  return String(Math.round(value)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+}
+
+/** Dollars, with enough places to show a small day's cost as something other than zero. */
+function money(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '—'
+  return value >= 0.01 ? `$${value.toFixed(2)}` : `$${value.toFixed(4)}`
 }
 
 /** Spread only the overrides a test actually named, so a key it left out keeps its default. */
