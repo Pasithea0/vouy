@@ -20,13 +20,28 @@ import type {
   ConnState,
   ConnectionInfo,
   FileAttachment,
+  GroupActor,
+  GroupCapabilities,
+  GroupContext,
+  GroupDriverStatus,
+  GroupEvent,
+  GroupList,
+  GroupListOptions,
+  GroupLog,
+  GroupMember,
+  GroupRoom,
+  GroupState,
+  GroupTombstone,
+  GroupsApi,
   HermesApi,
   HermesEvent,
   Inbox,
   InboxItem,
+  ModelSpendRow,
   PdfAttachment,
   SessionOperation,
   SessionSearchRow,
+  SessionUsage,
   Unsubscribe,
 } from './types.ts'
 import type { Minter } from './tickets.ts'
@@ -38,6 +53,8 @@ const HELLO_FALLBACK_MS = 5_000
 const PING_MS = 20_000
 const MAX_BACKOFF_MS = 30_000
 const REFRESH_MARGIN_MS = 60_000
+/** How many chats keep a live `session.usage` frame; a window shows a handful, not the store. */
+const USAGE_KEPT = 128
 /** How many stored-chat pages one query walks before it answers with the cursor it reached. */
 const CHAT_PAGE_MAX = 5
 /** The gateway refuses a `session.list` limit above this with invalid_params. */
@@ -171,6 +188,8 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
   const approvalFences = new Map<string, { promptId: string; generation?: number }>()
   /** Legacy server-to-client approval requests, answered by echoing their frame id. */
   const legacyRequests = new Map<string, { frameId: string; method: string; params: Record<string, unknown> }>()
+  /** The newest `session.usage` frame per chat: live cost, without a REST round trip. */
+  const usageFrames = new Map<string, SessionUsage>()
 
   let session: Session | null = null
   let provider = 'basic'
@@ -499,6 +518,23 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     if (key) approvalFences.set(key, { promptId: promptId ?? key, generation })
   }
 
+  /** Keep the newest usage frame for its chat; a pane reads it instead of asking REST again. */
+  function rememberUsage(envelope: EventEnvelope): void {
+    const usage = usageOf(eventParams(envelope))
+    if (!usage) return
+    usageFrames.delete(usage.sessionId)
+    usageFrames.set(usage.sessionId, usage)
+    // A long-lived window can see many chats; only the recent ones need a live frame.
+    if (usageFrames.size > USAGE_KEPT) {
+      const oldest = usageFrames.keys().next().value
+      if (oldest !== undefined) usageFrames.delete(oldest)
+    }
+  }
+
+  function lastUsage(sessionId: string): SessionUsage | undefined {
+    return usageFrames.get(sessionId)
+  }
+
   function onServerRequest(frameId: string, method: string, params: unknown): void {
     // Server-to-client requests are Hermes asking us something; they are never replies to a call.
     if (method !== 'approval' && method !== 'clarify') return
@@ -539,6 +575,7 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
       if (!envelope || typeof envelope.type !== 'string') return
       if (envelope.type === 'gateway.ready') noteHello()
       if (envelope.type === 'approval.request' && isRecord(envelope.payload)) rememberFence(envelope.payload)
+      if (envelope.type === 'session.usage') rememberUsage(envelope)
       emit({ method: envelope.type, params: eventParams(envelope) })
       return
     }
@@ -1139,6 +1176,34 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     return isRecord(out) ? out : {}
   }
 
+  async function analyticsModels(days: number, profile?: string): Promise<ModelSpendRow[]> {
+    // The same analytics family, per model. This is the only measured money a gateway reports.
+    const query = new URLSearchParams({ days: String(Math.max(1, Math.round(days))) })
+    if (profile) query.set('profile', profile)
+    const out = await rest('GET', `/api/analytics/models?${query.toString()}`)
+    const rows = isRecord(out) && Array.isArray(out.models) ? out.models : []
+    return rows.filter(isRecord).map(modelSpendOf).filter((row) => row.model !== '')
+  }
+
+  function modelSpendOf(row: Record<string, unknown>): ModelSpendRow {
+    const billed = num(row.actual_cost) ?? 0
+    return {
+      model: str(row.model) ?? '',
+      provider: str(row.provider),
+      inputTokens: num(row.input_tokens) ?? 0,
+      outputTokens: num(row.output_tokens) ?? 0,
+      cacheReadTokens: num(row.cache_read_tokens) ?? 0,
+      reasoningTokens: num(row.reasoning_tokens) ?? 0,
+      // A provider's bill wins; otherwise this is Hermes pricing its own tokens from list rates.
+      costUsd: billed > 0 ? billed : (num(row.estimated_cost) ?? 0),
+      billed: billed > 0,
+      sessions: num(row.sessions) ?? 0,
+      apiCalls: num(row.api_calls) ?? 0,
+      toolCalls: num(row.tool_calls),
+      lastUsedAt: num(row.last_used_at),
+    }
+  }
+
   function searchRowOf(row: Record<string, unknown>): SessionSearchRow {
     return {
       sessionId: str(row.session_id) ?? str(row.id) ?? '',
@@ -1417,6 +1482,338 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     return out as AttachmentResult
   }
 
+  // ── Groups (transport only) ───────────────────────────────────────────────
+  // One method per verb in `contracts/groups_bot_relay.py`: the contract's parameter names go out,
+  // types.ts shapes come back, and nothing here decides what a room means. Teams sit on top.
+
+  /** Every groups call may name a profile; it is sent only when the caller named one. */
+  function withProfile(profile?: string): Record<string, unknown> {
+    return profile ? { profile } : {}
+  }
+
+  function groupStrings(value: unknown): string[] {
+    return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+  }
+
+  function groupActorOf(value: unknown): GroupActor {
+    const row = isRecord(value) ? value : {}
+    return {
+      kind: str(row.kind) ?? '',
+      id: str(row.id) ?? '',
+      profile: str(row.profile),
+      displayName: str(row.display_name),
+      connectionId: str(row.connection_id),
+    }
+  }
+
+  function groupEventOf(value: unknown): GroupEvent {
+    const row = isRecord(value) ? value : {}
+    return {
+      roomId: str(row.room_id) ?? '',
+      seq: num(row.seq) ?? 0,
+      eventId: str(row.event_id) ?? '',
+      kind: str(row.kind) ?? '',
+      actor: groupActorOf(row.actor),
+      payload: isRecord(row.payload) ? row.payload : {},
+      createdAt: num(row.created_at) ?? 0,
+      authorityEpoch: num(row.authority_epoch),
+      idempotent: row.idempotent === true,
+    }
+  }
+
+  function groupMemberOf(value: unknown): GroupMember {
+    const row = isRecord(value) ? value : {}
+    return {
+      memberId: str(row.member_id),
+      profile: str(row.profile),
+      handle: str(row.handle),
+      displayName: str(row.display_name),
+      target: isRecord(row.target) ? row.target : undefined,
+    }
+  }
+
+  function groupRoomOf(value: unknown): GroupRoom {
+    const row = isRecord(value) ? value : {}
+    const members = Array.isArray(row.members) ? row.members : []
+    return {
+      roomId: str(row.room_id) ?? '',
+      name: str(row.name) ?? '',
+      members: members.filter(isRecord).map(groupMemberOf),
+      authorityGatewayId: str(row.authority_gateway_id) ?? '',
+      authorityEpoch: num(row.authority_epoch) ?? 0,
+      revision: num(row.revision) ?? 0,
+      createdAt: num(row.created_at) ?? 0,
+      updatedAt: num(row.updated_at) ?? 0,
+      disbandedAt: num(row.disbanded_at),
+      latestSeq: num(row.latest_seq),
+      profile: str(row.profile),
+      adopted: row.adopted === true,
+      idempotent: row.idempotent === true,
+      event: row.event === undefined ? undefined : groupEventOf(row.event),
+      claimEvent: row.claim_event === undefined ? undefined : groupEventOf(row.claim_event),
+      authorityClaim: row.authority_claim === undefined ? undefined : groupEventOf(row.authority_claim),
+    }
+  }
+
+  function groupContextOf(value: unknown): GroupContext {
+    const row = isRecord(value) ? value : {}
+    // Routing modes arrived after the first rooms existed, so an unknown word is left off rather
+    // than guessed at.
+    const routing = str(row.routing)
+    return {
+      purpose: str(row.purpose) ?? '',
+      notes: str(row.notes) ?? '',
+      routing: routing === 'everyone' || routing === 'lead' || routing === 'auto' ? routing : undefined,
+      leadMemberId: str(row.lead_member_id),
+    }
+  }
+
+  function groupDriverOf(row: unknown): GroupDriverStatus | undefined {
+    if (!isRecord(row)) return undefined
+    const list = (value: unknown): Record<string, unknown>[] => (Array.isArray(value) ? value.filter(isRecord) : [])
+    const counts: Record<string, number> = {}
+    if (isRecord(row.counts)) {
+      for (const [key, count] of Object.entries(row.counts)) {
+        const figured = num(count)
+        if (figured !== undefined) counts[key] = figured
+      }
+    }
+    return {
+      running: row.running === true,
+      working: row.working === true,
+      blocked: row.blocked === true,
+      counts,
+      pendingActions: list(row.pending_actions),
+      memberActivity: list(row.member_activity).map((item) => ({
+        memberId: str(item.member_id) ?? '',
+        status: str(item.status) ?? '',
+        threadId: str(item.thread_id),
+        roundIndex: num(item.round_index),
+        startedAt: num(item.started_at),
+        tool: str(item.tool),
+        progressAt: num(item.progress_at),
+      })),
+      lastError: typeof row.last_error === 'string' ? row.last_error : undefined,
+      maxRounds: num(row.max_rounds),
+      maxContinues: num(row.max_continues),
+      routingModes: groupStrings(row.routing_modes),
+      peerRoutes: list(row.peer_routes).map((item) => ({
+        roomId: str(item.room_id) ?? '',
+        memberId: str(item.member_id) ?? '',
+        status: str(item.status) ?? '',
+      })),
+    }
+  }
+
+  /**
+   * The room inside a `{room, event?}` answer, with anything that sat beside it carried onto the
+   * room: `create`, `rename` and roster edits all wrap the room they wrote that way.
+   */
+  function roomOfAnswer(out: unknown): GroupRoom {
+    const beside = isRecord(out) ? out : {}
+    const room = groupRoomOf(beside.room)
+    if (!room.event && beside.event !== undefined) room.event = groupEventOf(beside.event)
+    if (!room.claimEvent && beside.claim_event !== undefined) room.claimEvent = groupEventOf(beside.claim_event)
+    return room
+  }
+
+  function groupListOf(out: unknown): GroupList {
+    const row = isRecord(out) ? out : {}
+    const rooms = Array.isArray(row.rooms) ? row.rooms : []
+    return {
+      rooms: rooms.filter(isRecord).map(groupRoomOf),
+      nextOffset: num(row.next_offset) ?? null,
+      unreadProfiles: row.unread_profiles === undefined ? undefined : groupStrings(row.unread_profiles),
+    }
+  }
+
+  const groups: GroupsApi = {
+    async capabilities(profile?: string): Promise<GroupCapabilities> {
+      const out = await surfaceCall('groups.capabilities', 'describe its group chats', withProfile(profile))
+      const row = isRecord(out) ? out : {}
+      const link = isRecord(row.room_link) ? row.room_link : undefined
+      return {
+        protocolVersion: num(row.protocol_version) ?? 1,
+        driver: row.driver === true,
+        persistentProcess: row.persistent_process === true,
+        authorityGatewayId: str(row.authority_gateway_id) ?? '',
+        roomLink: link
+          ? {
+              enabled: link.enabled === true,
+              profile: str(link.profile),
+              reason: str(link.reason),
+              catalog: isRecord(link.catalog) ? link.catalog : undefined,
+              endpoint: isRecord(link.endpoint) ? link.endpoint : undefined,
+            }
+          : undefined,
+        features: groupStrings(row.features),
+        methods: groupStrings(row.methods),
+        maxLogLimit: num(row.max_log_limit) ?? 0,
+        seatableProfiles: row.seatable_profiles === undefined ? undefined : groupStrings(row.seatable_profiles),
+      }
+    },
+
+    async list(options: GroupListOptions = {}): Promise<GroupList> {
+      const params = { ...withProfile(options.profile), ...groupWindowOf(options) }
+      return groupListOf(await surfaceCall('groups.list', 'list its group chats', params))
+    },
+
+    async listAll(options: GroupListOptions = {}): Promise<GroupList> {
+      // Every profile this gateway serves, for the picker that has no profile chosen yet.
+      const params = { ...withProfile(options.profile), ...groupWindowOf(options) }
+      return groupListOf(await surfaceCall('groups.list_all', 'list every profile group chats', params))
+    },
+
+    async create(input): Promise<GroupRoom> {
+      const params: Record<string, unknown> = {
+        room_id: input.roomId,
+        name: input.name,
+        members: input.members,
+        ...withProfile(input.profile),
+      }
+      // `create` answers the room it made, wrapped in `room`, with the claim it took beside it.
+      return roomOfAnswer(await surfaceCall('groups.create', 'create a group chat', params))
+    },
+
+    async state(roomId: string, options: { profile?: string; includeDisbanded?: boolean } = {}): Promise<GroupState> {
+      const params: Record<string, unknown> = { room_id: roomId, ...withProfile(options.profile) }
+      if (options.includeDisbanded === true) params.include_disbanded = true
+      const out = await surfaceCall('groups.state', 'read a group chat', params)
+      const row = isRecord(out) ? out : {}
+      return {
+        room: groupRoomOf(row.room),
+        driverStatus: groupDriverOf(row.driver_status),
+        context: row.context === undefined ? undefined : groupContextOf(row.context),
+        changeEvents: row.change_events === undefined ? undefined : row.change_events === true,
+      }
+    },
+
+    async send(roomId: string, payload: Record<string, unknown>, options: { profile?: string; eventId?: string } = {}) {
+      const params: Record<string, unknown> = { room_id: roomId, payload, ...withProfile(options.profile) }
+      if (options.eventId) params.event_id = options.eventId
+      const out = await surfaceCall('groups.send', 'post to a group chat', params)
+      const row = isRecord(out) ? out : {}
+      return {
+        event: groupEventOf(row.event),
+        clientEventId: str(row.client_event_id),
+        accepted: row.accepted === true,
+        driverStarted: row.driver_started === true,
+      }
+    },
+
+    async rename(roomId: string, name: string, options): Promise<GroupRoom> {
+      const params: Record<string, unknown> = {
+        room_id: roomId,
+        name,
+        event_id: options.eventId,
+        ...withProfile(options.profile),
+      }
+      return roomOfAnswer(await surfaceCall('groups.rename', 'rename a group chat', params))
+    },
+
+    async membersUpdate(roomId, input): Promise<GroupRoom> {
+      const params: Record<string, unknown> = {
+        room_id: roomId,
+        event_id: input.eventId,
+        expected_revision: input.expectedRevision,
+        members: input.members,
+        ...withProfile(input.profile),
+      }
+      return roomOfAnswer(await surfaceCall('groups.members.update', 'change a group chat roster', params))
+    },
+
+    async context(roomId, input) {
+      const params: Record<string, unknown> = {
+        room_id: roomId,
+        event_id: input.eventId,
+        purpose: input.purpose,
+        notes: input.notes,
+        ...withProfile(input.profile),
+      }
+      if (input.routing) params.routing = input.routing
+      if (input.leadMemberId) params.lead_member_id = input.leadMemberId
+      const out = await surfaceCall('groups.context', 'set a group chat context', params)
+      const row = isRecord(out) ? out : {}
+      return { context: groupContextOf(row.context), event: groupEventOf(row.event) }
+    },
+
+    async log(roomId, options = {}): Promise<GroupLog> {
+      const params: Record<string, unknown> = { room_id: roomId, ...withProfile(options.profile) }
+      if (typeof options.sinceSeq === 'number') params.since_seq = options.sinceSeq
+      if (typeof options.limit === 'number') params.limit = options.limit
+      if (options.includeDisbanded === true) params.include_disbanded = true
+      const out = await surfaceCall('groups.log', 'read a group chat log', params)
+      const row = isRecord(out) ? out : {}
+      const events = Array.isArray(row.events) ? row.events : []
+      const authority = isRecord(row.authority) ? row.authority : undefined
+      return {
+        events: events.filter(isRecord).map(groupEventOf),
+        cursor: num(row.cursor) ?? 0,
+        latestSeq: num(row.latest_seq) ?? 0,
+        hasMore: row.has_more === true,
+        authority: authority
+          ? { gatewayId: str(authority.gateway_id) ?? '', epoch: num(authority.epoch) ?? 0 }
+          : undefined,
+      }
+    },
+
+    async disband(roomId: string, options: { profile?: string; cancelId?: string } = {}): Promise<GroupTombstone> {
+      const params: Record<string, unknown> = { room_id: roomId, ...withProfile(options.profile) }
+      if (options.cancelId) params.cancel_id = options.cancelId
+      const out = await surfaceCall('groups.disband', 'disband a group chat', params)
+      const row = isRecord(out) ? out : {}
+      const tombstone = isRecord(row.tombstone) ? row.tombstone : {}
+      return {
+        roomId: str(tombstone.room_id) ?? roomId,
+        disbandedAt: num(tombstone.disbanded_at) ?? 0,
+        idempotent: tombstone.idempotent === true,
+        historyExpired: tombstone.history_expired === undefined ? undefined : tombstone.history_expired === true,
+        event: tombstone.event === undefined ? undefined : groupEventOf(tombstone.event),
+      }
+    },
+
+    async stop(roomId: string, options: { profile?: string; cancelId?: string } = {}): Promise<{ cancelled: number }> {
+      const params: Record<string, unknown> = { room_id: roomId, ...withProfile(options.profile) }
+      if (options.cancelId) params.cancel_id = options.cancelId
+      const out = await surfaceCall('groups.stop', 'stop a group chat turn', params)
+      return { cancelled: isRecord(out) ? (num(out.cancelled) ?? 0) : 0 }
+    },
+
+    async continue(roomId: string, discussionEventId: string, options: { profile?: string } = {}) {
+      const params: Record<string, unknown> = {
+        room_id: roomId,
+        discussion_event_id: discussionEventId,
+        ...withProfile(options.profile),
+      }
+      const out = await surfaceCall('groups.continue', 'continue a group discussion', params)
+      const row = isRecord(out) ? out : {}
+      return { continued: row.continued === true, event: groupEventOf(row.event) }
+    },
+
+    async approve(roomId, input) {
+      const params: Record<string, unknown> = {
+        room_id: roomId,
+        member_id: input.memberId,
+        task_id: input.taskId,
+        execution_generation: input.executionGeneration,
+        choice: input.choice,
+        request_id: input.requestId,
+        ...withProfile(input.profile),
+      }
+      const out = await surfaceCall('groups.approve', 'answer a group chat approval', params)
+      const row = isRecord(out) ? out : {}
+      return { approved: row.approved === true, result: isRecord(row.result) ? row.result : {} }
+    },
+  }
+
+  function groupWindowOf(options: GroupListOptions): Record<string, unknown> {
+    const params: Record<string, unknown> = {}
+    if (options.includeDisbanded === true) params.include_disbanded = true
+    if (typeof options.limit === 'number') params.limit = options.limit
+    if (typeof options.offset === 'number') params.offset = options.offset
+    return params
+  }
+
   function close(): void {
     if (closed) return
     closed = true
@@ -1438,6 +1835,7 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     statusHandlers.clear()
     approvalFences.clear()
     legacyRequests.clear()
+    usageFrames.clear()
   }
 
   await dial()
@@ -1457,6 +1855,8 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     stats,
     contextBreakdown,
     spend,
+    analyticsModels,
+    lastUsage,
     searchSessions,
     mutateSession,
     inbox,
@@ -1472,6 +1872,7 @@ export async function startGateway(options: GatewayOptions): Promise<HermesApi> 
     attachMedia,
     rpc,
     rest,
+    groups,
     on(handler: (event: HermesEvent) => void): Unsubscribe {
       eventHandlers.add(handler)
       return () => {
@@ -1500,6 +1901,44 @@ function str(value: unknown): string | undefined {
 
 function num(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+/**
+ * One `session.usage` frame, read where Hermes puts its counters. The payload repeats them under
+ * `usage` in the status bar's names (`input`, `output`, `context_used`), so either will do.
+ */
+function usageOf(payload: Record<string, unknown>): SessionUsage | null {
+  const sessionId = str(payload.session_id)
+  if (!sessionId) return null
+  const counts = isRecord(payload.usage) ? payload.usage : {}
+  const pick = (top: string, nested: string): number | undefined => num(payload[top]) ?? num(counts[nested])
+  return {
+    sessionId,
+    model: str(payload.model) ?? str(counts.model),
+    provider: str(payload.provider),
+    inputTokens: pick('input_tokens', 'input') ?? 0,
+    outputTokens: pick('output_tokens', 'output') ?? 0,
+    cacheReadTokens: pick('cache_read_tokens', 'cache_read') ?? 0,
+    cacheWriteTokens: pick('cache_write_tokens', 'cache_write') ?? 0,
+    reasoningTokens: pick('reasoning_tokens', 'reasoning') ?? 0,
+    totalTokens: pick('total_tokens', 'total') ?? 0,
+    apiCalls: pick('api_calls', 'calls') ?? 0,
+    contextUsed: pick('context_tokens', 'context_used'),
+    contextMax: pick('context_length', 'context_max'),
+    raw: payload,
+  }
+}
+
+/**
+ * Dollars per million tokens, measured from one per-model spend row: what Hermes says the tokens
+ * cost, over the tokens it counted. Cache reads are billed at their own rate, so this is the blend
+ * that spend actually got, not any provider's list price. Null when either side is missing, which
+ * includes a row with no tokens.
+ */
+export function effectivePricePerMtok(row: ModelSpendRow): number | null {
+  const tokens = row.inputTokens + row.outputTokens + row.cacheReadTokens
+  if (!(tokens > 0) || !(row.costUsd > 0)) return null
+  return (row.costUsd / tokens) * 1_000_000
 }
 
 function choicesOf(value: unknown): ApprovalChoice[] {

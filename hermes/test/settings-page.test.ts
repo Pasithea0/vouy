@@ -664,7 +664,7 @@ test('the page shows the search hits, the spend, the inbox and the model prices'
     assert.ok(html.includes('$0.32'), 'the estimated cost is missing')
     assert.ok(html.includes('GSSD mount watchdog'), 'the inbox item is missing')
     assert.ok(html.includes('GSSD repaired'), 'the inbox preview is missing')
-    assert.ok(html.includes('$0.30 in'), 'the price per Mtok is missing')
+    assert.ok(html.includes('$0.30/Mtok in'), 'the price per Mtok is missing')
     assert.ok(html.includes('vision'), 'the vision marker is missing')
     assert.ok(html.includes('Context: 5,500 of 200,000 tokens'), 'the context summary is missing')
   })

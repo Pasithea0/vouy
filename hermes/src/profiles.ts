@@ -328,15 +328,40 @@ export type ModelProvider = {
   freeTierPending: boolean
 }
 
-/** Dollars per Mtok for one model, or the reason there are none to show. */
-export function priceLabel(price: ModelPrice | undefined, pending = false): string {
-  if (price?.free) return 'free'
+/** What we can honestly say about a model's price, and where each fact came from. */
+export type PriceFacts = {
+  /** The gateway's own list price for this model, when it reports one. */
+  list?: ModelPrice
+  /**
+   * Dollars per Mtok measured from Hermes's own spend. A measured rate is our arithmetic over
+   * tokens and cost, never the provider's list price, so it is labelled as measured.
+   */
+  measuredPerMtok?: number | null
+}
+
+/**
+ * One line about what a model costs. A list price is printed as Hermes reported it; measured spend
+ * is printed with `≈` and the word `measured`; with neither there is nothing true to print, so the
+ * line is empty rather than the word unknown.
+ */
+export function priceLabel(facts: PriceFacts = {}): string {
+  const { list, measuredPerMtok } = facts
+  if (list?.free) return 'free'
   const parts: string[] = []
-  if (price?.input) parts.push(`${price.input} in`)
-  if (price?.output) parts.push(`${price.output} out`)
-  if (price?.cache) parts.push(`${price.cache} cached`)
-  if (parts.length) return `${parts.join(' / ')} per Mtok`
-  return pending ? 'prices not fetched yet' : 'price unknown'
+  if (list?.input) parts.push(`${list.input}/Mtok in`)
+  if (list?.output) parts.push(`${list.output}/Mtok out`)
+  if (list?.cache) parts.push(`${list.cache}/Mtok cached`)
+  if (parts.length) return parts.join(' · ')
+  if (typeof measuredPerMtok === 'number' && Number.isFinite(measuredPerMtok) && measuredPerMtok > 0) {
+    return `≈${usd(measuredPerMtok)}/Mtok measured`
+  }
+  return ''
+}
+
+/** Dollars at a width a person reads: two places, and four below a cent so a cheap model is not zero. */
+export function usd(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '$0.00'
+  return value >= 0.01 ? `$${value.toFixed(2)}` : `$${value.toFixed(4)}`
 }
 
 /** Whether a model reads images, from the flag Hermes sends when it sends one. */

@@ -416,7 +416,8 @@ test('pending prices and a pending free tier read as unknown, which is not free'
   // The cached catalogue ships prices it has not fetched: keeping them would show every model free.
   assert.deepEqual(provider.pricing, {})
   assert.equal(provider.pricingPending, true)
-  assert.equal(priceLabel(provider.pricing['model-a'], provider.pricingPending), 'prices not fetched yet')
+  // Nothing priced and nothing measured is nothing to print: the row says nothing about money.
+  assert.equal(priceLabel({ list: provider.pricing['model-a'] }), '')
   // Hermes did not say whether there is a free tier, which is not the same as there being none.
   assert.equal(provider.freeTier, undefined)
   assert.equal(provider.freeTierPending, true)
@@ -437,15 +438,22 @@ test('a model with no price on either side is left out of the price map', async 
   const provider = (await models(fake.api())).providers[0]
 
   assert.deepEqual(Object.keys(provider.pricing), ['model-b'])
-  assert.equal(priceLabel(provider.pricing['model-a'], false), 'price unknown')
+  assert.equal(priceLabel({ list: provider.pricing['model-a'] }), '')
 })
 
 test('the price and vision labels say what is known and never guess the rest', () => {
-  assert.equal(priceLabel({ free: false, input: '$3.00', output: '$15.00' }), '$3.00 in / $15.00 out per Mtok')
-  assert.equal(priceLabel({ free: false, input: '$1.00' }), '$1.00 in per Mtok')
-  assert.equal(priceLabel({ free: true }), 'free')
-  assert.equal(priceLabel(undefined), 'price unknown')
-  assert.equal(priceLabel(undefined, true), 'prices not fetched yet')
+  assert.equal(
+    priceLabel({ list: { free: false, input: '$3.00', output: '$15.00' } }),
+    '$3.00/Mtok in \u00b7 $15.00/Mtok out',
+  )
+  assert.equal(priceLabel({ list: { free: false, input: '$1.00' } }), '$1.00/Mtok in')
+  assert.equal(priceLabel({ list: { free: true } }), 'free')
+  // A rate we measured is said to be measured; it is never dressed up as a provider's price.
+  assert.equal(priceLabel({ measuredPerMtok: 0.0165 }), '\u2248$0.02/Mtok measured')
+  // No list price and no measurement: nothing about money, and never the word unknown.
+  assert.equal(priceLabel({}), '')
+  assert.equal(priceLabel(undefined), '')
+  assert.equal(priceLabel({ measuredPerMtok: 0 }), '')
 
   assert.equal(visionLabel({ fast: true, reasoning: false, vision: true }), 'vision')
   assert.equal(visionLabel({ fast: true, reasoning: false, vision: false }), 'no vision')

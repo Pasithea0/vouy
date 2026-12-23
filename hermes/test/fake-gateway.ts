@@ -28,6 +28,10 @@ export type FakeOptions = {
   approvals?: Record<string, unknown>[]
   /** Rows `inbox.list` answers with. */
   inbox?: Record<string, unknown>[]
+  /** Rows `/api/analytics/models` answers with, in the route's own snake_case shape. */
+  modelSpend?: Record<string, unknown>[]
+  /** Rooms `groups.list` answers with, in the gateway's snake_case shape. */
+  groups?: Record<string, unknown>[]
   /** What `runtime.describe` advertises. Empty by default: the pre-1.0.8 shape. */
   capabilities?: string[]
   /** Methods this fake pretends not to have, as an older gateway would. */
@@ -101,6 +105,52 @@ export async function startFakeGateway(options: FakeOptions = {}): Promise<FakeG
   const profiles = options.profiles ?? [
     { name: 'default', path: '/tmp/hermes/default', is_default: true, model: 'hermes-4', provider: 'nous' },
     { name: 'work', path: '/tmp/hermes/work', is_default: false, model: 'hermes-4', provider: 'nous' },
+  ]
+
+  // Two spend rows, one of them with no tokens at all: a measured rate cannot come from zero.
+  const modelSpend = options.modelSpend ?? [
+    {
+      model: 'hermes-4',
+      provider: 'nous',
+      input_tokens: 7_523_432,
+      output_tokens: 1_989_124,
+      cache_read_tokens: 242_028_160,
+      reasoning_tokens: 0,
+      estimated_cost: 4.15,
+      actual_cost: 0,
+      sessions: 12,
+      api_calls: 640,
+      tool_calls: 51,
+      capabilities: { fast: true },
+      last_used_at: 1_766_000_000,
+    },
+    {
+      model: 'unpriced-model',
+      provider: 'acme',
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      reasoning_tokens: 0,
+      estimated_cost: 0,
+      actual_cost: 0,
+      sessions: 0,
+      api_calls: 0,
+    },
+  ]
+
+  const rooms = options.groups ?? [
+    {
+      room_id: 'room-1',
+      name: 'Release room',
+      members: [{ member_id: 'm1', profile: 'default', display_name: 'Ada' }],
+      authority_gateway_id: 'gw-1',
+      authority_epoch: 1,
+      revision: 1,
+      created_at: 1_766_000_000,
+      updated_at: 1_766_000_100,
+      latest_seq: 2,
+      idempotent: false,
+    },
   ]
 
   const server = createServer(async (req, res) => {
@@ -240,6 +290,11 @@ export async function startFakeGateway(options: FakeOptions = {}): Promise<FakeG
         send(200, { days: Number(url.searchParams.get('days') ?? '7'), daily: [], by_model: { 'hermes-4': { tokens: 12 } } })
         return
       }
+      if (path === '/api/analytics/models' && req.method === 'GET') {
+        // The per-model route as the live dashboard answers it: rows of tokens and cost.
+        send(200, { days: Number(url.searchParams.get('days') ?? '7'), models: modelSpend, totals: {} })
+        return
+      }
       if (path === '/api/fs/read-data-url' && req.method === 'GET') {
         const wanted = url.searchParams.get('path') ?? ''
         send(200, { dataUrl: `data:application/octet-stream;base64,${Buffer.from(wanted).toString('base64')}` })
@@ -341,6 +396,21 @@ export async function startFakeGateway(options: FakeOptions = {}): Promise<FakeG
       return accessTokens.has(access)
     }
     return true
+  }
+
+  /** One room event, shaped as the contracts declare it; `kind` names what the call wrote. */
+  function groupEventOf(params: Record<string, unknown>, kind = 'message'): Record<string, unknown> {
+    return {
+      room_id: String(params.room_id ?? 'room-1'),
+      seq: 3,
+      event_id: String(params.event_id ?? 'evt-3'),
+      kind,
+      actor: { kind: 'member', id: 'm1', profile: 'default', display_name: 'Ada' },
+      payload: params.payload && typeof params.payload === 'object' ? params.payload : { text: 'hello room' },
+      created_at: 1_766_000_200,
+      authority_epoch: 1,
+      idempotent: false,
+    }
   }
 
   function answerFrame(socket: Socket, text: string): void {
@@ -609,6 +679,176 @@ export async function startFakeGateway(options: FakeOptions = {}): Promise<FakeG
             name: String(params.filename ?? params.name ?? 'upload'),
             count: 1,
           },
+        })
+        return
+
+      // ── Hosted group chats: the verbs and the shapes the contracts declare ──
+      case 'groups.capabilities':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: {
+            protocol_version: 1,
+            driver: true,
+            persistent_process: false,
+            authority_gateway_id: 'gw-1',
+            room_link: { enabled: false, reason: 'no peer profile is linked' },
+            features: ['groups.changed', 'groups.peer_relay'],
+            methods: [
+              'groups.capabilities',
+              'groups.list',
+              'groups.list_all',
+              'groups.create',
+              'groups.state',
+              'groups.send',
+              'groups.rename',
+              'groups.members.update',
+              'groups.context',
+              'groups.log',
+              'groups.disband',
+              'groups.stop',
+              'groups.continue',
+              'groups.approve',
+            ],
+            max_log_limit: 500,
+            seatable_profiles: ['default', 'work'],
+          },
+        })
+        return
+      case 'groups.list':
+        writeSocket(socket, { jsonrpc: '2.0', id: frame.id, result: { rooms, next_offset: null } })
+        return
+      case 'groups.list_all':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: { rooms: rooms.map((room) => ({ ...room, profile: 'default' })), next_offset: null },
+        })
+        return
+      case 'groups.create':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: {
+            room: {
+              ...rooms[0],
+              room_id: String(params.room_id ?? 'room-new'),
+              name: String(params.name ?? ''),
+              members: params.members ?? [],
+              revision: 0,
+              adopted: false,
+            },
+          },
+        })
+        return
+      case 'groups.state':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: {
+            room: rooms[0],
+            driver_status: {
+              running: true,
+              working: true,
+              blocked: false,
+              counts: { member_turns: 4, approved: 1 },
+              pending_actions: [{ kind: 'approval', member_id: 'm1', task_id: 'task-1' }],
+              member_activity: [{ member_id: 'm1', status: 'running', round_index: 2, tool: 'search' }],
+              last_error: null,
+              max_rounds: 8,
+              routing_modes: ['everyone', 'lead', 'auto'],
+              peer_routes: [{ room_id: 'room-1', member_id: 'm1', status: 'connected' }],
+            },
+            context: { purpose: 'Ship the release', notes: 'Ask before tagging', routing: 'lead', lead_member_id: 'm1' },
+            change_events: true,
+          },
+        })
+        return
+      case 'groups.send':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: {
+            event: groupEventOf(params),
+            client_event_id: params.event_id ?? null,
+            accepted: true,
+            driver_started: true,
+          },
+        })
+        return
+      case 'groups.rename':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: { room: { ...rooms[0], name: String(params.name ?? ''), revision: 2 }, event: groupEventOf(params, 'renamed') },
+        })
+        return
+      case 'groups.members.update':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: {
+            room: { ...rooms[0], members: params.members ?? [], revision: (Number(params.expected_revision) || 1) + 1 },
+          },
+        })
+        return
+      case 'groups.context':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: {
+            context: {
+              purpose: String(params.purpose ?? ''),
+              notes: String(params.notes ?? ''),
+              routing: params.routing ?? 'everyone',
+              lead_member_id: params.lead_member_id ?? null,
+            },
+            event: groupEventOf(params, 'context'),
+          },
+        })
+        return
+      case 'groups.log':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: {
+            events: [groupEventOf(params), groupEventOf(params, 'context')],
+            cursor: Number(params.since_seq ?? 0) + 2,
+            latest_seq: 3,
+            has_more: false,
+            authority: { gateway_id: 'gw-1', epoch: 1 },
+          },
+        })
+        return
+      case 'groups.disband':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: {
+            tombstone: {
+              room_id: String(params.room_id ?? 'room-1'),
+              disbanded_at: 1_766_000_200,
+              idempotent: false,
+              history_expired: false,
+            },
+          },
+        })
+        return
+      case 'groups.stop':
+        writeSocket(socket, { jsonrpc: '2.0', id: frame.id, result: { cancelled: 2 } })
+        return
+      case 'groups.continue':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: { continued: true, event: groupEventOf(params, 'discussion_continued') },
+        })
+        return
+      case 'groups.approve':
+        writeSocket(socket, {
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: { approved: true, result: { choice: params.choice ?? 'allow' } },
         })
         return
       default:

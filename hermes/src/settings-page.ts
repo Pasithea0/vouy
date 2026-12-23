@@ -26,8 +26,9 @@ import {
   type PairingStep,
 } from './pairing.ts'
 import { models as modelCatalog, priceLabel, visionLabel, type ModelCatalog, type ModelProvider } from './profiles.ts'
+import { effectivePricePerMtok } from './gateway.ts'
 import type { Minter } from './tickets.ts'
-import type { Agent, Chat, HermesApi, Inbox, SessionSearchRow } from './types.ts'
+import type { Agent, Chat, HermesApi, Inbox, ModelSpendRow, SessionSearchRow } from './types.ts'
 
 /** A request this page refuses, worded for the person who typed it. */
 class RequestError extends Error {}
@@ -465,7 +466,32 @@ async function usageView(api: HermesApi, url: URL, deps: PageDeps): Promise<Reco
   const days = daysOf(url)
   const spend = await api.spend(days, agent)
   const daily = dayRows(spend.daily)
-  return { agent, days, period: numOf(spend.period_days) ?? days, daily, totals: totalsOf(spend.totals) }
+  // Per model is a second route and may be missing on an older dashboard; the totals still answer.
+  const rows = await perModelSpend(api, days, agent)
+  return {
+    agent,
+    days,
+    period: numOf(spend.period_days) ?? days,
+    daily,
+    totals: totalsOf(spend.totals),
+    models: rows.map((row) => {
+      const measured = effectivePricePerMtok(row)
+      return {
+        model: row.model,
+        provider: row.provider,
+        tokensIn: row.inputTokens,
+        tokensOut: row.outputTokens,
+        cacheRead: row.cacheReadTokens,
+        reasoning: row.reasoningTokens,
+        cost: row.costUsd,
+        billed: row.billed,
+        chats: row.sessions,
+        // A measured rate, or nothing: a gateway that priced nothing has no price to report.
+        measuredPerMtok: measured,
+        price: priceLabel({ measuredPerMtok: measured }),
+      }
+    }),
+  }
 }
 
 async function inboxView(api: HermesApi, url: URL, deps: PageDeps): Promise<Record<string, unknown>> {
@@ -576,6 +602,8 @@ type View = {
   searchError?: string
   spend?: { days: number; period: number; daily: DaySpend[]; totals: DaySpend }
   spendError?: string
+  /** Per-model spend, from the analytics route's model rows; absent on an older dashboard. */
+  modelSpend?: ModelSpendRow[]
   inbox?: Inbox
   inboxError?: string
   models?: ModelCatalog
@@ -690,6 +718,9 @@ async function viewOf(
   } catch (error) {
     view.spendError = plain(error)
   }
+
+  // The per-model route, when this gateway has it: the only measured price there is.
+  view.modelSpend = await perModelSpend(api, DAYS, view.agent)
 
   try {
     view.inbox = await api.inbox({ profile: view.agent, limit: INBOX })
@@ -1000,6 +1031,7 @@ function renderUsage(view: View): string {
         <td>${esc(money(day.estimatedCost))}</td><td>${esc(String(day.sessions))}</td></tr>`,
   )
   const unpriced = spend.totals.estimatedCost <= 0 && spend.totals.tokensIn + spend.totals.tokensOut > 0
+  const models = renderModelSpend(view.modelSpend ?? [])
 
   return `<section id="usage">
   <h2>Usage</h2>
@@ -1013,10 +1045,42 @@ ${rows.join('\n')}
   </table></div>
   <p class="muted small">${
     unpriced
-      ? 'Hermes has not put a price on these tokens, so the cost is unknown rather than free.'
+      ? 'Hermes has put no price on these tokens, so no cost is shown rather than a false zero.'
       : "Cost is Hermes's estimate from published prices, not a bill."
   }</p>
+${models}
 </section>`
+}
+
+/**
+ * The per-model half of the usage section: what each model cost, and the rate that spend works out
+ * to. A rate is only ever printed as measured, because that is what it is: our division of one by
+ * the other, not a price any provider published.
+ */
+function renderModelSpend(rows: ModelSpendRow[]): string {
+  if (!rows.length) return ''
+  const rates = rows.map((row) => priceLabel({ measuredPerMtok: effectivePricePerMtok(row) }))
+  const priced = rates.some((rate) => rate !== '')
+  const cells = rows.map((row, index) => {
+    const rate = priced ? `<td>${esc(rates[index] || '—')}</td>` : ''
+    return `      <tr><td>${esc(row.model)}</td><td>${esc(spaced(row.inputTokens))}</td>
+        <td>${esc(spaced(row.outputTokens))}</td><td>${esc(spaced(row.cacheReadTokens))}</td>
+        <td>${esc(money(row.costUsd))}${row.billed ? '' : ' est.'}</td>${rate}<td>${esc(String(row.sessions))}</td></tr>`
+  })
+  return `  <h3>By model</h3>
+  <div class="scroll"><table>
+    <thead><tr><th>Model</th><th>In</th><th>Out</th><th>Cached</th><th>Cost</th>${
+      priced ? '<th>Rate</th>' : ''
+    }<th>Chats</th></tr></thead>
+    <tbody>
+${cells.join('\n')}
+    </tbody>
+  </table></div>
+  <p class="muted small">${
+    priced
+      ? '≈ marks a rate measured from this spend, not a price from the provider.'
+      : 'Hermes reports no cost for these tokens, so no rate is shown.'
+  }</p>`
 }
 
 function renderInbox(view: View): string {
@@ -1049,6 +1113,23 @@ function renderInbox(view: View): string {
 /** How many models of one provider the page spells out before it starts counting. */
 const MODELS_SHOWN = 12
 
+/** Per-model spend, when this Hermes has the route and this build has the call. */
+async function perModelSpend(api: HermesApi, days: number, agent: string): Promise<ModelSpendRow[]> {
+  if (typeof api.analyticsModels !== 'function') return []
+  try {
+    return await api.analyticsModels(days, agent)
+  } catch {
+    return []
+  }
+}
+
+/** The measured rate for one model id: matched exactly, else by the name after a provider slash. */
+function measuredPriceOf(rows: ModelSpendRow[] | undefined, id: string): number | null {
+  if (!rows?.length) return null
+  const row = rows.find((item) => item.model === id) ?? rows.find((item) => item.model.split('/').pop() === id)
+  return row ? effectivePricePerMtok(row) : null
+}
+
 function renderModels(view: View): string {
   if (view.modelsError) {
     return `<section id="models">
@@ -1064,11 +1145,14 @@ function renderModels(view: View): string {
     const shown = shortlist.slice(0, MODELS_SHOWN)
     const rest = provider.models.length - shown.length
     const rows = shown.map((id) => {
-      const price = priceLabel(provider.pricing[id], provider.pricingPending)
+      // A list price is Hermes's, printed as it sent it; failing that, the rate this model's own
+      // spend works out to, said out loud as measured. With neither, the row says nothing about money.
+      const measured = measuredPriceOf(view.modelSpend, id)
+      const price = priceLabel({ list: provider.pricing[id], measuredPerMtok: measured })
       const capability = provider.capabilities[id]
       const facts = [price, visionLabel(capability)]
       if (capability?.contextWindow) facts.push(`${spaced(capability.contextWindow)} tokens`)
-      return `        <tr><td>${esc(id)}</td><td class="muted small">${esc(facts.join(' · '))}</td></tr>`
+      return `        <tr><td>${esc(id)}</td><td class="muted small">${esc(facts.filter(Boolean).join(' · '))}</td></tr>`
     })
 
     const state = [
@@ -1083,7 +1167,7 @@ function renderModels(view: View): string {
       <p class="muted small">${esc(state.join(' · '))}${provider.warning ? ` · ${esc(provider.warning)}` : ''}</p>
       ${
         provider.pricingPending
-          ? "<p class=\"muted small\">Hermes has not fetched this provider's prices yet, so a price below is unknown, not free.</p>"
+          ? "<p class=\"muted small\">prices not fetched yet \u2014 unless this model's own spend measures a rate, the row shows no price rather than a guess.</p>"
           : ''
       }
       ${

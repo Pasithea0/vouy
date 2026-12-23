@@ -10,6 +10,8 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { after, test } from 'node:test'
 import { connect, ConnectError } from '../src/connect.ts'
+import { effectivePricePerMtok } from '../src/gateway.ts'
+import { priceLabel } from '../src/profiles.ts'
 import { openTicketMinter } from '../src/tickets.ts'
 import { startFakeGateway, type FakeGateway, type FakeOptions } from './fake-gateway.ts'
 
@@ -511,4 +513,265 @@ test('a profile-scoped ticket carries the profile in the request line', async ()
   assert.equal(await scoped, 'scoped-ticket')
   assert.equal(await plain, 'home-ticket')
   minter.close()
+})
+
+
+// ── Money: measured spend, honest labels, live cost ─────────────────────────
+
+test('analyticsModels reads the per-model route, and prices only what was measured', async () => {
+  await withApi({ token: TOKEN }, async (api, fake) => {
+    const rows = await api.analyticsModels(7, 'work')
+    assert.equal(rows.length, 2)
+    const [first, second] = rows
+    assert.equal(first.model, 'hermes-4')
+    assert.equal(first.provider, 'nous')
+    assert.equal(first.inputTokens, 7_523_432)
+    assert.equal(first.outputTokens, 1_989_124)
+    assert.equal(first.cacheReadTokens, 242_028_160)
+    assert.equal(first.costUsd, 4.15)
+    assert.equal(first.billed, false, 'no provider bill was recorded, so this is an estimate')
+    assert.equal(first.sessions, 12)
+    assert.equal(first.toolCalls, 51)
+    assert.equal(first.lastUsedAt, 1_766_000_000)
+
+    // Cost over every token counted, which is the blend this spend actually got.
+    const rate = effectivePricePerMtok(first)
+    assert.equal(rate, (4.15 / 251_540_716) * 1_000_000)
+    assert.ok(rate !== null && rate > 0)
+
+    assert.equal(second.model, 'unpriced-model')
+    assert.equal(effectivePricePerMtok(second), null, 'a row with no tokens has no rate to measure')
+
+    const asked = fake.requests.find((request) => request.path === '/api/analytics/models')
+    assert.equal(asked?.search, '?days=7&profile=work')
+  })
+})
+
+test('a provider bill wins over the estimate, and a route without models answers an empty list', async () => {
+  const modelSpend = [
+    { model: 'billed-model', input_tokens: 1_000_000, output_tokens: 0, cache_read_tokens: 0, estimated_cost: 9, actual_cost: 2.5 },
+    { provider: 'acme', input_tokens: 5, output_tokens: 5 },
+  ]
+  await withApi({ token: TOKEN, modelSpend }, async (api) => {
+    const rows = await api.analyticsModels(1)
+    assert.equal(rows[0].costUsd, 2.5)
+    assert.equal(rows[0].billed, true)
+    assert.equal(effectivePricePerMtok(rows[0]), 2.5)
+    // A row with no model name is not a model: it is dropped rather than shown as an empty row.
+    assert.deepEqual(
+      rows.map((row) => row.model),
+      ['billed-model'],
+    )
+  })
+
+  await withApi({ token: TOKEN, modelSpend: [] }, async (api) => {
+    assert.deepEqual(await api.analyticsModels(1), [])
+  })
+
+  await withApi({ token: TOKEN, faults: [{ path: '/api/analytics/models', status: 404 }] }, async (api) => {
+    await assert.rejects(() => api.analyticsModels(7), /404/)
+  })
+})
+
+test('a price label is a list price, or a measured rate, or nothing at all', () => {
+  assert.equal(
+    priceLabel({ list: { free: false, input: '$0.30', output: '$1.20' } }),
+    '$0.30/Mtok in · $1.20/Mtok out',
+  )
+  assert.equal(priceLabel({ list: { free: true } }), 'free')
+  assert.equal(priceLabel({ measuredPerMtok: 0.0165 }), '≈$0.02/Mtok measured')
+  // A list price is Hermes's own number, so our arithmetic never replaces or outranks it.
+  assert.equal(priceLabel({ list: { free: false, input: '$0.30' }, measuredPerMtok: 9 }), '$0.30/Mtok in')
+  assert.equal(priceLabel({ measuredPerMtok: null }), '')
+  assert.equal(priceLabel({}), '')
+  assert.equal(priceLabel(), '')
+  // The word unknown is gone: a model nobody has priced or measured says nothing about money.
+  assert.ok(!priceLabel({}).includes('unknown'))
+})
+
+test('session.usage is kept per chat, as it arrived, for a pane with no REST call to make', async () => {
+  await withApi({ token: TOKEN }, async (api, fake) => {
+    assert.equal(api.lastUsage('s-1'), undefined, 'nothing is measured before a turn reports')
+    const frame = {
+      input_tokens: 1_200,
+      output_tokens: 340,
+      cache_read_tokens: 56_000,
+      cache_write_tokens: 8,
+      reasoning_tokens: 12,
+      total_tokens: 57_552,
+      api_calls: 3,
+      model: 'hermes-4',
+      provider: 'nous',
+      context_tokens: 57_552,
+      context_length: 200_000,
+      usage: { model: 'hermes-4', input: 1_200, output: 340, total: 57_552, calls: 3, context_used: 57_552 },
+    }
+    await waitFor(() => fake.sockets() === 1, 'the socket')
+    fake.emit('session.usage', frame, 's-1')
+    await waitFor(() => api.lastUsage('s-1') !== undefined, 'the usage frame')
+
+    const usage = api.lastUsage('s-1')
+    assert.equal(usage?.sessionId, 's-1')
+    assert.equal(usage?.inputTokens, 1_200)
+    assert.equal(usage?.cacheReadTokens, 56_000)
+    assert.equal(usage?.cacheWriteTokens, 8)
+    assert.equal(usage?.reasoningTokens, 12)
+    assert.equal(usage?.apiCalls, 3)
+    assert.equal(usage?.model, 'hermes-4')
+    assert.equal(usage?.contextUsed, 57_552)
+    assert.equal(usage?.contextMax, 200_000)
+    assert.deepEqual(usage?.raw, { ...frame, session_id: 's-1' })
+
+    // A second chat's frame is its own, and the newest frame of a chat replaces the one before it.
+    fake.emit('session.usage', { input_tokens: 5, output_tokens: 6, total_tokens: 11 }, 's-2')
+    await waitFor(() => api.lastUsage('s-2') !== undefined, 'the second chat usage')
+    assert.equal(api.lastUsage('s-2')?.inputTokens, 5)
+    assert.equal(api.lastUsage('s-1')?.inputTokens, 1_200)
+    fake.emit('session.usage', { input_tokens: 7, output_tokens: 8, total_tokens: 15 }, 's-1')
+    await waitFor(() => api.lastUsage('s-1')?.inputTokens === 7, 'the newer frame')
+    // The frame still reaches subscribers: this is a copy for panes, not a filter.
+    const seen: string[] = []
+    const off = api.on((event) => seen.push(event.method))
+    fake.emit('session.usage', { input_tokens: 1 }, 's-1')
+    await waitFor(() => seen.includes('session.usage'), 'the pass-through')
+    off()
+  })
+})
+
+// ── Groups: transport only, one method per gateway verb ─────────────────────
+
+test('the groups wrappers send the contract parameters and map the results', async () => {
+  await withApi({ token: TOKEN }, async (api, fake) => {
+    const capabilities = await api.groups.capabilities('work')
+    assert.equal(capabilities.protocolVersion, 1)
+    assert.equal(capabilities.driver, true)
+    assert.equal(capabilities.persistentProcess, false)
+    assert.equal(capabilities.authorityGatewayId, 'gw-1')
+    assert.equal(capabilities.roomLink?.enabled, false)
+    assert.deepEqual(capabilities.features, ['groups.changed', 'groups.peer_relay'])
+    assert.equal(capabilities.maxLogLimit, 500)
+    assert.deepEqual(capabilities.seatableProfiles, ['default', 'work'])
+
+    const list = await api.groups.list({ profile: 'work', limit: 5, includeDisbanded: true })
+    assert.equal(list.rooms.length, 1)
+    assert.equal(list.rooms[0].roomId, 'room-1')
+    assert.equal(list.rooms[0].authorityEpoch, 1)
+    assert.deepEqual(
+      list.rooms[0].members.map((member) => member.memberId),
+      ['m1'],
+    )
+    assert.equal(list.nextOffset, null)
+
+    const all = await api.groups.listAll()
+    assert.equal(all.rooms[0].profile, 'default')
+
+    const created = await api.groups.create({
+      roomId: 'room-2',
+      name: 'Plan room',
+      members: [{ profile: 'work' }],
+      profile: 'work',
+    })
+    assert.equal(created.roomId, 'room-2')
+    assert.equal(created.name, 'Plan room')
+    assert.equal(created.adopted, false)
+
+    const state = await api.groups.state('room-1', { profile: 'default' })
+    assert.equal(state.room.roomId, 'room-1')
+    assert.equal(state.driverStatus?.running, true)
+    assert.equal(state.driverStatus?.counts.member_turns, 4)
+    assert.equal(state.driverStatus?.memberActivity[0]?.tool, 'search')
+    assert.equal(state.driverStatus?.peerRoutes[0]?.status, 'connected')
+    assert.equal(state.context?.routing, 'lead')
+    assert.equal(state.context?.leadMemberId, 'm1')
+    assert.equal(state.changeEvents, true)
+
+    const sent = await api.groups.send('room-1', { text: 'hello' }, { eventId: 'evt-9', profile: 'work' })
+    assert.equal(sent.accepted, true)
+    assert.equal(sent.driverStarted, true)
+    assert.equal(sent.clientEventId, 'evt-9')
+    assert.equal(sent.event.payload.text, 'hello')
+    assert.equal(sent.event.actor.displayName, 'Ada')
+
+    const renamed = await api.groups.rename('room-1', 'New name', { eventId: 'evt-10' })
+    assert.equal(renamed.name, 'New name')
+    assert.equal(renamed.revision, 2)
+    assert.equal(renamed.event?.kind, 'renamed')
+
+    const roster = await api.groups.membersUpdate('room-1', {
+      eventId: 'evt-11',
+      expectedRevision: 1,
+      members: [{ profile: 'work' }],
+    })
+    assert.equal(roster.revision, 2)
+
+    const context = await api.groups.context('room-1', {
+      eventId: 'evt-12',
+      purpose: 'Ship it',
+      notes: 'Ask first',
+      routing: 'auto',
+      leadMemberId: 'm1',
+    })
+    assert.equal(context.context.purpose, 'Ship it')
+    assert.equal(context.context.routing, 'auto')
+    assert.equal(context.event.kind, 'context')
+
+    const log = await api.groups.log('room-1', { sinceSeq: 1, limit: 10 })
+    assert.equal(log.events.length, 2)
+    assert.equal(log.cursor, 3)
+    assert.equal(log.latestSeq, 3)
+    assert.equal(log.hasMore, false)
+    assert.equal(log.authority?.gatewayId, 'gw-1')
+
+    const tombstone = await api.groups.disband('room-1', { profile: 'work' })
+    assert.equal(tombstone.roomId, 'room-1')
+    assert.equal(tombstone.disbandedAt, 1_766_000_200)
+    assert.equal(tombstone.historyExpired, false)
+
+    assert.equal((await api.groups.stop('room-1')).cancelled, 2)
+    const continued = await api.groups.continue('room-1', 'evt-1')
+    assert.equal(continued.continued, true)
+    assert.equal(continued.event.kind, 'discussion_continued')
+    const approved = await api.groups.approve('room-1', {
+      memberId: 'm1',
+      taskId: 'task-1',
+      executionGeneration: 2,
+      choice: 'allow',
+      requestId: 'req-1',
+    })
+    assert.equal(approved.approved, true)
+    assert.deepEqual(approved.result, { choice: 'allow' })
+
+    // What went on the wire: the contract's own parameter names, nothing camelCased.
+    const sentTo = (method: string) => fake.calls.filter((call) => call.method === method).at(-1)?.params ?? {}
+    assert.equal(sentTo('groups.capabilities').profile, 'work')
+    assert.equal(sentTo('groups.list').limit, 5)
+    assert.equal(sentTo('groups.list').include_disbanded, true)
+    assert.equal(sentTo('groups.create').room_id, 'room-2')
+    assert.equal(sentTo('groups.state').room_id, 'room-1')
+    assert.equal(sentTo('groups.send').event_id, 'evt-9')
+    assert.equal(sentTo('groups.rename').event_id, 'evt-10')
+    assert.equal(sentTo('groups.members.update').expected_revision, 1)
+    assert.equal(sentTo('groups.context').lead_member_id, 'm1')
+    assert.equal(sentTo('groups.context').routing, 'auto')
+    assert.equal(sentTo('groups.log').since_seq, 1)
+    assert.equal(sentTo('groups.disband').room_id, 'room-1')
+    assert.equal(sentTo('groups.continue').discussion_event_id, 'evt-1')
+    assert.equal(sentTo('groups.approve').execution_generation, 2)
+    assert.equal(sentTo('groups.approve').request_id, 'req-1')
+  })
+})
+
+test('groups.changed reaches subscribers with its params untouched', async () => {
+  await withApi({ token: TOKEN }, async (api, fake) => {
+    const seen: { method: string; params: Record<string, unknown> }[] = []
+    const off = api.on((event) => seen.push(event))
+    await waitFor(() => fake.sockets() === 1, 'the socket')
+    const params = { room_ids: ['room-1', 'room-2'], broadcast_id: 'b-7' }
+    fake.emit('groups.changed', params)
+    await waitFor(() => seen.some((event) => event.method === 'groups.changed'), 'the change frame')
+    off()
+    const event = seen.find((row) => row.method === 'groups.changed')
+    // Not renamed, not remapped, not stripped: a room id list and a broadcast id, as sent.
+    assert.deepEqual(event?.params, params)
+  })
 })

@@ -7,9 +7,9 @@
 
 import { configPath, loadConfig, patchConfig, resolveConnection, type Auth, type Config } from './config.ts'
 import { connect as openConnection, localMinter, probe, type ProbeReport } from './connect.ts'
-import { ConnectError, isMissingMethod } from './gateway.ts'
+import { ConnectError, effectivePricePerMtok, isMissingMethod } from './gateway.ts'
 import { defaultIndexRoot, fetchChats, mirror } from './index-mirror.ts'
-import { list as listAgents } from './profiles.ts'
+import { list as listAgents, priceLabel } from './profiles.ts'
 import { edit as editMemory, entries as memoryEntries, forget as forgetMemory, type Entries } from './memory.ts'
 import {
   approve as decideSender,
@@ -31,7 +31,7 @@ import {
 } from './pairing.ts'
 import { startSettings, type SettingsServer } from './settings-page.ts'
 import type { Minter } from './tickets.ts'
-import type { Chat, HermesApi, SessionOperation, SessionSearchRow } from './types.ts'
+import type { Chat, HermesApi, ModelSpendRow, SessionOperation, SessionSearchRow } from './types.ts'
 
 const USAGE = `Usage: vouy-hermes <command> [options]
 
@@ -922,6 +922,7 @@ async function commandUsage(args: Args, io: Io): Promise<number> {
     }
     const daily = rowsOf(spend.daily).map(dayOf)
     const totals = record(spend.totals) ?? {}
+    const models = await perModelSpend(api, days, agent)
     const running = await liveUsage(api, agent)
     // A stored chat answers zeros from `stats`, so only the live page is worth asking.
     const storedNames = running.known
@@ -951,6 +952,22 @@ async function commandUsage(args: Args, io: Io): Promise<number> {
             },
             chatsKnown: running.known,
             chats: running.chats,
+            byModel: models.map((row) => {
+              const measured = effectivePricePerMtok(row)
+              return {
+                model: row.model,
+                provider: row.provider ?? null,
+                tokensIn: row.inputTokens,
+                tokensOut: row.outputTokens,
+                cacheRead: row.cacheReadTokens,
+                reasoning: row.reasoningTokens,
+                cost: row.costUsd,
+                billed: row.billed,
+                chats: row.sessions,
+                measuredPerMtok: measured,
+                price: priceLabel({ measuredPerMtok: measured }),
+              }
+            }),
             notRunning: storedNames,
           },
         })}\n`,
@@ -980,6 +997,16 @@ async function commandUsage(args: Args, io: Io): Promise<number> {
       ])
       io.out(`${table(['DAY', 'INPUT', 'OUTPUT', 'CACHE READ', 'REASONING', 'EST. COST'], rows)}\n`)
       io.out("\nCost is Hermes's estimate from published prices, not a bill.\n")
+    }
+
+    if (models.length) {
+      io.out(`\nPer model, from the same route:\n\n${modelTable(models)}\n`)
+      const priced = models.some((row) => priceLabel({ measuredPerMtok: effectivePricePerMtok(row) }) !== '')
+      io.out(
+        priced
+          ? '\n≈ marks a rate measured from this spend, not a price from the provider.\n'
+          : '\nHermes reports no cost for these tokens, so no rate is shown.\n',
+      )
     }
 
     io.out('')
@@ -1475,6 +1502,40 @@ function healthLine(report: ProbeReport): string {
 }
 
 // ── Small formatters ─────────────────────────────────────────────────────────
+
+/**
+ * Per-model spend, from the route that reports it. A gateway without that route, or one that
+ * refuses the call, has no measured money to add: the totals already printed still stand.
+ */
+async function perModelSpend(api: HermesApi, days: number, agent: string): Promise<ModelSpendRow[]> {
+  if (typeof api.analyticsModels !== 'function') return []
+  try {
+    return await api.analyticsModels(days, agent)
+  } catch {
+    return []
+  }
+}
+
+/** The per-model block: tokens and cost per model, and the measured rate when there is one. */
+function modelTable(models: ModelSpendRow[]): string {
+  const rates = models.map((row) => priceLabel({ measuredPerMtok: effectivePricePerMtok(row) }))
+  // No rate anywhere means no RATE column: an empty column is a price claim with no basis.
+  const priced = rates.some((rate) => rate !== '')
+  const head = ['MODEL', 'INPUT', 'OUTPUT', 'CACHE READ', 'COST']
+  if (priced) head.push('RATE')
+  const rows = models.map((row, index) => {
+    const line = [
+      clip(row.model, 40),
+      spaced(row.inputTokens),
+      spaced(row.outputTokens),
+      spaced(row.cacheReadTokens),
+      money(row.costUsd),
+    ]
+    if (priced) line.push(rates[index] || '—')
+    return line
+  })
+  return table(head, rows)
+}
 
 function table(head: string[], rows: string[][]): string {
   const widths = head.map((cell, at) => Math.max(cell.length, ...rows.map((row) => (row[at] ?? '').length)))

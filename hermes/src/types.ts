@@ -132,8 +132,271 @@ export type Approval = {
   choices: ApprovalChoice[]
 }
 
+/**
+ * One model's measured spend, from the dashboard's `/api/analytics/models`. These are the fields the
+ * live route answers with: tokens it counted, and what they cost.
+ */
+export type ModelSpendRow = {
+  model: string
+  provider?: string
+  inputTokens: number
+  outputTokens: number
+  /** Prompt tokens served from the provider's cache, which are the bulk of a long chat's count. */
+  cacheReadTokens: number
+  reasoningTokens: number
+  /** What those tokens cost: the provider's bill when one was recorded, else Hermes's estimate. */
+  costUsd: number
+  /** True when `costUsd` is billed rather than priced from published rates. */
+  billed: boolean
+  sessions: number
+  apiCalls: number
+  toolCalls?: number
+  /** Seconds since the epoch, as Hermes reports it. */
+  lastUsedAt?: number
+}
+
+/**
+ * One `session.usage` frame: Hermes's session-cumulative counters, published after every API call.
+ * The payload carries them at the top level and again under `usage`, so a reader can use either.
+ */
+export type SessionUsage = {
+  sessionId: string
+  model?: string
+  provider?: string
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  reasoningTokens: number
+  totalTokens: number
+  apiCalls: number
+  /** Context occupancy, when the gateway reported one. */
+  contextUsed?: number
+  contextMax?: number
+  /** The payload exactly as it arrived, for the fields this type does not name. */
+  raw: Record<string, unknown>
+}
+
 /** A gateway event, verbatim. `method` is Hermes's own name; `params` is its payload. */
 export type HermesEvent = { method: string; params: Record<string, unknown> }
+
+// ── Hosted group chats (`groups.*`) ────────────────────────────────────────
+//
+// Transport only: these are the shapes `tui_gateway/contracts/groups_bot_relay.py` and
+// `canonical.py` declare, mapped to our camelCase. Nothing here decides anything.
+
+/** One roster row of a hosted room. */
+export type GroupMember = {
+  memberId?: string
+  profile?: string
+  handle?: string
+  displayName?: string
+  target?: Record<string, unknown>
+}
+
+/** A roster row as a caller proposes it; the gateway validates it. */
+export type GroupMemberInput = GroupMember & { [key: string]: unknown }
+
+/** Who wrote one room event. Member replies carry the profile and, when known, its peer. */
+export type GroupActor = {
+  kind: string
+  id: string
+  profile?: string
+  displayName?: string
+  connectionId?: string
+}
+
+/** One entry of a room's log: an inert, sequenced, idempotent event. */
+export type GroupEvent = {
+  roomId: string
+  seq: number
+  eventId: string
+  kind: string
+  actor: GroupActor
+  payload: Record<string, unknown>
+  createdAt: number
+  authorityEpoch?: number
+  idempotent: boolean
+}
+
+/** One hosted room, as `groups.list` / `create` / `state` report it. */
+export type GroupRoom = {
+  roomId: string
+  name: string
+  members: GroupMember[]
+  authorityGatewayId: string
+  authorityEpoch: number
+  revision: number
+  createdAt: number
+  updatedAt: number
+  disbandedAt?: number
+  latestSeq?: number
+  /** `groups.list_all` only: the profile whose store holds the room. */
+  profile?: string
+  /** `groups.create` only: the room was adopted from a legacy row rather than made now. */
+  adopted?: boolean
+  idempotent: boolean
+  /** `rename` answers the event it wrote; `create` answers the claim it took. */
+  event?: GroupEvent
+  claimEvent?: GroupEvent
+  authorityClaim?: GroupEvent
+}
+
+/** A room's purpose and shared notes: what every member's turn prompt carries. */
+export type GroupContext = {
+  purpose: string
+  notes: string
+  /** `everyone`, `lead` or `auto`; absent on gateways that predate routing modes. */
+  routing?: 'everyone' | 'lead' | 'auto'
+  leadMemberId?: string
+}
+
+/** One live room task. `status` is `queued`, `running` or `stopping`. */
+export type GroupMemberActivity = {
+  memberId: string
+  status: string
+  threadId?: string
+  roundIndex?: number
+  startedAt?: number
+  tool?: string
+  progressAt?: number
+}
+
+/** Where one peer member's route stands. */
+export type GroupPeerRoute = { roomId: string; memberId: string; status: string }
+
+/** The room driver's live state, from `groups.state`. */
+export type GroupDriverStatus = {
+  running: boolean
+  working: boolean
+  blocked: boolean
+  counts: Record<string, number>
+  /** The exact attempts a person can act on: an approval, a retry, a stalled preparation. */
+  pendingActions: Record<string, unknown>[]
+  memberActivity: GroupMemberActivity[]
+  lastError?: string | null
+  maxRounds?: number
+  maxContinues?: number
+  routingModes?: string[]
+  peerRoutes: GroupPeerRoute[]
+}
+
+export type GroupState = {
+  room: GroupRoom
+  driverStatus?: GroupDriverStatus
+  context?: GroupContext
+  /** True when this backend broadcasts `groups.changed`, so a client's poll is only a backstop. */
+  changeEvents?: boolean
+}
+
+/** The peer-link catalog a room may lend to, when that is configured. */
+export type GroupRoomLink = {
+  enabled: boolean
+  profile?: string
+  reason?: string
+  catalog?: Record<string, unknown>
+  endpoint?: Record<string, unknown>
+}
+
+/** What this gateway's hosted-room protocol offers. */
+export type GroupCapabilities = {
+  protocolVersion: number
+  /** A running driver is what owning a room with peer members needs. */
+  driver: boolean
+  persistentProcess: boolean
+  authorityGatewayId: string
+  roomLink?: GroupRoomLink
+  features: string[]
+  methods: string[]
+  maxLogLimit: number
+  /** Profiles this caller may seat in a new room; absent on gateways that predate it. */
+  seatableProfiles?: string[]
+}
+
+export type GroupList = {
+  rooms: GroupRoom[]
+  nextOffset?: number | null
+  /** `groups.list_all` only: served profiles whose rooms could not be read this time. */
+  unreadProfiles?: string[]
+}
+
+/** The window `groups.list` and `groups.list_all` accept. */
+export type GroupListOptions = {
+  profile?: string
+  includeDisbanded?: boolean
+  limit?: number
+  offset?: number
+}
+
+export type GroupLog = {
+  events: GroupEvent[]
+  cursor: number
+  latestSeq: number
+  hasMore: boolean
+  authority?: { gatewayId: string; epoch: number }
+}
+
+export type GroupTombstone = {
+  roomId: string
+  disbandedAt: number
+  idempotent: boolean
+  historyExpired?: boolean
+  event?: GroupEvent
+}
+
+/** The hosted-group surface, one method per gateway verb and nothing else. */
+export type GroupsApi = {
+  capabilities(profile?: string): Promise<GroupCapabilities>
+  list(options?: GroupListOptions): Promise<GroupList>
+  listAll(options?: GroupListOptions): Promise<GroupList>
+  create(input: {
+    roomId: string
+    name: string
+    members: GroupMemberInput[]
+    profile?: string
+  }): Promise<GroupRoom>
+  state(roomId: string, options?: { profile?: string; includeDisbanded?: boolean }): Promise<GroupState>
+  send(
+    roomId: string,
+    payload: Record<string, unknown>,
+    options?: { profile?: string; eventId?: string },
+  ): Promise<{ event: GroupEvent; clientEventId?: string; accepted: boolean; driverStarted: boolean }>
+  rename(roomId: string, name: string, options: { profile?: string; eventId: string }): Promise<GroupRoom>
+  membersUpdate(
+    roomId: string,
+    input: { eventId: string; expectedRevision: number; members: GroupMemberInput[]; profile?: string },
+  ): Promise<GroupRoom>
+  context(
+    roomId: string,
+    input: {
+      eventId: string
+      purpose: string
+      notes: string
+      routing?: 'everyone' | 'lead' | 'auto'
+      leadMemberId?: string
+      profile?: string
+    },
+  ): Promise<{ context: GroupContext; event: GroupEvent }>
+  log(roomId: string, options?: { profile?: string; sinceSeq?: number; limit?: number; includeDisbanded?: boolean }): Promise<GroupLog>
+  disband(roomId: string, options?: { profile?: string; cancelId?: string }): Promise<GroupTombstone>
+  stop(roomId: string, options?: { profile?: string; cancelId?: string }): Promise<{ cancelled: number }>
+  continue(
+    roomId: string,
+    discussionEventId: string,
+    options?: { profile?: string },
+  ): Promise<{ continued: boolean; event: GroupEvent }>
+  approve(
+    roomId: string,
+    input: {
+      memberId: string
+      taskId: string
+      executionGeneration: number
+      choice: string
+      requestId: string
+      profile?: string
+    },
+  ): Promise<{ approved: boolean; result: Record<string, unknown> }>
+}
 
 /** Where a connection is, as last reported. */
 export type ConnState = 'connecting' | 'ready' | 'reconnecting' | 'closed' | 'error'
@@ -186,6 +449,16 @@ export interface HermesApi {
   contextBreakdown(sessionId: string, profile?: string): Promise<Record<string, unknown>>
   /** Daily and per-model spend, as the dashboard's analytics route reports it. */
   spend(days: number, profile?: string): Promise<Record<string, unknown>>
+  /**
+   * Per-model spend, which is the only measured price money this backend offers: `model.options`
+   * carries none. Rows with no tokens are still rows; their price is simply not computable.
+   */
+  analyticsModels(days: number, profile?: string): Promise<ModelSpendRow[]>
+  /**
+   * The newest `session.usage` frame for a chat, as it arrived on the socket, so a pane can show
+   * live cost without a REST round trip. Undefined until a turn has reported usage.
+   */
+  lastUsage(sessionId: string): SessionUsage | undefined
   /** Full-text search over stored chats. */
   searchSessions(q: string, options?: { profile?: string; limit?: number }): Promise<SessionSearchRow[]>
   /**
@@ -228,6 +501,12 @@ export interface HermesApi {
   rpc(method: string, params?: Record<string, unknown>): Promise<unknown>
   /** Any dashboard REST call, likewise. `path` starts with `/api/`. */
   rest(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<unknown>
+
+  /**
+   * The hosted group-chat verbs, one method per gateway call. Transport only: rooms live on the
+   * gateway, and every decision about what a room means is made there.
+   */
+  readonly groups: GroupsApi
 
   /** Every gateway event, in arrival order. */
   on(handler: (event: HermesEvent) => void): Unsubscribe
