@@ -12,6 +12,7 @@ import { after, test } from 'node:test'
 import { runCli, type Io } from '../src/cli.ts'
 import { loadConfig, patchConfig, resolveConnection, type Config } from '../src/config.ts'
 import { RpcError, ConnectError } from '../src/gateway.ts'
+import type { Candidate, DiscoverOptions } from '../src/servers.ts'
 import type { Agent, Chat, ChatPage, ConnState, ConnectionInfo, HermesApi, HermesEvent, InboxItem, SessionSearchRow } from '../src/types.ts'
 import { FakeGroups, eventRow, roomRow } from './fake-groups.ts'
 
@@ -1095,3 +1096,300 @@ test('teams context says what the room is for', async () => {
   assert.equal(await runCli(['teams', 'context', 'room-1'], h.io), 0)
   assert.equal(h.out(), 'Purpose  (none set)\nNotes    (none)\nRouting  everyone\n')
 })
+
+// ── servers, discover and probe ─────────────────────────────────────────────
+//
+// The saved list is a real file in the temp state directory, because writing it is half of what
+// these verbs do. The scan and the single-address probe come through the seam, so nothing here
+// touches a socket, mDNS or this machine's network.
+
+/** Each test starts with no saved servers, the way a fresh install does. */
+function resetServers(): void {
+  rmSync(join(state, 'servers.json'), { force: true })
+}
+
+const deskCandidate: Candidate = {
+  url: 'http://127.0.0.1:9120',
+  label: 'Hermes 1.0.8',
+  kind: 'hermes',
+  version: '1.0.8',
+  auth: 'ticket',
+  needs: 'open, on this machine',
+}
+
+test('--help names the verbs that find and keep servers', async () => {
+  const h = harness()
+  assert.equal(await runCli(['--help'], h.io), 0)
+  for (const word of ['discover', 'probe <address>', 'servers', '--timeout', '--host', '--verify']) {
+    assert.ok(h.out().includes(word), `the help never mentions ${word}`)
+  }
+})
+
+test('status --json carries whether it is connected, where, and what it can do', async () => {
+  const fake = new FakeHermes()
+  fake.rpcAnswer('profiles.list', { profiles: [] }).rpcAnswer('session.list', { sessions: [] })
+  fake.route('GET', '/api/messaging/platforms', { platforms: [] })
+  fake.route('GET', '/api/learning/graph', { nodes: [], memory: [] })
+  const h = harness({ fake })
+  assert.equal(await runCli(['status', '--json'], h.io), 0)
+
+  const data = jsonOf(h.out()).data as Record<string, unknown>
+  assert.equal(data.connected, true)
+  assert.equal(data.url, 'http://fake.local:9120')
+  assert.equal(data.version, '1.0.8')
+  assert.equal(data.auth, 'local')
+  assert.equal(data.error, null)
+  // The features that work, by name, from the same rows the table is built from.
+  const rows = data.capabilities as { feature: string; available: boolean }[]
+  assert.deepEqual(data.features, rows.filter((row) => row.available).map((row) => row.feature))
+  assert.ok((data.features as string[]).includes('Agents'))
+})
+
+test('status --json when the connection fails says connected:false and why, one document', async () => {
+  const h = harness()
+  h.io.connect = () => Promise.reject(new Error('hermes gateway attach failed.'))
+  assert.equal(await runCli(['status', '--json'], h.io), 1)
+
+  const doc = jsonOf(h.out())
+  const data = doc.data as Record<string, unknown>
+  assert.equal(doc.ok, false)
+  assert.equal(data.connected, false)
+  assert.equal(data.version, null)
+  assert.equal(data.features.length, 0)
+  assert.match(String(data.error), /attach failed/)
+  assert.equal(data.error, doc.error)
+  assert.equal(h.err(), '')
+})
+
+test('servers with nothing saved points at discover rather than printing an empty table', async () => {
+  resetServers()
+  const h = harness()
+  assert.equal(await runCli(['servers'], h.io), 0)
+  assert.match(h.out(), /No servers saved yet\. Run `vouy-hermes discover`/)
+})
+
+test('servers add saves the address and list shows the way in, never the credential', async () => {
+  resetServers()
+  const add = harness()
+  assert.equal(
+    await runCli(['servers', 'add', '--name', 'desk', '--url', 'http://127.0.0.1:9120', '--token', 'tok-live-9', '--json'], add.io),
+    0,
+  )
+  assert.deepEqual(jsonOf(add.out()).data, {
+    name: 'desk',
+    url: 'http://127.0.0.1:9120',
+    auth: 'token',
+    current: null,
+    verified: false,
+    error: null,
+  })
+
+  const list = harness()
+  assert.equal(await runCli(['servers', 'list', '--json'], list.io), 0)
+  assert.deepEqual(jsonOf(list.out()).data, {
+    servers: [{ name: 'desk', url: 'http://127.0.0.1:9120', auth: 'token', current: false }],
+    current: null,
+  })
+  assert.ok(!list.out().includes('tok-live-9'), 'the list printed the token')
+
+  const text = harness()
+  assert.equal(await runCli(['servers'], text.io), 0)
+  assert.match(text.out(), /^NAME\s+ADDRESS\s+SIGN-IN$/m)
+  assert.match(text.out(), /^desk\s+http:\/\/127\.0\.0\.1:9120\s+token$/m)
+  assert.ok(!text.out().includes('tok-live-9'), 'the table printed the token')
+})
+
+test('a dashboard account is named by its user and never by its password', async () => {
+  resetServers()
+  const add = harness()
+  assert.equal(
+    await runCli(['servers', 'add', '--name', 'nas', '--url', 'nas.local:9120', '--user', 'ada', '--password', 'pw-live-6', '--json'], add.io),
+    0,
+  )
+  // An address without a scheme still means http, which is what every Hermes here serves.
+  assert.equal((jsonOf(add.out()).data as Record<string, unknown>).url, 'http://nas.local:9120')
+
+  const text = harness()
+  assert.equal(await runCli(['servers'], text.io), 0)
+  assert.match(text.out(), /password \(ada\)/)
+  assert.ok(!text.out().includes('pw-live-6'), 'the table printed the password')
+})
+
+test('servers add refuses two ways in at once, and says which', async () => {
+  resetServers()
+  resetConfig()
+  const h = harness()
+  assert.equal(await runCli(['servers', 'add', '--name', 'x', '--url', 'http://x:9120', '--token', 't', '--key', 'k'], h.io), 2)
+  assert.match(h.err(), /one way in/)
+  assert.equal(loadConfig().url, undefined)
+})
+
+test('servers use points the app at it, so nothing is left to do afterwards', async () => {
+  resetServers()
+  resetConfig()
+  const add = harness()
+  assert.equal(await runCli(['servers', 'add', '--name', 'desk', '--url', 'http://127.0.0.1:9120', '--token', 'tok-live-9'], add.io), 0)
+
+  const use = harness()
+  assert.equal(await runCli(['servers', 'use', '--name', 'desk', '--json'], use.io), 0)
+  assert.deepEqual(jsonOf(use.out()).data, { ok: true, error: null, current: 'desk' })
+  // `hermes.json` is what resolveConnection() reads, so that is where the choice has to land.
+  assert.equal(loadConfig().url, 'http://127.0.0.1:9120')
+  assert.deepEqual(loadConfig().auth, { mode: 'token', token: 'tok-live-9' })
+})
+
+test('servers use of a name that is not saved fails in one document, exit 1', async () => {
+  resetServers()
+  const h = harness()
+  assert.equal(await runCli(['servers', 'use', '--name', 'ghost', '--json'], h.io), 1)
+  const doc = jsonOf(h.out())
+  assert.equal(doc.ok, false)
+  assert.match(String(doc.error), /No server called "ghost" is saved\./)
+  assert.deepEqual((doc.data as Record<string, unknown>).current, null)
+})
+
+test('servers remove forgets it, and clears where the app starts if it was the one in use', async () => {
+  resetServers()
+  resetConfig()
+  const add = harness()
+  assert.equal(await runCli(['servers', 'add', '--name', 'desk', '--url', 'http://127.0.0.1:9120', '--token', 'tok-live-9'], add.io), 0)
+  assert.equal(await runCli(['servers', 'use', '--name', 'desk'], harness().io), 0)
+
+  const remove = harness()
+  assert.equal(await runCli(['servers', 'remove', '--name', 'desk', '--json'], remove.io), 0)
+  assert.deepEqual(jsonOf(remove.out()).data, { ok: true, error: null, current: null })
+  assert.equal(loadConfig().url, undefined, 'the app would still start on a server that is gone')
+})
+
+test('servers add --verify saves what answered', async () => {
+  resetServers()
+  const h = harness()
+  assert.equal(
+    await runCli(['servers', 'add', '--name', 'desk', '--url', 'http://127.0.0.1:9120', '--token', 'tok-live-9', '--verify', '--json'], h.io),
+    0,
+  )
+  const data = jsonOf(h.out()).data as Record<string, unknown>
+  assert.equal(data.verified, true)
+  assert.equal(data.error, null)
+
+  const list = harness()
+  assert.equal(await runCli(['servers', 'list', '--json'], list.io), 0)
+  assert.equal((jsonOf(list.out()).data as { servers: unknown[] }).servers.length, 1)
+})
+
+test('servers add --verify that does not answer saves nothing and exits 2', async () => {
+  resetServers()
+  const h = harness({ probeError: new ConnectError('unreachable', 'Could not reach http://127.0.0.1:9120. Check that Hermes is running and the address is right.') })
+  assert.equal(
+    await runCli(['servers', 'add', '--name', 'desk', '--url', 'http://127.0.0.1:9120', '--token', 'tok-live-9', '--verify', '--json'], h.io),
+    2,
+  )
+  const doc = jsonOf(h.out())
+  const data = doc.data as Record<string, unknown>
+  assert.equal(doc.ok, false)
+  assert.equal(data.verified, false)
+  assert.match(String(data.error), /Could not reach/)
+
+  const list = harness()
+  assert.equal(await runCli(['servers', 'list', '--json'], list.io), 0)
+  assert.deepEqual((jsonOf(list.out()).data as Record<string, unknown>).servers, [])
+})
+
+test('servers add says what is missing rather than saving half a server', async () => {
+  resetServers()
+  const noName = harness()
+  assert.equal(await runCli(['servers', 'add', '--url', 'http://127.0.0.1:9120'], noName.io), 2)
+  assert.match(noName.err(), /say what to call it/)
+
+  const noAddress = harness()
+  assert.equal(await runCli(['servers', 'add', '--name', 'desk'], noAddress.io), 2)
+  assert.match(noAddress.err(), /say where it answers/)
+
+  const half = harness()
+  assert.equal(await runCli(['servers', 'add', '--name', 'desk', '--url', 'http://x:9120', '--user', 'ada'], half.io), 2)
+  assert.match(half.err(), /both --user and --password/)
+})
+
+test('discover passes its budget and hosts down, and prints what answered', async () => {
+  const h = harness()
+  let seen: DiscoverOptions | undefined
+  h.io.discover = async (options) => {
+    seen = options
+    return [deskCandidate]
+  }
+  assert.equal(
+    await runCli(['discover', '--json', '--timeout', '1500', '--host', 'nas.local:9121', '--host', '10.0.0.9'], h.io),
+    0,
+  )
+  assert.deepEqual(seen, { timeout: 1500, hosts: ['nas.local:9121', '10.0.0.9'] })
+  assert.deepEqual(jsonOf(h.out()).data, { candidates: [deskCandidate] })
+})
+
+test('discover without --json is a table of what answered and what it needs', async () => {
+  const h = harness()
+  h.io.discover = async () => [deskCandidate]
+  assert.equal(await runCli(['discover'], h.io), 0)
+  assert.match(h.out(), /^FOUND\s+ADDRESS\s+WHAT IT NEEDS$/m)
+  assert.match(h.out(), /^Hermes 1\.0\.8\s+http:\/\/127\.0\.0\.1:9120\s+open, on this machine$/m)
+})
+
+test('discover with nothing answering says so, and suggests an address', async () => {
+  const h = harness()
+  h.io.discover = async () => []
+  assert.equal(await runCli(['discover'], h.io), 0)
+  assert.match(h.out(), /^Nothing answered on this machine or its network\./)
+  assert.match(h.out(), /vouy-hermes probe http:\/\/umbrel\.local:9120/)
+})
+
+test('discover --timeout refuses a value that is not a whole number of milliseconds', async () => {
+  const h = harness()
+  h.io.discover = async () => []
+  assert.equal(await runCli(['discover', '--timeout', 'soon'], h.io), 2)
+  assert.match(h.err(), /--timeout needs a whole number/)
+})
+
+test('probe --json is one address, described, and exits 0 when it answered', async () => {
+  const h = harness()
+  h.io.target = async (url) => ({ reachable: true, url, version: '1.0.8', kind: 'hermes', auth: 'token', error: null })
+  assert.equal(await runCli(['probe', 'http://127.0.0.1:9120', '--json'], h.io), 0)
+  assert.deepEqual(jsonOf(h.out()).data, {
+    reachable: true,
+    url: 'http://127.0.0.1:9120',
+    version: '1.0.8',
+    kind: 'hermes',
+    auth: 'token',
+    error: null,
+  })
+})
+
+test('probe of an address that does not answer is reachable:false with the reason, exit 1', async () => {
+  const h = harness()
+  h.io.target = async (url) => ({
+    reachable: false,
+    url,
+    version: null,
+    kind: 'unknown',
+    auth: 'none',
+    error: 'Could not reach http://127.0.0.1:9121. Check that Hermes is running and the address is right.',
+  })
+  assert.equal(await runCli(['probe', 'http://127.0.0.1:9121', '--json'], h.io), 1)
+  const doc = jsonOf(h.out())
+  assert.equal(doc.ok, false)
+  const data = doc.data as Record<string, unknown>
+  assert.equal(data.reachable, false)
+  assert.match(String(data.error), /Could not reach/)
+})
+
+test('probe without --json says what answered in one sentence', async () => {
+  const h = harness()
+  h.io.target = async (url) => ({ reachable: true, url, version: '1.0.8', kind: 'hermes', auth: 'password', error: null })
+  assert.equal(await runCli(['probe', 'http://umbrel.local:9120'], h.io), 0)
+  assert.equal(h.out(), 'http://umbrel.local:9120 answers as Hermes 1.0.8, and needs a dashboard account.\n')
+})
+
+test('probe needs an address to ask', async () => {
+  const h = harness()
+  assert.equal(await runCli(['probe'], h.io), 2)
+  assert.match(h.err(), /say which address to ask/)
+})
+

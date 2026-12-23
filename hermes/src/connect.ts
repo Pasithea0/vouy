@@ -39,13 +39,15 @@ const ATTACH_TIMEOUT_MS = 10_000
 
 /**
  * Ask a dashboard what it is, without authenticating. The only call Hermes answers unauthenticated,
- * which is why the auth decision is made from it.
+ * which is why the auth decision is made from it. A scan asks many addresses at once, so it passes
+ * its own slice of the budget instead of the generous default.
  */
-export async function probe(url: string): Promise<ProbeReport> {
+export async function probe(url: string, options: { timeout?: number } = {}): Promise<ProbeReport> {
   const base = normalizeUrl(url)
+  const timeout = options.timeout ?? PROBE_TIMEOUT_MS
   let res: Response
   try {
-    res = await fetch(`${base}/api/status`, { redirect: 'manual', signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) })
+    res = await fetch(`${base}/api/status`, { redirect: 'manual', signal: AbortSignal.timeout(timeout) })
   } catch {
     throw new ConnectError('unreachable', `Could not reach ${base}. Check that Hermes is running and the address is right.`)
   }

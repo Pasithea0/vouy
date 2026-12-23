@@ -5,10 +5,25 @@
 // a script never has to parse prose. A credential is never printed: the config file is the only
 // place one is written, and here it is only ever reported as set or not set.
 
-import { configPath, loadConfig, patchConfig, resolveConnection, type Auth, type Config } from './config.ts'
+import { configPath, loadConfig, normalizeUrl, patchConfig, resolveConnection, type Auth, type Config } from './config.ts'
 import { connect as openConnection, localMinter, probe, type ProbeReport } from './connect.ts'
 import { ConnectError, effectivePricePerMtok, isMissingMethod } from './gateway.ts'
 import { defaultIndexRoot, fetchChats, mirror } from './index-mirror.ts'
+import {
+  authWord,
+  discover as discoverServers,
+  list as listServers,
+  probeTarget,
+  remove as removeSavedServer,
+  save as saveServer,
+  use as useSavedServer,
+  type AuthWord,
+  type Candidate,
+  type DiscoverOptions,
+  type ServerAuth,
+  type Store,
+  type Target,
+} from './servers.ts'
 import { list as listAgents, priceLabel } from './profiles.ts'
 import { edit as editMemory, entries as memoryEntries, forget as forgetMemory, type Entries } from './memory.ts'
 import {
@@ -55,6 +70,9 @@ Commands
   connect [<url>]            Test that Hermes and save it as the one Vouy uses;
                              no address means this machine
   status                     What Vouy is pointed at, and which features work
+  discover                   Who answers on this machine and its network
+  probe <address>            Ask one address what it is, without signing in
+  servers [<verb>]           Saved servers: list, add, use, remove
   agents                     The agents (Hermes profiles) on that Hermes
   chats                      Recent chats, newest first
   search <query>             Find what was said in any chat
@@ -76,6 +94,19 @@ connect
                              Sign in with a dashboard account
   --local                    This machine's gateway, via \`hermes gateway attach\`
   --no-verify                Save the address without testing it
+
+discover
+  --timeout <ms>             How long the whole scan may take (3000)
+  --host <host[:port]>       Another address to ask; repeat it for more
+
+servers
+  list                       The saved servers, and which one Vouy starts on (plain
+                             \`servers\`)
+  add --name <name> --url <address> [--token <t> | --user <u> --password <p> | --key <k>]
+                             Save a server; no credential means this machine's ticket
+  use --name <name>          Start on that server from now on
+  remove --name <name>       Forget it
+  --verify                   Test the address before saving: a failure saves nothing
 
 chats
   --agent <name>             One agent's chats; the default agent otherwise
@@ -141,7 +172,8 @@ messaging
 settings
   --port <port>              Port on 127.0.0.1 (8787); 0 picks a free one
 
-Exit codes: 0 ok, 1 connection or runtime failure, 2 usage.
+Exit codes: 0 ok, 1 connection or runtime failure, 2 usage (and an add --verify that
+never answered).
 `
 
 /** How long `messaging --pair` keeps watching a setup before it hands the code back. */
@@ -159,11 +191,14 @@ type Args = {
   command: string
   positionals: string[]
   flags: Map<string, string | true>
+  /** Options that may be repeated, such as `--host`, in the order they were typed. */
+  lists: Map<string, string[]>
   json: boolean
   help: boolean
 }
 
-type Spec = { switches?: string[]; values?: string[] }
+/** `repeat` marks a valued option that may appear more than once; anything else keeps the last. */
+type Spec = { switches?: string[]; values?: string[]; repeat?: string[] }
 
 /**
  * What each command does, plus the options it takes. One table so a commander cannot accept a
@@ -175,6 +210,15 @@ const COMMANDS: Record<string, { spec: Spec; run: (args: Args, io: Io) => Promis
     run: commandConnect,
   },
   status: { spec: {}, run: commandStatus },
+  discover: { spec: { values: ['--timeout', '--host'], repeat: ['--host'] }, run: commandDiscover },
+  probe: { spec: {}, run: commandProbe },
+  servers: {
+    spec: {
+      switches: ['--verify'],
+      values: ['--name', '--url', '--token', '--user', '--password', '--key'],
+    },
+    run: commandServers,
+  },
   agents: { spec: {}, run: commandAgents },
   chats: { spec: { values: ['--agent', '--limit'] }, run: commandChats },
   search: { spec: { values: ['--agent', '--limit'] }, run: commandSearch },
@@ -211,6 +255,10 @@ export type Io = {
   patchConfig: (patch: Partial<Config>) => Config
   /** Where the connection comes from: environment, then the saved file, as `acp` resolves it. */
   resolve: () => { url?: string; auth?: Auth }
+  /** The scan behind `discover`: the local ticket, saved servers, this machine and its network. */
+  discover: (options: DiscoverOptions) => Promise<Candidate[]>
+  /** One address described without signing in, for `probe`. */
+  target: (url: string) => Promise<Target>
   serve: (options: { port: number }) => Promise<SettingsServer>
   out: (text: string) => void
   err: (text: string) => void
@@ -228,6 +276,8 @@ const DEFAULTS: Io = {
   loadConfig,
   patchConfig,
   resolve: resolveConnection,
+  discover: (options) => discoverServers(options),
+  target: (url) => probeTarget(url),
   serve: (options) => startSettings(options),
   out: (text) => process.stdout.write(text),
   err: (text) => process.stderr.write(text),
@@ -276,7 +326,7 @@ function parse(argv: string[]): Args {
   const [command = '', ...tail] = argv
   if (!command) {
     throw new UsageError(
-      'say which command to run: connect, status, agents, chats, search, sessions, teams, usage, index, memory, messaging or settings.',
+      'say which command to run: connect, status, discover, probe, servers, agents, chats, search, sessions, teams, usage, index, memory, messaging or settings.',
     )
   }
   const entry = COMMANDS[command]
@@ -284,7 +334,9 @@ function parse(argv: string[]): Args {
 
   const switches = new Set(['--json', '--help', '-h', ...(entry.spec.switches ?? [])])
   const valued = new Set(entry.spec.values ?? [])
+  const repeated = new Set(entry.spec.repeat ?? [])
   const flags = new Map<string, string | true>()
+  const lists = new Map<string, string[]>()
   const positionals: string[] = []
 
   for (let at = 0; at < tail.length; at++) {
@@ -305,6 +357,7 @@ function parse(argv: string[]): Args {
       }
       if (inline === undefined) at++
       flags.set(name, next)
+      if (repeated.has(name)) lists.set(name, [...(lists.get(name) ?? []), next])
       continue
     }
     if (switches.has(name)) {
@@ -319,6 +372,7 @@ function parse(argv: string[]): Args {
     command,
     positionals,
     flags,
+    lists,
     json: flags.has('--json'),
     help: flags.has('--help') || flags.has('-h'),
   }
@@ -327,6 +381,11 @@ function parse(argv: string[]): Args {
 function value(args: Args, name: string): string | undefined {
   const raw = args.flags.get(name)
   return typeof raw === 'string' ? raw : undefined
+}
+
+/** Every value of an option that may be repeated, in the order it was typed. */
+function many(args: Args, name: string): string[] {
+  return args.lists.get(name) ?? []
 }
 
 function has(args: Args, name: string): boolean {
@@ -458,7 +517,22 @@ async function commandStatus(args: Args, io: Io): Promise<number> {
   } catch (error) {
     const message = plain(error)
     if (args.json) {
-      io.out(`${JSON.stringify({ ok: false, error: message })}\n`)
+      // The same keys as an answer, so a window reads one shape and asks `connected` whether to
+      // show a session or the server page. `error` is a string here and null when it worked.
+      io.out(
+        `${JSON.stringify({
+          ok: false,
+          error: message,
+          data: {
+            connected: false,
+            url: effective.url ?? null,
+            version: null,
+            auth: auth.mode,
+            features: [],
+            error: message,
+          },
+        })}\n`,
+      )
       return 1
     }
     io.out(`Address  ${effective.url ?? "this machine's gateway"}\n`)
@@ -481,13 +555,18 @@ async function commandStatus(args: Args, io: Io): Promise<number> {
         `${JSON.stringify({
           ok: true,
           data: {
+            // The four lines a window reads first, from the same data the text output prints.
+            connected: true,
+            url: api.connection.url,
+            version: api.connection.version ?? null,
+            auth: auth.mode,
+            features: rows.filter((row) => row.available).map((row) => row.feature),
+            error: null,
             address: effective.url ?? null,
             savedAddress: saved.url ?? null,
-            auth: auth.mode,
             username: auth.mode === 'password' ? auth.username : null,
             tokenSaved: auth.mode === 'token',
             passwordSaved: auth.mode === 'password',
-            version: api.connection.version ?? null,
             socket,
             capabilities: rows,
             inbox: inbox ?? null,
@@ -616,6 +695,253 @@ function restRefusal(error: unknown, auth: string): string {
   }
   if (status === '404') return 'this Hermes has no such route, so it is older than this feature'
   return message
+}
+
+// ── discover, probe and servers ──────────────────────────────────────────────
+
+/** A scan's default budget; the module holds the same number for a caller that passes none. */
+const SCAN_MS = 3_000
+
+async function commandDiscover(args: Args, io: Io): Promise<number> {
+  const raw = value(args, '--timeout')
+  const options: DiscoverOptions = {}
+  if (raw !== undefined) options.timeout = count(args, '--timeout', SCAN_MS)
+  const hosts = many(args, '--host')
+    .map((host) => host.trim())
+    .filter((host) => host !== '')
+  if (hosts.length) options.hosts = hosts
+
+  const candidates = await io.discover(options)
+  if (args.json) {
+    io.out(`${JSON.stringify({ ok: true, data: { candidates } })}\n`)
+    return 0
+  }
+  if (!candidates.length) {
+    io.out('Nothing answered on this machine or its network.\n')
+    io.out('Give an address instead: vouy-hermes probe http://umbrel.local:9120\n')
+    return 0
+  }
+  io.out(`${table(['FOUND', 'ADDRESS', 'WHAT IT NEEDS'], candidates.map((row) => [row.label, row.url, row.needs]))}\n`)
+  io.out('\nSave one: vouy-hermes servers add --name <name> --url <address> [--token <token>]\n')
+  return 0
+}
+
+async function commandProbe(args: Args, io: Io): Promise<number> {
+  const address = args.positionals[0]
+  if (!address) throw new UsageError('say which address to ask: vouy-hermes probe http://umbrel.local:9120.')
+  if (args.positionals.length > 1) throw new UsageError('`probe` asks one address at a time: give it one.')
+
+  const found = await io.target(address)
+  if (args.json) {
+    // Silence is an answer about the address, not a failure of the command: `reachable` says which.
+    io.out(`${JSON.stringify({ ok: found.reachable, error: found.error, data: found })}\n`)
+    return found.reachable ? 0 : 1
+  }
+  if (!found.reachable) {
+    io.out(`${found.url} did not answer.\n`)
+    if (found.error) io.out(`${found.error}\n`)
+    return 1
+  }
+  io.out(`${describeTarget(found)}\n`)
+  return 0
+}
+
+/** What answered, and what getting in would take — the one sentence `probe` exists for. */
+function describeTarget(found: Target): string {
+  if (found.kind === 'murmur') {
+    return `${found.url} answers as Murmur, a dashboard in front of a Hermes: it needs that dashboard's password.`
+  }
+  if (found.kind !== 'hermes') return `${found.url} answers, but not as Hermes.`
+  const signIn: Record<string, string> = {
+    none: 'no sign-in at all',
+    token: 'a session token',
+    password: 'a dashboard account',
+    key: 'its key',
+    ticket: "this machine's ticket",
+  }
+  return `${found.url} answers as Hermes ${found.version ?? '(version not reported)'}, and needs ${signIn[found.auth] ?? 'no sign-in'}.`
+}
+
+/** What `servers` does with no verb, and the only four it has. */
+const SERVER_VERBS = ['list', 'add', 'use', 'remove']
+
+async function commandServers(args: Args, io: Io): Promise<number> {
+  const [verb = 'list', ...words] = args.positionals
+  if (!SERVER_VERBS.includes(verb)) {
+    throw new UsageError(`"${verb}" is not something servers do: list, add, use or remove.`)
+  }
+  if (verb === 'add') return addServer(args, io, words)
+  if (verb === 'list') {
+    if (words.length) throw new UsageError('`servers list` takes no words; --name belongs to add, use and remove.')
+    return listServersVerb(args, io)
+  }
+  if (words.length > 1) throw new UsageError(`\`servers ${verb}\` names one server: vouy-hermes servers ${verb} --name <name>.`)
+  const name = value(args, '--name')?.trim() || words[0]
+  if (!name) throw new UsageError(`say which server: vouy-hermes servers ${verb} --name <name>.`)
+  return verb === 'use' ? useServerVerb(args, io, name) : removeServerVerb(args, io, name)
+}
+
+function listServersVerb(args: Args, io: Io): number {
+  const saved = listServers()
+  if (args.json) {
+    // Four keys a row: the page shows a name, an address and a way in, and never a credential.
+    const rows = saved.servers.map((row) => ({ name: row.name, url: row.url, auth: row.auth, current: row.current }))
+    io.out(`${JSON.stringify({ ok: true, data: { servers: rows, current: saved.current } })}\n`)
+    return 0
+  }
+  if (!saved.servers.length) {
+    io.out('No servers saved yet. Run `vouy-hermes discover` to see who answers, then\n')
+    io.out('`vouy-hermes servers add --name <name> --url <address> --token <token>`.\n')
+    return 0
+  }
+  const rows = saved.servers.map((row) => [
+    row.current ? `${row.name} *` : row.name,
+    row.url,
+    signInWord(row.auth, row.username),
+  ])
+  io.out(`${table(['NAME', 'ADDRESS', 'SIGN-IN'], rows)}\n`)
+  io.out('\n* the one Vouy starts on. A credential is written with its server and never printed.\n')
+  return 0
+}
+
+/** The way in as a person reads it. A dashboard account is named; its password never is. */
+function signInWord(auth: AuthWord, username?: string): string {
+  if (auth === 'password') return username ? `password (${username})` : 'password'
+  if (auth === 'ticket') return "this machine's ticket"
+  if (auth === 'key') return 'key'
+  return 'token'
+}
+
+/** The same, for a line that starts with the address rather than a table cell. */
+function signInOf(auth: ServerAuth): string {
+  if (auth.mode === 'local') return "no credential (a ticket from this machine's gateway)"
+  if (auth.mode === 'token') return 'a session token'
+  if (auth.mode === 'key') return 'a key'
+  return `the dashboard account '${auth.username}'`
+}
+
+async function addServer(args: Args, io: Io, words: string[]): Promise<number> {
+  if (words.length > 1) throw new UsageError('`servers add` takes one name; write it after --name.')
+  const name = value(args, '--name')?.trim() || words[0]?.trim()
+  const address = value(args, '--url')?.trim()
+  if (!name) throw new UsageError('say what to call it: servers add --name <name> --url <address>.')
+  if (!address) throw new UsageError('say where it answers: servers add --name <name> --url <address>.')
+
+  const token = value(args, '--token')
+  const username = value(args, '--user')
+  const password = value(args, '--password')
+  const key = value(args, '--key')
+  if (token && key) throw new UsageError('a server has one way in: --token or --key, not both.')
+  if ((username || password) && (token || key)) {
+    throw new UsageError('use --user and --password, or --token, or --key: one way in, not two.')
+  }
+  if (Boolean(username) !== Boolean(password)) throw new UsageError('a dashboard sign-in needs both --user and --password.')
+
+  const auth: ServerAuth = token
+    ? { mode: 'token', token }
+    : username && password
+      ? { mode: 'password', username, password }
+      : key
+        ? { mode: 'key', key }
+        : // No credential is the local case: a server here is reached with this machine's ticket.
+          { mode: 'local' }
+
+  let url: string
+  try {
+    url = normalizeUrl(address)
+  } catch {
+    throw new UsageError(`"${address}" is not an address. Give one such as http://umbrel.local:9120.`)
+  }
+
+  let verified = false
+  let report: ProbeReport | undefined
+  let error: string | null = null
+  if (has(args, '--verify')) {
+    try {
+      report = await io.probe(url)
+      verified = true
+    } catch (failure) {
+      error = plain(failure)
+    }
+  }
+
+  const current = listServers().current
+  if (error) {
+    // A test that failed saves nothing: a list of addresses that do not answer is not a list.
+    if (args.json) {
+      io.out(
+        `${JSON.stringify({
+          ok: false,
+          error,
+          data: { name, url, auth: authWord(auth), current, verified: false, error },
+        })}\n`,
+      )
+      return 2
+    }
+    io.err(`[vouy-hermes] ${error}\n`)
+    io.err('[vouy-hermes] Nothing was saved; the list and the server in use are as they were.\n')
+    return 2
+  }
+
+  const store = saveServer({ name, url, auth })
+  if (args.json) {
+    io.out(
+      `${JSON.stringify({
+        ok: true,
+        data: { name, url, auth: authWord(auth), current: store.current, verified, error: null },
+      })}\n`,
+    )
+    return 0
+  }
+  io.out(`Saved ${name}: ${url}, with ${signInOf(auth)}.\n`)
+  if (verified) io.out(`It answered as Hermes ${report?.version ?? '(version not reported)'}.\n`)
+  io.out(`Start on it with: vouy-hermes servers use --name ${name}\n`)
+  return 0
+}
+
+function useServerVerb(args: Args, io: Io, name: string): number {
+  let store: Store
+  try {
+    store = useSavedServer(name)
+  } catch (failure) {
+    return serverRefusal(args, io, plain(failure))
+  }
+  if (args.json) {
+    io.out(`${JSON.stringify({ ok: true, data: { ok: true, error: null, current: store.current } })}\n`)
+    return 0
+  }
+  const chosen = store.servers.find((server) => server.name === name)
+  io.out(`Now using ${name}${chosen ? ` at ${chosen.url}` : ''}.\n`)
+  io.out('Vouy starts on it from here: run `vouy-hermes status` to see what it can do.\n')
+  return 0
+}
+
+function removeServerVerb(args: Args, io: Io, name: string): number {
+  const wasCurrent = listServers().current === name
+  let store: Store
+  try {
+    store = removeSavedServer(name)
+  } catch (failure) {
+    return serverRefusal(args, io, plain(failure))
+  }
+  if (args.json) {
+    io.out(`${JSON.stringify({ ok: true, data: { ok: true, error: null, current: store.current } })}\n`)
+    return 0
+  }
+  io.out(`Removed ${name}.\n`)
+  if (wasCurrent) io.out('Vouy no longer starts on it. Pick another with `vouy-hermes servers use`.\n')
+  return 0
+}
+
+/** A server verb that could not do its one thing: the same keys as a success, with the reason. */
+function serverRefusal(args: Args, io: Io, message: string): number {
+  if (args.json) {
+    const current = listServers().current
+    io.out(`${JSON.stringify({ ok: false, error: message, data: { ok: false, error: message, current } })}\n`)
+    return 1
+  }
+  io.err(`[vouy-hermes] ${message}\n`)
+  return 1
 }
 
 // ── agents ───────────────────────────────────────────────────────────────────
