@@ -1217,7 +1217,7 @@ impl VouyApp {
                     })).into_any_element(),cx).into_any_element(),
                 self.row(tr("See-through sidebar"), Some(tr("Let the desktop show through the sidebar")), toggle("blur", blur, cx).on_click(cx.listener(move |_, _, window, cx| {
                     let _ = crate::db::set_pref("blur", serde_json::json!(!blur));
-                    window.set_background_appearance(if blur { if cfg!(target_os = "linux") { gpui::WindowBackgroundAppearance::Transparent } else { gpui::WindowBackgroundAppearance::Opaque } } else { gpui::WindowBackgroundAppearance::Blurred });
+                    window.set_background_appearance(if blur { if cfg!(target_os = "linux") || cfg!(windows) { gpui::WindowBackgroundAppearance::Transparent } else { gpui::WindowBackgroundAppearance::Opaque } } else { gpui::WindowBackgroundAppearance::Blurred });
                     crate::theme::Theme::refresh(cx);
                 })).into_any_element(), cx).into_any_element(),
             ],
