@@ -85,6 +85,14 @@ mod linux_runtime {
         send_overlay(&json!({"op": "hide"}));
     }
 
+    /// Takes the overlay off the screen while a picture is taken. Starts nothing.
+    pub fn capturing(on: bool) {
+        let shown = OVERLAY.get_or_init(|| Mutex::new(None)).lock().is_ok_and(|g| g.is_some());
+        if shown {
+            send_overlay(&json!({"op": "capturing", "on": on}));
+        }
+    }
+
     pub fn shutdown_overlay() {
         let lock = OVERLAY.get_or_init(|| Mutex::new(None));
         if let Ok(mut guard) = lock.lock()
@@ -538,7 +546,10 @@ pub fn exec_glide_action(act: &Value) -> Result<(), String> {
     if let Some(obj) = req.as_object_mut() {
         obj.insert("action".into(), json!(op));
     }
-    if let Some(ov) = linux_runtime::overlay_payload_for(op, &req) {
+    if let Some(mut ov) = linux_runtime::overlay_payload_for(op, &req) {
+        if let Some(label) = doing(op, &req) {
+            ov["status"] = json!(label);
+        }
         linux_runtime::send_overlay(&ov);
     }
     match linux_runtime::call_daemon(&req) {
@@ -555,7 +566,10 @@ fn run_linux_single(action: &str, input: &Value) -> Value {
         return json!({"ok": true});
     }
 
-    if let Some(ov) = linux_runtime::overlay_payload_for(action, input) {
+    if let Some(mut ov) = linux_runtime::overlay_payload_for(action, input) {
+        if let Some(label) = doing(action, input) {
+            ov["status"] = json!(label);
+        }
         linux_runtime::send_overlay(&ov);
     }
 
@@ -571,19 +585,19 @@ fn run_linux_single(action: &str, input: &Value) -> Value {
         obj.insert("action".into(), json!(action));
     }
 
-    match linux_runtime::call_daemon(&req) {
+    let answer = if action == "screenshot" { without_overlay(|| linux_runtime::call_daemon(&req)) } else { linux_runtime::call_daemon(&req) };
+    match answer {
         Ok(res) => {
             if res["ok"].as_bool() == Some(true) {
                 if action == "click_text"
                     && let (Some(x), Some(y)) = (res["x"].as_f64(), res["y"].as_f64())
                 {
                     let label = res["clicked"]["name"].as_str().unwrap_or("Clicked");
-                    let short: String = label.chars().take(18).collect();
                     linux_runtime::send_overlay(&json!({
                         "op": "click",
                         "x": x,
                         "y": y,
-                        "status": short,
+                        "status": crate::tf!("Clicking {what}", what = brief(label)),
                         "timeout": 12.0,
                     }));
                 } else if action == "drag"
@@ -593,7 +607,7 @@ fn run_linux_single(action: &str, input: &Value) -> Value {
                         "op": "move",
                         "x": tx,
                         "y": ty,
-                        "status": "Dropped",
+                        "status": crate::i18n::tr("Dragging"),
                         "timeout": 12.0,
                     }));
                 }
@@ -610,7 +624,7 @@ fn run_linux_single(action: &str, input: &Value) -> Value {
                 let dir = crate::config::dir().join("cache/screen");
                 let _ = std::fs::create_dir_all(&dir);
                 let path = dir.join(format!("screen-{ts}.png"));
-                match take_linux_screenshot(&path) {
+                match without_overlay(|| take_linux_screenshot(&path)) {
                     Ok(()) => json!({"ok": true, "path": path.to_string_lossy()}),
                     Err(e) => json!({"ok": false, "error": e}),
                 }
@@ -635,6 +649,7 @@ fn run_windows_single(action: &str, input: &Value) -> Value {
     }
     if let Some(obj) = req.as_object_mut() {
         obj.insert("action".into(), json!(action));
+        obj.insert("label".into(), json!(doing(action, input)));
     }
     match windows_runtime::call_daemon(&req) {
         Ok(res) => res,
@@ -795,7 +810,8 @@ end tell"#;
                     if el["name"].as_str().unwrap_or("").to_lowercase().contains(&needle) {
                         let cx = el["cx"].as_f64().unwrap_or(0.0);
                         let cy = el["cy"].as_f64().unwrap_or(0.0);
-                        let act = json!({"op": "click", "x": cx, "y": cy});
+                        let label = crate::tf!("Clicking {what}", what = brief(el["name"].as_str().unwrap_or_default()));
+                        let act = json!({"op": "click", "x": cx, "y": cy, "label": label});
                         if crate::preview::glide_exec_action(&act.to_string()) {
                             return json!({"ok": true, "clicked": el, "x": cx, "y": cy});
                         }
@@ -810,7 +826,7 @@ end tell"#;
             let _ = std::fs::create_dir_all(&dir);
             let path = dir.join(format!("screen-{ts}.jpg"));
             let max_w = input["max_width"].as_u64().unwrap_or(1280).clamp(640, 2560);
-            match Command::new("screencapture").args(["-x", "-t", "jpg"]).arg(&path).status() {
+            match without_overlay(|| Command::new("screencapture").args(["-x", "-t", "jpg"]).arg(&path).status()) {
                 Ok(st) if st.success() => {
                     let _ = Command::new("sips").args(["--resampleWidth", &max_w.to_string()]).arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).status();
                     json!({"ok": true, "path": path.to_string_lossy()})
@@ -914,6 +930,8 @@ end tell"#;
             let mut act = input.clone();
             if let Some(obj) = act.as_object_mut() {
                 obj.insert("op".into(), json!(action));
+                obj.insert("label".into(), json!(doing(action, input)));
+                obj.insert("label_named".into(), json!(crate::i18n::tr("Clicking {what}")));
             }
             if crate::preview::glide_exec_action(&act.to_string()) {
                 json!({"ok": true})
@@ -933,6 +951,67 @@ end tell"#;
         }
         _ => json!({"ok": false, "error": format!("Unknown computer_use action: {action}")}),
     }
+}
+
+/// One short line for the label beside the pointer.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn brief(what: &str) -> String {
+    let line = what.lines().next().unwrap_or_default().trim();
+    if line.chars().count() <= 26 { line.to_string() } else { format!("{}…", line.chars().take(25).collect::<String>().trim_end()) }
+}
+
+/// What Vouy is doing now, shown beside its pointer. Typed text is never
+/// shown, because it can be private. `None` for things that show their own text.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn doing(action: &str, input: &Value) -> Option<String> {
+    use crate::i18n::tr;
+    let get = |k: &str| input[k].as_str().map(brief).filter(|s| !s.is_empty());
+    let app = || get("app").or_else(|| get("title"));
+    Some(match action {
+        "pill" | "callout" | "highlight" | "point" | "circle" | "annotate" | "hide_overlay" | "wait" => return None,
+        "click" | "double_click" | "right_click" | "middle_click" => match get("label") {
+            Some(what) => crate::tf!("Clicking {what}", what = what),
+            None => tr("Clicking"),
+        },
+        "click_text" => crate::tf!("Clicking {what}", what = get("text").unwrap_or_default()),
+        "move" => tr("Moving"),
+        "drag" => tr("Dragging"),
+        "type" => tr("Typing"),
+        "key" => match get("combo").or_else(|| get("text")) {
+            Some(key) => crate::tf!("Pressing {key}", key = key),
+            None => tr("Typing"),
+        },
+        "scroll" => tr("Scrolling"),
+        "screenshot" => tr("Looking at the screen"),
+        "read_ui" | "read_screen" => tr("Reading the screen"),
+        "inspect_state" | "state" | "desktop_state" | "list_apps" | "list_windows" => tr("Looking around"),
+        "focus_window" | "window_action" => app().map_or_else(|| tr("Switching windows"), |a| crate::tf!("Switching to {app}", app = a)),
+        "open_app" => app().map_or_else(|| tr("Opening an app"), |a| crate::tf!("Opening {app}", app = a)),
+        "open_url" => {
+            let host = input["url"].as_str().and_then(|u| u.split_once("://")).map(|(_, r)| r.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().trim_start_matches("www."));
+            host.filter(|h| !h.is_empty()).map_or_else(|| tr("Opening a page"), |h| crate::tf!("Opening {app}", app = brief(h)))
+        }
+        "browser" => tr("Using the browser"),
+        "clipboard_get" | "clipboard_set" => tr("Using the clipboard"),
+        _ => tr("Working"),
+    })
+}
+
+/// Runs `take` while Vouy's pointer is off the screen, so it is never in a picture.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn without_overlay<T>(take: impl FnOnce() -> T) -> T {
+    let set = |on: bool| {
+        #[cfg(target_os = "macos")]
+        crate::preview::glide_exec_action(&json!({"op": "capturing", "on": on}).to_string());
+        #[cfg(target_os = "linux")]
+        linux_runtime::capturing(on);
+    };
+    set(true);
+    // One or two frames, until the screen shows it gone.
+    std::thread::sleep(std::time::Duration::from_millis(if cfg!(target_os = "linux") { 90 } else { 40 }));
+    let out = take();
+    set(false);
+    out
 }
 
 fn run_single(action: &str, input: &Value) -> Value {
@@ -957,7 +1036,7 @@ fn run_single(action: &str, input: &Value) -> Value {
     #[cfg(target_os = "macos")]
     {
         if action != "hide_overlay" {
-            crate::preview::glide_exec_action(r#"{"op":"activity"}"#);
+            crate::preview::glide_exec_action(&json!({"op": "activity", "label": doing(action, input)}).to_string());
         }
         run_macos_single(action, input)
     }
@@ -1043,6 +1122,19 @@ mod tests {
 
         let hide = super::linux_runtime::overlay_payload_for("hide_overlay", &json!({})).unwrap();
         assert_eq!(hide["op"], "hide");
+    }
+
+    #[test]
+    fn the_pointer_says_what_it_does_but_never_what_it_types() {
+        use super::doing;
+        let says = |a: &str, v: serde_json::Value| doing(a, &v).unwrap_or_default();
+        assert_eq!(says("click_text", json!({"text": "Sign in"})), "Clicking Sign in");
+        assert_eq!(says("click", json!({"x": 0.1, "y": 0.2})), "Clicking");
+        assert_eq!(says("type", json!({"text": "hunter2"})), "Typing");
+        assert_eq!(says("open_url", json!({"url": "https://me:secret@www.example.com/a?b"})), "Opening example.com");
+        assert_eq!(says("open_app", json!({"app": "Safari"})), "Opening Safari");
+        assert!(says("click_text", json!({"text": "x".repeat(90)})).chars().count() < 40);
+        assert_eq!(doing("callout", &json!({"text": "Look"})), None);
     }
 
     #[test]

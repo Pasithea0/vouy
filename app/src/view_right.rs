@@ -4,47 +4,20 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{AnyElement, Bounds, Context, FontWeight, IntoElement, ParentElement, Pixels, SharedString, Styled, StyledText, TextRun, Window, canvas, div, prelude::*, px, uniform_list};
 
-use crate::app::{GitChange, RightTab, VouyApp};
+use crate::app::{RightTab, VouyApp};
 use crate::i18n::tr;
-use crate::session::{EditedFile, Item, PlanEntry, ToolCall, diff_lines};
+use crate::session::{Item, PlanEntry, ToolCall};
 use crate::syntax::{self, Lang, State};
 use crate::theme::Theme;
 use crate::ui::{appear, icon, icon_button, shimmer, spinner};
 
 const FILE_CAP: usize = 512 * 1024;
 const LINE_CAP: usize = 2000;
-const DIFF_CAP: usize = 400;
 const SKIP_DIRS: [&str; 6] = ["dist", "build", "node_modules", "target", ".zig-cache", ".git"];
-
-struct MergedFile {
-    path: String,
-    adds: usize,
-    dels: usize,
-    running: bool,
-    failed: bool,
-    deleted: bool,
-    fallback: Vec<(char, String)>,
-}
-
-#[derive(Clone)]
-struct Row {
-    kind: char,
-    old: u32,
-    new: u32,
-    text: SharedString,
-    runs: Vec<TextRun>,
-}
 
 struct Line {
     text: SharedString,
     runs: Vec<TextRun>,
-}
-
-type DiffCache = Mutex<HashMap<String, Option<Arc<Vec<Row>>>>>;
-
-fn diff_cache() -> &'static DiffCache {
-    static C: OnceLock<DiffCache> = OnceLock::new();
-    C.get_or_init(Default::default)
 }
 
 fn requested_dirs() -> &'static Mutex<HashSet<String>> {
@@ -116,13 +89,13 @@ fn folio_table_to_spreadsheet(title: &str, headers: &[String], rows: &[Vec<Strin
     })
 }
 
-fn stamp(t: &Theme) -> i32 {
+pub(crate) fn stamp(t: &Theme) -> i32 {
     (t.canvas.l * 1000.) as i32
 }
 
 /// Path relative to `cwd` with `/` separators. Windows paths may arrive with
 /// either separator and any drive-letter case, so both are normalized there.
-fn rel_to(path: &str, cwd: &str) -> String {
+pub(crate) fn rel_to(path: &str, cwd: &str) -> String {
     rel_to_for(path, cwd, cfg!(windows))
 }
 
@@ -148,41 +121,6 @@ fn split_rel(path: &str, cwd: &str) -> (String, String) {
         Some((dir, file)) => (file.to_string(), dir.to_string()),
         None => (rel.to_string(), String::new()),
     }
-}
-
-fn parse_git_diff(raw: &str) -> Vec<(char, String)> {
-    raw.lines()
-        .filter_map(|l| {
-            if let Some(rest) = l.strip_prefix('+') {
-                Some(('+', rest.to_string()))
-            } else {
-                l.strip_prefix('-').map(|rest| ('-', rest.to_string()))
-            }
-        })
-        .collect()
-}
-
-fn merge_files(session_files: Vec<EditedFile>, git_files: &[GitChange], cwd: &str) -> Vec<MergedFile> {
-    let mut out: Vec<MergedFile> = vec![];
-    let mut seen: HashSet<String> = HashSet::new();
-    for f in session_files {
-        let rel = rel_to(&f.path, cwd);
-        seen.insert(rel.clone());
-        let mut lines: Vec<(char, String)> = f.diffs.iter().flat_map(diff_lines).collect();
-        if lines.is_empty()
-            && let Some(g) = git_files.iter().find(|g| g.path == rel)
-        {
-            lines = parse_git_diff(&g.diff);
-        }
-        out.push(MergedFile { path: rel, adds: f.adds, dels: f.dels, running: f.running, failed: f.failed, deleted: f.deleted, fallback: lines });
-    }
-    for g in git_files {
-        if seen.contains(&g.path) {
-            continue;
-        }
-        out.push(MergedFile { path: g.path.clone(), adds: g.adds, dels: g.dels, running: false, failed: false, deleted: g.status.contains('D'), fallback: parse_git_diff(&g.diff) });
-    }
-    out
 }
 
 fn is_agent_call(c: &ToolCall) -> bool {
@@ -229,7 +167,7 @@ fn dev_urls(items: &[Item]) -> Vec<String> {
     out
 }
 
-fn clean_line(s: &str) -> String {
+pub(crate) fn clean_line(s: &str) -> String {
     let mut t = s.replace('\t', "    ");
     if let Some((i, _)) = t.char_indices().nth(400) {
         t.truncate(i);
@@ -251,91 +189,6 @@ fn read_capped(path: &str) -> Option<(String, bool)> {
         return None;
     }
     Some((String::from_utf8_lossy(&buf).to_string(), truncated))
-}
-
-fn git_text(cwd: &str, args: &[&str]) -> Option<String> {
-    let o = crate::engine::silent_cmd("git").arg("-C").arg(cwd).args(args).output().ok()?;
-    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).to_string())
-}
-
-fn parse_hunk(h: &str) -> (u32, u32, String) {
-    let rest = h.strip_prefix("@@ ").unwrap_or(h);
-    let (ranges, ctx) = rest.split_once(" @@").unwrap_or((rest, ""));
-    let mut old = 1;
-    let mut new = 1;
-    for part in ranges.split(' ') {
-        let num = |p: &str| p.trim_start_matches(['-', '+']).split(',').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(1);
-        if part.starts_with('-') {
-            old = num(part);
-        } else if part.starts_with('+') {
-            new = num(part);
-        }
-    }
-    (old, new, ctx.trim().to_string())
-}
-
-fn parse_unified(text: &str) -> Vec<(char, u32, u32, String)> {
-    let mut out = vec![];
-    let (mut old, mut new) = (0u32, 0u32);
-    let mut started = false;
-    for l in text.lines() {
-        if l.starts_with("@@") {
-            let (o, n, ctx) = parse_hunk(l);
-            old = o;
-            new = n;
-            started = true;
-            out.push(('@', 0, 0, ctx));
-            continue;
-        }
-        if !started {
-            continue;
-        }
-        if let Some(r) = l.strip_prefix('+') {
-            out.push(('+', 0, new, r.to_string()));
-            new += 1;
-        } else if let Some(r) = l.strip_prefix('-') {
-            out.push(('-', old, 0, r.to_string()));
-            old += 1;
-        } else if let Some(r) = l.strip_prefix(' ') {
-            out.push((' ', old, new, r.to_string()));
-            old += 1;
-            new += 1;
-        }
-    }
-    out
-}
-
-fn git_rows(cwd: &str, rel: &str) -> Vec<(char, u32, u32, String)> {
-    let tracked = |args: &[&str]| git_text(cwd, args).filter(|s| !s.is_empty());
-    let text = tracked(&["diff", "HEAD", "-U3", "--no-color", "--no-ext-diff", "--", rel]).or_else(|| tracked(&["diff", "--cached", "-U3", "--no-color", "--no-ext-diff", "--", rel]));
-    if let Some(text) = text {
-        return parse_unified(&text);
-    }
-    let untracked = git_text(cwd, &["ls-files", "--others", "--exclude-standard", "--", rel]).map(|s| !s.trim().is_empty()).unwrap_or(false);
-    if untracked && let Some((body, _)) = read_capped(&std::path::Path::new(cwd).join(rel).to_string_lossy()) {
-        return body.lines().take(DIFF_CAP).enumerate().map(|(i, l)| ('+', 0, i as u32 + 1, l.to_string())).collect();
-    }
-    vec![]
-}
-
-fn compute_diff(cwd: &str, rel: &str, fallback: Vec<(char, String)>, t: Theme) -> Vec<Row> {
-    let mut raw = git_rows(cwd, rel);
-    if raw.is_empty() {
-        raw = fallback.into_iter().map(|(k, l)| (k, 0, 0, l)).collect();
-    }
-    let lang = Lang::from_path(rel);
-    let mut st = State::default();
-    raw.into_iter()
-        .take(DIFF_CAP + 40)
-        .map(|(kind, old, new, text)| {
-            if kind == '@' {
-                return Row { kind, old, new, text: SharedString::from(text), runs: vec![] };
-            }
-            let text = clean_line(&text);
-            let runs = syntax::runs(&text, lang, &mut st, &t);
-            Row { kind, old, new, text: SharedString::from(text), runs }
-        })
-        .collect()
 }
 
 fn file_lines(path: &str, content: &str, t: &Theme) -> Arc<Vec<Line>> {
@@ -434,36 +287,13 @@ impl VouyApp {
         }
     }
 
-    fn cached_diff(&self, key: String, cwd: String, rel: String, fallback: Vec<(char, String)>, t: Theme, cx: &mut Context<Self>) -> Option<Arc<Vec<Row>>> {
-        {
-            let Ok(mut c) = diff_cache().lock() else { return None };
-            match c.get(&key) {
-                Some(Some(rows)) => return Some(rows.clone()),
-                Some(None) => return None,
-                None => {}
-            }
-            if c.len() > 300 {
-                c.clear();
-            }
-            c.insert(key.clone(), None);
-        }
-        cx.spawn(async move |this, cx| {
-            let rows = cx.background_executor().spawn(async move { compute_diff(&cwd, &rel, fallback, t) }).await;
-            if let Ok(mut c) = diff_cache().lock() {
-                c.insert(key, Some(Arc::new(rows)));
-            }
-            let _ = this.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
-        None
-    }
-
     pub fn render_right_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *Theme::get(cx);
         let cwd = self.active_cwd();
-        let session_files = self.session().map(|s| s.edited_files()).unwrap_or_default();
-        let files = merge_files(session_files, &self.git_changes, &cwd);
-        let file_count = files.len();
+        if self.right_tab == RightTab::Review {
+            self.review_sync(cx);
+        }
+        let file_count = self.review_count();
 
         if self.right_tab == RightTab::Files {
             let need = match requested_dirs().lock() {
@@ -496,7 +326,7 @@ impl VouyApp {
                 (agents, s.plan.clone(), dev_urls(&s.items))
             })
             .unwrap_or_default();
-        let task_count = subagents.iter().filter(|c| c.running()).count() + plan.iter().filter(|p| p.status != "completed").count();
+        let task_count = self.sub_working().unwrap_or_else(|| subagents.iter().filter(|c| c.running()).count()) + plan.iter().filter(|p| p.status != "completed").count();
 
         let tab_meta = |tb: RightTab| -> (String, &'static str, Option<usize>) {
             let (label, ic, badge) = match tb {
@@ -583,7 +413,7 @@ impl VouyApp {
                 div()
                     .relative()
                     .child(
-                        icon_button("rt-plus", "plus", 13.5, cx, cx.listener(|this, _, _, cx| {
+                        crate::ui::title_button("rt-plus", "plus", 13.5, cx, cx.listener(|this, _, _, cx| {
                             this.menu = if this.menu.as_deref() == Some("rt-add") { None } else { Some("rt-add".into()) };
                             this.studio_look(cx);
                             cx.notify();
@@ -644,14 +474,9 @@ impl VouyApp {
                     }),
             )
             .child(div().flex_1())
-            .child(icon_button("rt-refresh", "retry", 14., cx, cx.listener(|this, _, _, cx| {
+            .child(crate::ui::title_button("rt-refresh", "retry", 14., cx, cx.listener(|this, _, _, cx| {
                 match this.right_tab {
-                    RightTab::Review => {
-                        if let Ok(mut c) = diff_cache().lock() {
-                            c.clear();
-                        }
-                        this.refresh_git(cx);
-                    }
+                    RightTab::Review => this.refresh_git(cx),
                     RightTab::Files => {
                         let cwd = this.active_cwd();
                         let open: Vec<String> = this.expanded_dirs.iter().cloned().collect();
@@ -676,13 +501,13 @@ impl VouyApp {
                 }
                 cx.notify();
             })))
-            .child(icon_button("rt-close", "close", 14., cx, cx.listener(|this, _, _, cx| this.toggle_right_panel(cx))));
+            .child(crate::ui::title_button("rt-close", "close", 14., cx, cx.listener(|this, _, _, cx| this.toggle_right_panel(cx))));
 
         self.refresh_folios();
         self.poll_preview_inspect(cx);
 
         let body: AnyElement = match self.right_tab {
-            RightTab::Review => self.render_review_tab(files, &cwd, cx),
+            RightTab::Review => self.render_review(cx),
             RightTab::Files => self.render_files_tab(&cwd, cx),
             RightTab::Browser => self.render_browser_tab(window, urls, cx),
             RightTab::Simulator => self.render_simulator_tab(window, cx),
@@ -693,243 +518,6 @@ impl VouyApp {
         };
 
         div().size_full().flex().flex_col().child(header).child(body)
-    }
-
-    fn render_review_tab(&self, files: Vec<MergedFile>, cwd: &str, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
-        let total_adds: usize = files.iter().map(|f| f.adds).sum();
-        let total_dels: usize = files.iter().map(|f| f.dels).sum();
-        let active_name = files.iter().rev().find(|f| f.running).map(|f| split_rel(&f.path, cwd).0);
-
-        let summary_text = match files.len() {
-            0 => String::new(),
-            1 => tr("1 file edited"),
-            n => crate::tf!("{n} files edited", n = n),
-        };
-
-        let rollback_cwd = cwd.to_string();
-        let progress_row = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(16.))
-            .pb(px(10.))
-            .child(if let Some(name) = active_name {
-                div().flex().items_center().gap(px(6.)).flex_1().min_w_0().child(spinner("ed-spin", 12., t.muted)).child(shimmer("ed-live", format!("{} {name}", tr("Editing")), 12.5, cx)).into_any_element()
-            } else {
-                div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.muted).child(summary_text).into_any_element()
-            })
-            .when(total_adds + total_dels > 0, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(div().text_color(syntax::add_ink(&t)).child(format!("+{total_adds}")))
-                        .child(div().text_color(t.danger).child(format!("-{total_dels}")))
-                        .child(
-                            div()
-                                .id("rv-undo")
-                                .h(px(24.))
-                                .px(px(9.))
-                                .rounded_full()
-                                .bg(t.hover)
-                                .hover(|s| s.bg(t.selected).text_color(t.text))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.5))
-                                .text_color(t.soft)
-                                .child(tr("Undo"))
-                                .on_click(cx.listener(move |_this, _, _, cx| {
-                                    let dir = rollback_cwd.clone();
-                                    cx.spawn(async move |this, cx| {
-                                        let _ = cx
-                                            .background_executor()
-                                            .spawn(async move {
-                                                let _ = crate::engine::silent_cmd("git").args(["checkout", "--", "."]).current_dir(&dir).status();
-                                            })
-                                            .await;
-                                        let _ = this.update(cx, |app, cx| {
-                                            if let Ok(mut c) = diff_cache().lock() {
-                                                c.clear();
-                                            }
-                                            app.refresh_git(cx);
-                                            cx.notify();
-                                        });
-                                    })
-                                    .detach();
-                                })),
-                        ),
-                )
-            });
-
-        let has_commit_msg = !self.commit_input.read(cx).text().trim().is_empty();
-        let commit_bar = (!self.git_changes.is_empty()).then(|| {
-            div()
-                .px(px(12.))
-                .pb(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(32.))
-                        .px(px(12.))
-                        .rounded_full()
-                        .bg(t.field)
-                        .flex()
-                        .items_center()
-                        .child(div().flex_1().min_w_0().child(self.commit_input.clone())),
-                )
-                .child(
-                    div()
-                        .id("rv-commit")
-                        .h(px(32.))
-                        .px(px(14.))
-                        .rounded_full()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family("Geist")
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .when(has_commit_msg, |d| {
-                            d.bg(t.text)
-                                .text_color(t.canvas)
-                                .cursor_pointer()
-                                .hover(|s| s.opacity(0.88))
-                        })
-                        .when(!has_commit_msg, |d| {
-                            d.bg(t.field)
-                                .text_color(t.faint)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(t.hover).text_color(t.muted))
-                        })
-                        .child(tr("Commit"))
-                        .on_click(cx.listener(|this, _, _, cx| this.commit_workspace_changes(cx))),
-                )
-        });
-        let commit_status_row = self.commit_status.as_ref().map(|status| {
-            div()
-                .px(px(16.))
-                .pb(px(8.))
-                .font_family("Geist")
-                .text_size(px(11.5))
-                .text_color(t.muted)
-                .truncate()
-                .child(status.clone())
-        });
-
-        if files.is_empty() {
-            return div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .children(commit_bar)
-                .children(commit_status_row)
-                .child(progress_row)
-                .child(div().flex_1().flex().items_center().justify_center().px(px(24.)).child(appear("rv-empty", div().text_size(px(12.5)).text_color(t.muted).child(tr("No files edited yet")), 4.)))
-                .into_any_element();
-        }
-
-        let mut list = div().flex().flex_col().px(px(10.)).pb(px(16.));
-        for (idx, f) in files.into_iter().enumerate() {
-            let key = format!("rf-{}", f.path);
-            let open = self.open_tools.contains(&key);
-            let (name, dir) = split_rel(&f.path, cwd);
-            let full_path = if std::path::Path::new(&f.path).is_absolute() { f.path.clone() } else { std::path::Path::new(cwd).join(&f.path).to_string_lossy().to_string() };
-            let k2 = key.clone();
-            let fp_view = full_path.clone();
-            let group = SharedString::from(format!("rfg-{idx}"));
-
-            let diff_body: Option<AnyElement> = if open {
-                let mtime = std::fs::metadata(&full_path).and_then(|m| m.modified()).ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis()).unwrap_or(0);
-                let ckey = format!("{cwd}|{}|{mtime}|{}|{}|{}|{}", f.path, f.adds, f.dels, stamp(&t), f.fallback.len());
-                let rows = self.cached_diff(ckey, cwd.to_string(), f.path.clone(), f.fallback.clone(), t, cx);
-                rows.map(|rows| render_diff(&rows, &t, &f.path))
-            } else {
-                None
-            };
-
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("rfh-{idx}")))
-                            .group(group.clone())
-                            .h(px(30.))
-                            .px(px(8.))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .rounded(px(8.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.hover))
-                            .when(f.running, |d| d.child(spinner(SharedString::from(format!("rfs-{idx}")), 12., t.muted)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_baseline()
-                                    .gap(px(6.))
-                                    .child(div().truncate().text_size(px(12.5)).text_color(if f.failed { t.danger } else if f.deleted { t.faint } else if open { t.text } else { t.soft }).when(f.deleted, |d| d.line_through()).child(name))
-                                    .when(!dir.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.faint).child(dir))),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("rfv-{idx}")))
-                                    .text_size(px(11.5))
-                                    .text_color(t.muted)
-                                    .hover(|s| s.text_color(t.text))
-                                    .invisible()
-                                    .group_hover(group.clone(), |s| s.visible())
-                                    .child(tr("Open"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.show_file(fp_view.clone(), cx);
-                                    })),
-                            )
-                            .when(f.adds + f.dels > 0, |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .gap(px(5.))
-                                        .font_family("Geist Mono")
-                                        .text_size(px(11.5))
-                                        .child(div().text_color(syntax::add_ink(&t)).child(format!("+{}", f.adds)))
-                                        .child(div().text_color(t.danger).child(format!("-{}", f.dels))),
-                                )
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.open_tools.remove(&k2) {
-                                    this.open_tools.insert(k2.clone());
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .children(diff_body),
-            );
-        }
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .children(commit_bar)
-            .children(commit_status_row)
-            .child(progress_row)
-            .child(div().id("right-files").flex_1().overflow_y_scroll().child(list))
-            .into_any_element()
     }
 
     fn render_files_tab(&self, cwd: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -2271,7 +1859,9 @@ impl VouyApp {
             );
         }
 
-        if !subagents.is_empty() {
+        if let Some(rows) = self.render_sub_list(cx) {
+            list = list.child(div().flex().flex_col().gap(px(8.)).child(div().text_size(px(11.5)).text_color(t.faint).child(tr("Subagents"))).child(rows));
+        } else if !subagents.is_empty() {
             let mut rows = div().flex().flex_col().gap(px(10.));
             for (i, c) in subagents.into_iter().enumerate() {
                 let failed = c.status == "failed";
@@ -2326,42 +1916,6 @@ impl VouyApp {
 
         div().id("right-tasks").flex_1().overflow_y_scroll().child(appear("tk-list", list, 4.)).into_any_element()
     }
-}
-
-fn render_diff(rows: &Arc<Vec<Row>>, t: &Theme, path: &str) -> AnyElement {
-    let total = rows.len();
-    let mut body = div().flex().flex_col().px(px(8.)).pt(px(2.)).pb(px(10.)).font_family("Geist Mono").text_size(px(11.5)).line_height(px(18.));
-    if rows.is_empty() {
-        body = body.child(div().px(px(4.)).text_size(px(12.)).text_color(t.muted).child(tr("No textual changes")));
-    }
-    let add = syntax::add_tint(t);
-    let del = syntax::del_tint(t);
-    for r in rows.iter().take(DIFF_CAP) {
-        if r.kind == '@' {
-            body = body.child(div().h(px(22.)).pl(px(52.)).flex().items_center().text_size(px(11.)).text_color(t.faint).truncate().child(r.text.to_string()));
-            continue;
-        }
-        let n = if r.kind == '-' { r.old } else { r.new };
-        let (bg, sign, sign_color) = match r.kind {
-            '+' => (Some(add), "+", syntax::add_ink(t)),
-            '-' => (Some(del), "-", t.danger),
-            _ => (None, " ", t.faint),
-        };
-        body = body.child(
-            div()
-                .h(px(18.))
-                .flex()
-                .gap(px(6.))
-                .when_some(bg, |d, c| d.bg(c))
-                .child(div().w(px(34.)).flex_none().text_right().text_color(t.faint).child(if n == 0 { String::new() } else { n.to_string() }))
-                .child(div().w(px(8.)).flex_none().text_color(sign_color).child(sign))
-                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(code_text(&r.text, &r.runs))),
-        );
-    }
-    if total > DIFF_CAP {
-        body = body.child(div().pl(px(52.)).text_color(t.faint).child(crate::tf!("{n} more lines", n = total - DIFF_CAP)));
-    }
-    appear(SharedString::from(format!("rd-{path}")), body, 4.).into_any_element()
 }
 
 fn console_rows(logs: &[String]) -> Vec<String> {

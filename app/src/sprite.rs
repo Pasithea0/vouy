@@ -75,13 +75,6 @@ impl Clip {
         Some(img)
     }
 
-    /// A pack from disk, such as a pet the person made.
-    pub(crate) fn read(path: &std::path::Path) -> Option<Arc<Self>> {
-        const LIMIT: u64 = 40 * 1024 * 1024;
-        std::fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= LIMIT)?;
-        Self::parse(std::fs::read(path).ok()?.into()).map(Arc::new)
-    }
-
     pub(crate) fn count(&self) -> usize {
         self.frames.len()
     }
@@ -104,9 +97,9 @@ impl Clip {
 pub fn portrait(name: &str, side: u32) -> Option<Arc<RenderImage>> {
     type Kept = std::sync::Mutex<std::collections::HashMap<(String, u32), Arc<RenderImage>>>;
     static KEPT: std::sync::OnceLock<Kept> = std::sync::OnceLock::new();
-    let mut kept = KEPT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let kept = || KEPT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     let key = (name.to_string(), side);
-    if let Some(img) = kept.get(&key) {
+    if let Some(img) = kept().get(&key) {
         return Some(img.clone());
     }
     let clip = Clip::load(name)?;
@@ -124,7 +117,7 @@ pub fn portrait(name: &str, side: u32) -> Option<Arc<RenderImage>> {
         }
     }
     let img = Arc::new(RenderImage::new([image::Frame::new(img)]));
-    kept.insert(key, img.clone());
+    kept().insert(key, img.clone());
     Some(img)
 }
 

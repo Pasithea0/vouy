@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 pub const NAME: &str = "ollama-cloud";
 

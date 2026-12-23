@@ -13,7 +13,6 @@ use crate::checkpoints::{self as cp, Mode, Outcome, Record, Start, Why};
 use crate::i18n::tr;
 use crate::session::{Item, Session};
 use crate::theme::Theme;
-use crate::ui::icon;
 
 /// Longest a message waits for its checkpoint. After that the turn runs without one.
 const WAIT: Duration = Duration::from_millis(1500);
@@ -350,6 +349,16 @@ impl VouyApp {
         cx.notify();
     }
 
+    /// Undoes the newest turn of the open task that changed files.
+    pub(crate) fn undo_last_turn(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(sid) = self.active.clone() else { return false };
+        let last = self.undo.records.get(&sid).and_then(|r| r.iter().rev().find(|(_, r)| r.undone.is_none() && !r.changes.is_empty()).map(|(ord, _)| *ord));
+        if let Some(ord) = last {
+            self.checkpoint_flip(sid, ord, Mode::Ask, cx);
+        }
+        last.is_some()
+    }
+
     fn undo_action(&self, id: String, label: String, cx: &mut Context<Self>, act: impl Fn(&mut Self, &mut Context<Self>) + 'static) -> AnyElement {
         let t = *Theme::get(cx);
         div()
@@ -376,12 +385,17 @@ impl VouyApp {
             .into_any_element()
     }
 
-    /// The quiet row under the last reply of a turn that changed files.
-    pub(crate) fn render_undo(&self, sid: &str, ord: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let r = self.undo.records.get(sid)?.get(&ord)?;
+    /// The card under the last reply of a turn that changed files. Without a
+    /// checkpoint it still shows what the turn's own edits did.
+    pub(crate) fn render_undo(&self, s: &Session, items: &[Item], ord: usize, last: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let sid = s.id.as_str();
+        let tag = format!("{sid}-{ord}");
+        let Some(r) = self.undo.records.get(sid).and_then(|r| r.get(&ord)) else {
+            let list: Vec<(String, &'static str)> = crate::view_steps::edited(items).into_iter().map(|e| (e.0, if e.3 { "Deleted" } else { "Edited" })).collect();
+            return (!list.is_empty()).then(|| self.render_changes(s, items, &format!("cp-{tag}"), &list, false, last, None, vec![], cx));
+        };
         let t = *Theme::get(cx);
         let key = (sid.to_string(), ord);
-        let tag = format!("{sid}-{ord}");
         let row = self.undo.rows.get(&key);
         let undone = r.undone.is_some();
         let n = r.changes.len();
@@ -389,7 +403,7 @@ impl VouyApp {
         let mut col = div()
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(px(8.))
             .text_size(px(12.5))
             .text_color(t.muted)
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
@@ -402,68 +416,30 @@ impl VouyApp {
                 _ => {}
             }));
         if n > 0 {
-            let open_key = format!("cp-{tag}");
-            let open = self.open_tools.contains(&open_key);
-            let label = match (undone, n) {
-                (true, _) => tr("Undone"),
-                (_, 1) => tr("1 file changed"),
-                _ => crate::tf!("{n} files changed", n = n),
-            };
-            let toggle = open_key.clone();
-            let head = div()
-                .id(SharedString::from(open_key))
-                .h(px(24.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .cursor_pointer()
-                .hover(|s| s.text_color(t.soft))
-                .tab_index(0)
-                .focus_visible(|s| s.border_color(t.accent).text_color(t.text))
-                .child(label)
-                .child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint))
-                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
-                    this.pending_composer_focus |= !matches!(ev, gpui::ClickEvent::Keyboard(_));
-                    if !this.open_tools.remove(&toggle) {
-                        this.open_tools.insert(toggle.clone());
-                    }
-                    cx.notify();
-                }));
             let action = match row {
                 Some(Row::Busy) => Some(line().px(px(8.)).child(tr(if undone { "Restoring" } else { "Undoing" })).into_any_element()),
                 Some(Row::Ask { .. }) => None,
                 _ => {
                     let id = sid.to_string();
-                    Some(self.undo_action(format!("cpu-{tag}"), tr(if undone { "Redo" } else { "Undo turn" }), cx, move |this, cx| this.checkpoint_flip(id.clone(), ord, Mode::Ask, cx)))
+                    Some(self.undo_action(format!("cpu-{tag}"), tr(if undone { "Redo" } else { "Undo" }), cx, move |this, cx| this.checkpoint_flip(id.clone(), ord, Mode::Ask, cx)))
                 }
             };
-            col = col.child(div().flex().items_center().gap(px(4.)).child(head).children(action));
-            if open {
-                const SHOWN: usize = 50;
-                col = col.child(
-                    div()
-                        .ml(px(6.))
-                        .pl(px(16.))
-                        .border_l_1()
-                        .border_color(t.selected)
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .children(r.changes.iter().take(SHOWN).map(|s| {
-                            let what = match (&s.from, &s.to) {
-                                (None, _) => "Added",
-                                (_, None) => "Deleted",
-                                _ => "Edited",
-                            };
-                            div().flex().gap(px(8.)).child(div().flex_none().text_color(t.faint).child(tr(what))).child(div().min_w_0().truncate().text_color(t.soft).child(s.path.clone()))
-                        }))
-                        .when(n > SHOWN, |d| d.child(line().child(crate::tf!("and {n} more", n = n - SHOWN))))
-                        .child(line().pt(px(4.)).child(tr("Undo covers files in this project. It leaves out ignored files such as .env and node_modules, large files, and Git commits."))),
-                );
-            }
+            let list: Vec<(String, &'static str)> = r
+                .changes
+                .iter()
+                .map(|c| {
+                    let what = match (&c.from, &c.to) {
+                        (None, _) => "Added",
+                        (_, None) => "Deleted",
+                        _ => "Edited",
+                    };
+                    (c.path.clone(), what)
+                })
+                .collect();
+            // What Undo leaves alone is said once every file is on show.
+            let all = self.open_tools.contains(&format!("all-cp-{tag}"));
+            let notes = if all { vec![line().child(tr("Undo covers files in this project. It leaves out ignored files such as .env and node_modules, large files, and Git commits.")).into_any_element()] } else { vec![] };
+            col = col.child(self.render_changes(s, items, &format!("cp-{tag}"), &list, undone, last, action, notes, cx));
         }
         if r.skipped > 0 && !undone {
             col = col.child(line().child(if r.skipped == 1 { tr("1 large file also changed and cannot be undone.") } else { crate::tf!("{n} large files also changed and cannot be undone.", n = r.skipped) }));

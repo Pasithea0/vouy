@@ -30,6 +30,7 @@ const session_sink = @import("../core/session/session_sink.zig");
 const session_store_paths = @import("../core/session/session_store_paths.zig");
 const session_runtime = @import("../core/session/session.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
+const runtime_execution_memory = @import("../core/agent/runtime/execution_memory.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_call_presentation = @import("tool_call_presentation.zig");
 const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
@@ -1945,6 +1946,9 @@ pub const HistoryOut = struct {
     /// ends. One arena for the whole replay, not one per turn, so the
     /// backing allocator is not asked for new blocks on each turn.
     scratch: ?*std.heap.ArenaAllocator = null,
+    /// Whether another agent's prompt replays as a user message: true for a
+    /// subagent's own chat, where its parent's messages are its requests.
+    agent_prompts: bool = false,
 
     /// One `session/update`'s params. `message_id` names the message the
     /// update is a chunk of when the next update may be a chunk of it too.
@@ -1975,6 +1979,7 @@ pub fn sendHistoryTurnAsUpdates(
     switch (turn) {
         .assistant => |assistant| {
             try sendExecutionHistory(out, alloc, session_id, sources, assistant.execution);
+            if (assistant.provider_replay) |replay| try sendBridgeSteps(out, alloc, session_id, replay.parts_json);
             try sendAgentHistoryChunkTo(out, alloc, session_id, assistant.assistant);
         },
         .interrupted => |i| {
@@ -2004,7 +2009,7 @@ fn sendUserHistoryTurn(
     }
     // A turn a subagent's report or message started is not the user's
     // words, so it never replays as theirs; the agent's reply still does.
-    if (user.author != .user) {
+    if (user.author != .user and !out.agent_prompts) {
         debug_trace.logf("acp", "history replay skipped non-user prompt author={s} bytes={d}", .{ @tagName(user.author), user.text.len });
         return;
     }
@@ -2117,7 +2122,10 @@ fn sendExecutionHistory(
                     debug_trace.logf("acp", "event=history_steering_skipped reason=recovery_prompt bytes={d}", .{text.len});
                     continue;
                 }
-                try sendSteeringHistoryChunk(out, alloc, session_id, text);
+                // In a subagent's own chat its parent's words show without the
+                // label the model reads.
+                const own = if (out.agent_prompts) runtime_execution_memory.parentSteeringText(text) orelse text else text;
+                try sendSteeringHistoryChunk(out, alloc, session_id, own);
             },
             .tool_call => |call| try sendHistoryToolCall(out, alloc, session_id, call),
         }
@@ -2398,6 +2406,52 @@ fn sendSteeringHistoryChunk(out: HistoryOut, alloc: Allocator, session_id: []con
 
 fn sendAgentHistoryChunk(state: *server.ServerState, alloc: Allocator, session_id: []const u8, text: []const u8) !void {
     return sendAgentHistoryChunkTo(.{ .state = state }, alloc, session_id, text);
+}
+
+/// The record separator around each step a CLI behind the desktop app's bridge
+/// reported in its reasoning (app/src/cli_bridge/frames.rs).
+const bridge_step_mark = '\x1e';
+
+/// Replays the steps of a turn a CLI worked on behind the bridge, one thought
+/// chunk each, so the client shows them again as it did live. A turn of any
+/// other model has none.
+fn sendBridgeSteps(out: HistoryOut, alloc: Allocator, session_id: []const u8, parts_json: []const u8) !void {
+    if (std.mem.find(u8, parts_json, "\\u001e{") == null) return;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, parts_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    const reasoning = parsed.value.object.get("reasoning_content") orelse return;
+    if (reasoning != .string) return;
+    var rest = reasoning.string;
+    while (std.mem.findScalar(u8, rest, bridge_step_mark)) |open| {
+        const close = std.mem.findScalarPos(u8, rest, open + 1, bridge_step_mark) orelse return;
+        const step = acp_types.ChunkText.of(rest[open .. close + 1]) orelse return;
+        rest = rest[close + 1 ..];
+        var buffer: std.Io.Writer.Allocating = .init(alloc);
+        defer buffer.deinit();
+        try buffer.writer.writeAll("{\"sessionId\":");
+        try writeJsonStr(session_id, &buffer.writer);
+        try buffer.writer.writeAll(",\"update\":");
+        try acp_types.writeAgentThoughtChunk(&buffer.writer, step);
+        try buffer.writer.writeAll("}");
+        try out.send(alloc, buffer.writer.buffered(), null);
+    }
+}
+
+test "a bridged turn replays its steps" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var page: history_pages.Updates = .{ .alloc = alloc };
+    var state: server.ServerState = undefined;
+    const out: HistoryOut = .{ .state = &state, .page = &page };
+    try sendBridgeSteps(out, alloc, "s", "{\"reasoning_content\":\"hm \\u001e{\\\"a\\\":1}\\u001e more \\u001e{\\\"b\\\":2}\\u001e\\u001e{cut\",\"_tool_call_ids\":[]}");
+    try sendBridgeSteps(out, alloc, "s", "{\"reasoning_content\":\"only thinking\",\"_tool_call_ids\":[]}");
+    try std.testing.expectEqual(@as(usize, 2), page.items.items.len);
+    try std.testing.expect(std.mem.find(u8, page.items.items[1].params, "\\u001e{\\\"b\\\":2}\\u001e") != null);
 }
 
 fn sendAgentHistoryChunkTo(out: HistoryOut, alloc: Allocator, session_id: []const u8, text: []const u8) !void {

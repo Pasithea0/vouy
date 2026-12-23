@@ -36,7 +36,7 @@ Copy (button labels, messages, docs):
 - No em dashes.
 - No filler words and no marketing language.
 
-UI:
+UI (all of it is in [docs/ui-style.md](docs/ui-style.md); the main chat is the reference):
 
 - Black and white. Color only where it means something, such as an error.
 - No borders and no card boxes. Separate things with spacing and small differences in brightness.

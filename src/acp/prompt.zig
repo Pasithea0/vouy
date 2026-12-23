@@ -67,6 +67,7 @@ const libvouy_steering = @import("libvouy_steering.zig");
 const session_child_store = @import("../core/session/session_child_store.zig");
 const result_store = @import("../core/session/result_store.zig");
 const session_runtime = @import("../core/session/session.zig");
+const subagent_method = @import("subagent_method.zig");
 const subagent_agent_adapter = @import("../core/subagent/agent_adapter.zig");
 const subagent_domain = @import("../core/subagent/domain.zig");
 const subagent_execution = @import("../core/subagent/execution.zig");
@@ -3151,6 +3152,73 @@ fn completeAcpTitleTask(state: *server.ServerState, session: *server.ActiveSessi
     }
 }
 
+/// A subagent's running turn as the client shows it: the `session/update`s
+/// a prompt sends, under the subagent's own session id. It only sends; the
+/// subagent's own context runs its tools.
+const ChildView = struct {
+    ctx: AcpContext,
+
+    fn live(self: *ChildView) subagent_execution.LiveView {
+        return .{ .context = self, .text_fn = text, .reasoning_fn = reasoning, .event_fn = event, .message_fn = message };
+    }
+
+    fn text(raw: *anyopaque, emission: agent_runtime.TextEmission) void {
+        const self: *ChildView = @ptrCast(@alignCast(raw));
+        pushText(&self.ctx, emission) catch |err| dropped("text", err);
+    }
+
+    fn reasoning(raw: *anyopaque, delta: []const u8) void {
+        const self: *ChildView = @ptrCast(@alignCast(raw));
+        pushReasoningDelta(&self.ctx, delta) catch |err| dropped("reasoning", err);
+    }
+
+    fn event(raw: *anyopaque, value: worker_runtime.WorkerEvent) void {
+        const self: *ChildView = @ptrCast(@alignCast(raw));
+        switch (value) {
+            .tool_lifecycle => |lifecycle| self.toolEvent(lifecycle.*) catch |err| dropped("tool", err),
+            .command_output => |chunk| {
+                const id = chunk.lifecycle_id orelse return;
+                self.ctx.sendCommandOutput(id.call_id, chunk.stream, chunk.text) catch |err| dropped("output", err);
+            },
+            else => {},
+        }
+    }
+
+    fn toolEvent(self: *ChildView, lifecycle: types.ToolLifecycleEvent) !void {
+        try pushToolLifecycle(&self.ctx, lifecycle);
+        switch (lifecycle) {
+            .authoritative_started => |started| try self.ctx.sendToolCallProgressText(started.id.call_id, null),
+            .terminal => |terminal| {
+                const id = terminal.id.call_id;
+                if (!self.ctx.hasPublishedToolCall(id) or self.ctx.finalUpdateSent(id)) return;
+                if (providerTerminalStatus(terminal.outcome.kind) == .completed)
+                    try self.ctx.sendToolCallCompletedWithCommandResult(id, terminal.result, null)
+                else
+                    try self.ctx.sendToolCallError(id, terminal.result orelse "Not finished");
+            },
+            else => {},
+        }
+    }
+
+    fn message(raw: *anyopaque, content: []const u8) void {
+        const self: *ChildView = @ptrCast(@alignCast(raw));
+        self.sendMessage(content) catch |err| dropped("message", err);
+    }
+
+    fn sendMessage(self: *ChildView, content: []const u8) !void {
+        var id: acp_types.MessageIdBuffer = undefined;
+        var out: std.Io.Writer.Allocating = .init(self.ctx.alloc);
+        defer out.deinit();
+        try acp_types.writeUserMessageChunk(&out.writer, acp_types.generateMessageId(&id), content);
+        try self.ctx.sendUpdate(out.written());
+    }
+
+    /// Display only: the client reads the saved turn when it ends.
+    fn dropped(what: []const u8, err: anyerror) void {
+        debug_trace.logf("acp", "subagent view dropped {s} err={s}", .{ what, @errorName(err) });
+    }
+};
+
 pub fn runSubagentChild(
     raw: ?*anyopaque,
     turn: *subagent_execution.TurnContext,
@@ -3198,6 +3266,14 @@ pub fn runSubagentChild(
         .route = &route,
     };
     defer ctx.deinitPublishedToolCalls();
+    var view: ChildView = .{ .ctx = .{ .alloc = alloc, .state = state, .session_id = turn.child_id orelse session_id } };
+    defer view.ctx.deinitPublishedToolCalls();
+    if (turn.child_id != null and state.subagent_views.load(.monotonic)) {
+        subagent_method.announceChange(state, turn.child_id.?, .started);
+        ChildView.message(&view, message.content);
+        turn.live_view = view.live();
+    }
+    defer turn.live_view = null;
     var child_bridge: libvouy_hooks.Bridge = undefined;
     if (captured_hooks) |hook_config| {
         child_bridge.init(alloc, &state.writer, turn.child_id orelse session_id, message.id, hook_config);
@@ -7475,17 +7551,18 @@ test "acp exposes web_search progress updates" {
 
 test "ACP tool notifications preserve UTF-8 for clipped and unsafe output" {
     const alloc = std.testing.allocator;
-    var model_output: [202]u8 = undefined;
-    @memset(model_output[0..199], 'x');
-    model_output[199] = 0xc3;
-    model_output[200] = 0xa9;
-    model_output[201] = 'z';
+    const limit = tool_call_presentation.preview_bytes;
+    var model_output: [limit + 2]u8 = undefined;
+    @memset(model_output[0 .. limit - 1], 'x');
+    model_output[limit - 1] = 0xc3;
+    model_output[limit] = 0xa9;
+    model_output[limit + 1] = 'z';
 
     const preview = toolUpdateContentText(.{
         .status = .failure,
         .model_output = model_output[0..],
     });
-    try std.testing.expectEqual(@as(usize, 199), preview.len);
+    try std.testing.expectEqual(@as(usize, limit - 1), preview.len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(preview));
 
     const unsafe_preview = toolUpdateContentText(.{

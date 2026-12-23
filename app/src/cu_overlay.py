@@ -5,8 +5,8 @@ Vouy Computer Use Screen Overlay (Linux Wayland/X11, Qt6 / PySide6).
 Renders:
 - Click-through transparent full-screen bright-blue & light-sky-blue edge fade aura
   (zero dark navy, zero purple) with traveling light-blue shimmer waves.
-- Cute chunky rounded bright-blue Vouy cursor (matching Vouy's custom pointer shape)
-  with spring glide, soft sky-blue motion trail, click ripples, and micro status pill.
+- A filled blue arrow with a soft white edge, a small round badge and a label that
+  says what Vouy is doing, with a smooth glide and click ripples.
 - OpenAI Sky-style floating pill & glowing light-blue highlight/callout boxes to point
   out or explain things directly on screen for the user.
 """
@@ -121,6 +121,7 @@ class VouyOverlay(QtWidgets.QWidget):
         self.screen_h = max(1, geo.height())
 
         self.active = False
+        self.capturing = False
         self.alpha = 0.0
         self.target_alpha = 0.0
         self.cursor_x = self.screen_w * 0.84
@@ -133,7 +134,6 @@ class VouyOverlay(QtWidgets.QWidget):
         self.system_cursor = X11Cursor()
         self.cursor_until = 0.0
         self.has_coords = False
-        self.trail: list[tuple[float, float]] = []
         self.click_bounce = 0.0
         self.edge_pulse = 0.0
         self.status_text = "Vouy"
@@ -175,6 +175,8 @@ class VouyOverlay(QtWidgets.QWidget):
         return max(0.0, fw), max(0.0, fh)
 
     def _ensure_shown(self):
+        if self.capturing:
+            return
         screen = QtGui.QGuiApplication.primaryScreen()
         if screen:
             geo = screen.geometry()
@@ -198,6 +200,16 @@ class VouyOverlay(QtWidgets.QWidget):
             QtWidgets.QApplication.quit()
             return
 
+        if op == "capturing":
+            # A picture of the screen is being taken, and this must not be in it.
+            self.capturing = bool(cmd.get("on"))
+            if self.capturing:
+                self.timer.stop()
+                self.hide()
+            elif self.alpha > 0.004 or self.target_alpha > 0.0:
+                self._ensure_shown()
+            return
+
         if op == "hide":
             self.active = False
             self.cursor_until = 0.0
@@ -216,7 +228,7 @@ class VouyOverlay(QtWidgets.QWidget):
         self.last_action_at = now
         self.idle_timeout = float(cmd.get("timeout", 12.0))
         if cmd.get("status"):
-            self.status_text = str(cmd["status"])[:32]
+            self.status_text = str(cmd["status"])[:44]
         elif op == "show":
             self.status_text = "Vouy"
 
@@ -309,20 +321,13 @@ class VouyOverlay(QtWidgets.QWidget):
         # Snappy spring glide for the custom rounded blue cursor
         if self.cursor_visible:
             k = 300.0
-            c = 27.0
+            c = 34.6  # Critically damped, so it never overshoots.
             ax = (self.target_x - self.cursor_x) * k - self.vel_x * c
             ay = (self.target_y - self.cursor_y) * k - self.vel_y * c
             self.vel_x += ax * dt
             self.vel_y += ay * dt
             self.cursor_x += self.vel_x * dt
             self.cursor_y += self.vel_y * dt
-            speed = math.hypot(self.vel_x, self.vel_y)
-            if speed > 32.0:
-                self.trail.append((self.cursor_x, self.cursor_y))
-                if len(self.trail) > 9:
-                    self.trail = self.trail[-9:]
-            elif self.trail:
-                self.trail.pop(0)
 
         self.click_bounce = max(0.0, self.click_bounce - dt * 4.5)
         self.edge_pulse = max(0.0, self.edge_pulse - dt * 2.0)
@@ -342,50 +347,19 @@ class VouyOverlay(QtWidgets.QWidget):
         self.update()
 
     def _draw_rounded_blue_cursor(self, p: QtGui.QPainter, a: float):
-        """
-        Custom chunky rounded blue pointer matching Vouy's supplied cursor design:
-        - Smooth rounded apex at (0, 0) tip
-        - Rounded bottom-left tip
-        - Rounded right wing tip
-        - Smooth concave inner curve joining the bottom-left and right wing
-        Pure bright blue (#2f6ef5 -> #60a5fa) with crisp white outline.
-        """
+        """A filled blue arrow with a soft white edge. Its tip is at (0, 0)."""
         path = QtGui.QPainterPath()
-        # Tip at top-left (pointing accurately at click hotspot 0, 0)
-        path.moveTo(2.4, 0.7)
-        path.quadTo(0.2, 0.2, 0.5, 2.5)
-        # Left edge down to rounded bottom-left vertex
-        path.lineTo(1.7, 20.6)
-        path.quadTo(2.0, 23.8, 5.2, 22.0)
-        # Smooth concave neck curve sweeping up-right into right wing
-        path.cubicTo(8.3, 18.6, 10.2, 17.6, 15.6, 17.5)
-        # Rounded right wing tip
-        path.quadTo(20.6, 17.4, 18.6, 13.0)
-        # Diagonal back to rounded top-left apex
-        path.lineTo(4.4, 1.4)
-        path.quadTo(3.4, 0.8, 2.4, 0.7)
+        path.moveTo(1.0, 1.0)
+        path.lineTo(7.2, 20.5)
+        path.quadTo(8.3, 23.0, 9.6, 20.6)
+        path.lineTo(12.6, 13.4)
+        path.lineTo(19.9, 10.2)
+        path.quadTo(22.2, 8.9, 19.8, 7.8)
         path.closeSubpath()
-
-        # Soft airy sky-blue drop glow behind cursor
-        glow = QtGui.QRadialGradient(9.0, 11.5, 24.0)
-        glow.setColorAt(0.0, QtGui.QColor(*BLUE_SKY, int(105 * a)))
-        glow.setColorAt(0.55, QtGui.QColor(*BLUE_ICE, int(42 * a)))
-        glow.setColorAt(1.0, QtGui.QColor(*BLUE_ICE, 0))
-        p.setPen(QtCore.Qt.PenStyle.NoPen)
-        p.setBrush(glow)
-        p.drawEllipse(QtCore.QPointF(9.0, 11.5), 24.0, 24.0)
-
-        # Clean bright-blue to sky-blue fill (NO dark blue, NO purple)
-        grad = QtGui.QLinearGradient(0.0, 0.0, 19.0, 23.0)
-        grad.setColorAt(0.0, QtGui.QColor(*BLUE_PRIMARY, int(255 * a)))
-        grad.setColorAt(1.0, QtGui.QColor(*BLUE_BRIGHT, int(255 * a)))
-
-        outline = QtGui.QPen(QtGui.QColor(*WHITE, int(248 * a)))
-        outline.setWidthF(1.9)
-        outline.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
-        outline.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
-        p.setPen(outline)
-        p.setBrush(grad)
+        edge = QtGui.QPen(QtGui.QColor(*WHITE, int(255 * a)), 2.6)
+        edge.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+        p.setPen(edge)
+        p.setBrush(QtGui.QColor(*BLUE_PRIMARY, int(255 * a)))
         p.drawPath(path)
 
     def paintEvent(self, _event):
@@ -481,21 +455,10 @@ class VouyOverlay(QtWidgets.QWidget):
                 p.setBrush(QtGui.QColor(*BLUE_ICE, int(ra * 0.22)))
                 p.drawEllipse(QtCore.QPointF(r.x, r.y), radius, radius)
 
-        # 6. Soft light-blue motion trail behind cursor while gliding
-        if self.cursor_visible and len(self.trail) > 1:
-            n = len(self.trail)
-            p.setPen(QtCore.Qt.PenStyle.NoPen)
-            for idx, (tx, ty) in enumerate(self.trail):
-                frac = (idx + 1) / float(n)
-                rad = 2.2 + frac * 4.0
-                p.setBrush(QtGui.QColor(*BLUE_ICE, int(frac * 95 * a)))
-                p.drawEllipse(QtCore.QPointF(tx + 6.0, ty + 8.0), rad, rad)
-
-        # 7. Custom cute rounded blue Vouy cursor + clean blue micro pill
+        # 6. The pointer, with a round badge and a label of what it is doing
         if self.cursor_visible:
-            bob = 0.0 if self.has_coords else math.sin(t * 3.0) * 3.0
             cx = self.cursor_x
-            cy = self.cursor_y + bob
+            cy = self.cursor_y
             scale = 1.0 - 0.15 * math.sin(self.click_bounce * math.pi)
 
             p.save()
@@ -509,35 +472,34 @@ class VouyOverlay(QtWidgets.QWidget):
                 p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
                 p.drawEllipse(QtCore.QPointF(0., 0.), 10., 10.)
 
-            # Sleek bright-blue pill badge beside cursor
             label = self.status_text or "Vouy"
-            font = QtGui.QFont("Geist", 9)
+            font = QtGui.QFont("Geist")
+            font.setPixelSize(12)
             font.setWeight(QtGui.QFont.Weight.DemiBold)
-            p.setFont(font)
             fm = QtGui.QFontMetricsF(font)
-            tw = fm.horizontalAdvance(label)
-            th = fm.height()
-            pad_x = 9.0
-            pad_y = 3.5
-            bx = 18.0
-            by = 17.0
-            bw = tw + pad_x * 2
-            bh = th + pad_y * 2
-            if cx + bx + bw > w - 12:
-                bx = -(bw + 8.0)
-            if cy + by + bh > h - 12:
+            bh = 24.0
+            bw = 26.0 + fm.horizontalAdvance(label) + 10.0
+            bx = 17.0
+            by = 18.0
+            if cx + bx + bw > w - 8:
+                bx = -(bw + 4.0)
+            if cy + by + bh > h - 8:
                 by = -(bh + 8.0)
-
-            rect = QtCore.QRectF(bx, by, bw, bh)
-            pill_bg = QtGui.QLinearGradient(bx, by, bx + bw, by + bh)
-            pill_bg.setColorAt(0.0, QtGui.QColor(*BLUE_PRIMARY, int(238 * a)))
-            pill_bg.setColorAt(1.0, QtGui.QColor(*BLUE_SKY, int(238 * a)))
-            p.setPen(QtGui.QPen(QtGui.QColor(*BLUE_PALE, int(220 * a)), 1.0))
-            p.setBrush(pill_bg)
-            p.drawRoundedRect(rect, bh / 2.0, bh / 2.0)
-
-            p.setPen(QtGui.QColor(*WHITE, int(252 * a)))
-            p.drawText(rect, QtCore.Qt.AlignmentFlag.AlignCenter, label)
+            p.setPen(QtCore.Qt.PenStyle.NoPen)
+            p.setBrush(QtGui.QColor(*BLUE_PRIMARY, int(255 * a)))
+            p.drawRoundedRect(QtCore.QRectF(bx, by, bw, bh), bh / 2.0, bh / 2.0)
+            badge = QtCore.QRectF(bx + 3.0, by + 3.0, 18.0, 18.0)
+            p.setBrush(QtGui.QColor(*BLUE_PALE, int(255 * a)))
+            p.drawEllipse(badge)
+            bold = QtGui.QFont(font)
+            bold.setPixelSize(11)
+            bold.setWeight(QtGui.QFont.Weight.Bold)
+            p.setFont(bold)
+            p.setPen(QtGui.QColor(*BLUE_PRIMARY, int(255 * a)))
+            p.drawText(badge, QtCore.Qt.AlignmentFlag.AlignCenter, "V")
+            p.setFont(font)
+            p.setPen(QtGui.QColor(*WHITE, int(255 * a)))
+            p.drawText(QtCore.QRectF(bx + 26.0, by, bw - 30.0, bh), QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft, label)
             p.restore()
 
     def _draw_sky_pill(self, p: QtGui.QPainter, cx: float, cy: float, text: str, a: float, screen_w: float):

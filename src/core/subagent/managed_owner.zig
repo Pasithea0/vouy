@@ -396,6 +396,20 @@ pub const Owner = struct {
         fingerprint: [32]u8,
         text: []const u8,
     ) Allocator.Error!FeedbackResult {
+        return self.steerFrom(.parent, child_id, work_id, operation_id, fingerprint, text);
+    }
+
+    /// `steer` for a message `author` wrote: the user's own words reach the
+    /// child as theirs, not as its parent's.
+    pub fn steerFrom(
+        self: *Owner,
+        author: worker_runtime.MessageAuthor,
+        child_id: []const u8,
+        work_id: []const u8,
+        operation_id: []const u8,
+        fingerprint: [32]u8,
+        text: []const u8,
+    ) Allocator.Error!FeedbackResult {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.closed) return .unavailable;
@@ -447,7 +461,7 @@ pub const Owner = struct {
             .history = &.{},
             .grants = &.{},
             .steering_receipt = &item.receipt,
-            .author = .parent,
+            .author = author,
         };
         defer if (!accepted) {
             item.receipt.state.store(.not_applied, .seq_cst);
@@ -866,6 +880,25 @@ pub const Owner = struct {
             slot.closed_by_user = true;
             slot.cancel.store(true, .seq_cst);
             stopTurn(slot, .cancel, true);
+            return true;
+        }
+        return false;
+    }
+
+    /// The user stopped the child from its chat in a client: ends its running
+    /// turn, and its report, when it owes one, names the user's stop. False
+    /// when nothing runs. As with `closeByUser`, the messages the turn's end
+    /// drops are counted at the slot's end.
+    pub fn stopByUser(self: *Owner, child_id: []const u8) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        for (self.slots.items) |slot| {
+            if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
+            if (slot.completion != .running or slot.ended) return false;
+            slot.stopped_by_user = true;
+            slot.cancel.store(true, .seq_cst);
+            stopTurn(slot, .cancel, true);
+            self.noteStartChange();
             return true;
         }
         return false;

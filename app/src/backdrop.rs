@@ -35,41 +35,55 @@ fn wave(x: f32, y: f32, phase: f32) -> f32 {
     (0.083 * angle.sin() + 0.022 * (2. * angle + y * 4.).sin()) * smooth((0.87 - y) / 0.32)
 }
 
-fn horizon(dark: bool, step: usize) -> std::sync::Arc<gpui::RenderImage> {
-    static CACHE: [std::sync::OnceLock<std::sync::Arc<gpui::RenderImage>>; WAVE_STEPS * 2] =
-        [const { std::sync::OnceLock::new() }; WAVE_STEPS * 2];
-    CACHE[dark as usize + 2 * step]
-        .get_or_init(|| {
-            let palette = [
-                [30., 63., 216.],
-                [246., 248., 255.],
-                [165., 216., 255.],
-                [56., 189., 248.],
-            ];
-            let phase = std::f32::consts::TAU * step as f32 / WAVE_STEPS as f32;
-            let pixels = image::RgbaImage::from_fn(560, 280, |i, j| {
-                let x = i as f32 / 279.5 - 1.;
-                let y = j as f32 / 279.;
-                let (value, alpha) = sky(x, y + wave(x, y, phase));
-                let alpha = alpha * if (i + j) % 2 == 0 { 1. } else { 0.82 };
-                let tone = smooth((value - 0.30) / 0.70) * 3.;
-                let k = (tone as usize).min(2);
-                let grain = ((i * 137 + j * 379 + i * j * 53) % 97) as f32 / 97. - 0.5;
-                let channel = |c: usize| {
-                    (palette[k][c]
-                        + (palette[k + 1][c] - palette[k][c]) * (tone - k as f32)
-                        + grain * 9.) as u8
-                };
-                image::Rgba([
-                    channel(2),
-                    channel(1),
-                    channel(0),
-                    (alpha * if dark { 219. } else { 126. }) as u8,
-                ])
-            });
-            std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(pixels)]))
-        })
-        .clone()
+type Sky = std::sync::Arc<gpui::RenderImage>;
+static SKIES: std::sync::Mutex<[Option<Sky>; WAVE_STEPS * 2]> = std::sync::Mutex::new([const { None }; WAVE_STEPS * 2]);
+
+/// Lets go of the sky once no page shows it.
+pub(crate) fn release_sky(cx: &mut gpui::App) {
+    let kept: Vec<Sky> = SKIES.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().filter_map(Option::take).collect();
+    for sky in kept {
+        cx.drop_image(sky, None);
+    }
+}
+
+fn horizon(dark: bool, step: usize) -> Sky {
+    let slot = dark as usize + 2 * step;
+    if let Some(sky) = &SKIES.lock().unwrap_or_else(|e| e.into_inner())[slot] {
+        return sky.clone();
+    }
+    let sky = draw_horizon(dark, step);
+    SKIES.lock().unwrap_or_else(|e| e.into_inner())[slot].get_or_insert(sky).clone()
+}
+
+fn draw_horizon(dark: bool, step: usize) -> Sky {
+    let palette = [
+        [30., 63., 216.],
+        [246., 248., 255.],
+        [165., 216., 255.],
+        [56., 189., 248.],
+    ];
+    let phase = std::f32::consts::TAU * step as f32 / WAVE_STEPS as f32;
+    let pixels = image::RgbaImage::from_fn(560, 280, |i, j| {
+        let x = i as f32 / 279.5 - 1.;
+        let y = j as f32 / 279.;
+        let (value, alpha) = sky(x, y + wave(x, y, phase));
+        let alpha = alpha * if (i + j) % 2 == 0 { 1. } else { 0.82 };
+        let tone = smooth((value - 0.30) / 0.70) * 3.;
+        let k = (tone as usize).min(2);
+        let grain = ((i * 137 + j * 379 + i * j * 53) % 97) as f32 / 97. - 0.5;
+        let channel = |c: usize| {
+            (palette[k][c]
+                + (palette[k + 1][c] - palette[k][c]) * (tone - k as f32)
+                + grain * 9.) as u8
+        };
+        image::Rgba([
+            channel(2),
+            channel(1),
+            channel(0),
+            (alpha * if dark { 219. } else { 126. }) as u8,
+        ])
+    });
+    std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(pixels)]))
 }
 
 impl VouyApp {
@@ -96,14 +110,12 @@ impl VouyApp {
         let swell = position.fract();
         let outgoing = (1. - swell) / (1. - swell * if dark {0.64} else {0.39});
         if self.pixel_active {
-            static WARM: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
-            WARM[dark as usize].call_once(|| {
-                cx.background_executor().spawn(async move {
-                    for offset in 2..WAVE_STEPS {
-                        horizon(dark, (step + offset) % WAVE_STEPS);
-                    }
-                }).detach();
-            });
+            // One step ahead, so the next one is ready when the sky reaches it.
+            let next = (step + 2) % WAVE_STEPS;
+            if self.sky_ahead != Some((dark, next)) {
+                self.sky_ahead = Some((dark, next));
+                cx.background_executor().spawn(async move { horizon(dark, next); }).detach();
+            }
         }
         let glyphs=b" =+xX0S8#@";
         let key=(cols,rows,tick,idle_tick * 2 + interactive as i32);

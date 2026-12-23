@@ -11,11 +11,9 @@ mod backdrop;
 mod wardrobe;
 mod attention;
 mod bundled_skills;
-mod companion;
 mod office_preview;
 mod pet;
 mod pet_window;
-mod pip;
 mod computer;
 mod copilot;
 mod crash;
@@ -35,6 +33,7 @@ mod cli_bridge;
 mod bg_task;
 mod assets;
 mod brand;
+mod commands;
 mod config;
 mod core_engine;
 mod crew;
@@ -55,9 +54,11 @@ mod media_viewer;
 mod lifeline;
 mod memory;
 mod multimodal;
+mod notices;
 mod oauth;
 mod preview;
 mod remote_server;
+mod review;
 mod session;
 mod sprite;
 mod studio;
@@ -68,27 +69,35 @@ mod toon_config;
 mod route;
 mod tray;
 mod tides;
+mod toolkit;
 mod integrations;
 mod ui;
 mod dictation;
+mod view_archive;
+mod view_profile;
+mod view_review;
 mod view_attention;
 mod view_chat;
 mod view_checkpoints;
+mod view_commands;
 mod view_crew;
 mod view_media;
 mod view_memory;
 mod view_extensions;
 mod view_glide;
+mod view_home;
 mod view_onboarding;
 mod view_pet;
 mod view_right;
 mod view_settings;
 mod view_sidebar;
+mod view_steps;
+mod view_subchat;
 mod view_tides;
 mod view_worktrees;
 mod worktrees;
 
-use gpui::{App, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, point, prelude::*, px, size};
+use gpui::{App, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions, point, prelude::*, px, size};
 use gpui_platform::application;
 
 actions!(vouy, [Quit, Hide, HideOthers, ShowAll, Minimize, Zoom, OpenHelp, OpenWebsite, NewThread, ToggleSidebar, ToggleRightPanel, OpenSettings, SearchThreads, OpenFolder, StopTask, FocusComposer, ShowShortcuts, GoBack, GoForward]);
@@ -97,6 +106,10 @@ fn main() {
     lifeline::obey();
     crash::install();
     let args = core_engine::normalize_args(std::env::args().collect());
+    // A clicked notification on Windows starts the program with its task.
+    if args.get(1).and_then(|a| notices::linked_task(a)).is_some_and(notices::hand_over) {
+        return;
+    }
     match args.get(1).map(String::as_str) {
         Some("telegram") => { if let Err(error)=integrations::telegram(){ eprintln!("{error}"); std::process::exit(1); } return; }
         Some("telegram-send") => {
@@ -272,7 +285,7 @@ fn main() {
         if cx.windows().is_empty() {
             open_main(cx);
         }
-        cx.activate(true);
+        if std::env::var("VOUY_HOOK").is_err() { cx.activate(true); }
     });
     app.run(|cx: &mut App| {
         assets::load_fonts(cx);
@@ -343,7 +356,7 @@ fn main() {
             }
         })
         .detach();
-        cx.activate(true);
+        if std::env::var("VOUY_HOOK").is_err() { cx.activate(true); }
     });
 }
 
@@ -377,13 +390,7 @@ fn open_main(cx: &mut App) {
             window_min_size: Some(size(px(820.), px(540.))),
             window_decorations: if cfg!(target_os = "linux") { Some(gpui::WindowDecorations::Client) } else { None },
             app_id: Some("uy.vo.app".into()),
-            window_background: if theme::blur() {
-                WindowBackgroundAppearance::Blurred
-            } else if cfg!(target_os = "linux") || cfg!(windows) {
-                WindowBackgroundAppearance::Transparent
-            } else {
-                WindowBackgroundAppearance::Opaque
-            },
+            window_background: theme::window_background(),
             ..Default::default()
         },
         |window, cx| {

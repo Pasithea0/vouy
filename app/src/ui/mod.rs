@@ -81,7 +81,6 @@ pub fn icon_button(id: impl Into<ElementId>, name: &str, size: f32, cx: &App, on
     div()
         .id(id)
         .group(group.clone())
-        .when(cfg!(windows), |d| d.occlude())
         .size(px(28.))
         .flex()
         .flex_none()
@@ -94,7 +93,20 @@ pub fn icon_button(id: impl Into<ElementId>, name: &str, size: f32, cx: &App, on
         .on_click(on_click)
 }
 
+/// An icon button in a title bar. Windows drags the window from anything the
+/// title bar's hitbox covers, so the button has to block it. Use this only in
+/// title bars: a button that blocks its row also ends the row's hover, and one
+/// shown on hover then disappears under the pointer.
+pub fn title_button(id: impl Into<ElementId>, name: &str, size: f32, cx: &App, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> gpui::Stateful<gpui::Div> {
+    icon_button(id, name, size, cx, on_click).when(cfg!(windows), |d| d.occlude())
+}
+
 pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, open: bool, cx: &App) -> gpui::Stateful<gpui::Div> {
+    icon_chip(id, None, label, open, cx)
+}
+
+/// A chip with a small picture in front, and its color when it is not the usual one.
+pub fn icon_chip(id: impl Into<ElementId>, picture: Option<(&str, Option<Hsla>)>, label: impl Into<SharedString>, open: bool, cx: &App) -> gpui::Stateful<gpui::Div> {
     let t = *Theme::get(cx);
     div()
         .id(id)
@@ -111,7 +123,8 @@ pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, open: bool
         .text_color(if open { t.text } else { t.muted })
         .when(open, |d| d.bg(t.hover))
         .hover(|s| s.bg(t.hover).text_color(t.text))
-        .child(label.into())
+        .children(picture.map(|(name, color)| icon(name, 15., color.unwrap_or(t.muted)).flex_none()))
+        .child(div().max_w(px(150.)).truncate().child(label.into()))
         .child(icon("chevron-down", 11., t.faint))
 }
 
@@ -180,6 +193,48 @@ pub fn menu_title(label: impl Into<SharedString>, cx: &App) -> AnyElement {
     div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(px(11.5)).text_color(t.faint).child(label.into()).into_any_element()
 }
 
+/// A small rounded label, with an icon in front if it has one.
+#[allow(dead_code)]
+pub fn pill(icon_name: Option<&str>, label: impl Into<SharedString>, cx: &App) -> gpui::Div {
+    let t = *Theme::get(cx);
+    div()
+        .h(px(22.))
+        .px(px(8.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(5.))
+        .rounded_full()
+        .bg(t.hover)
+        .text_size(px(12.))
+        .text_color(t.soft)
+        .children(icon_name.map(|n| icon(n, 13., t.muted)))
+        .child(label.into())
+}
+
+/// A row of a pop-up: icon, name, a small tag after it and a quiet detail at the right.
+#[allow(dead_code)]
+pub fn popover_row(id: impl Into<ElementId>, icon_name: &str, label: impl Into<SharedString>, badge: Option<SharedString>, trailing: Option<SharedString>, cx: &App) -> gpui::Stateful<gpui::Div> {
+    let t = *Theme::get(cx);
+    div()
+        .id(id)
+        .h(px(32.))
+        .px(px(9.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .rounded(px(10.))
+        .cursor_pointer()
+        .hover(|s| s.bg(t.hover))
+        .text_size(px(13.))
+        .text_color(t.text)
+        .child(icon(icon_name, 16., t.soft))
+        .child(div().min_w_0().truncate().child(label.into()))
+        .children(badge.map(|b| div().h(px(17.)).px(px(6.)).flex().flex_none().items_center().rounded_full().bg(t.info.opacity(0.14)).text_size(px(11.)).text_color(t.info).child(b)))
+        .child(div().flex_1())
+        .children(trailing.map(|s| div().flex_none().text_size(px(12.)).text_color(t.muted).child(s)))
+}
+
 pub fn spacer() -> impl IntoElement {
     div().flex_1()
 }
@@ -239,6 +294,7 @@ pub fn window_drag(d: gpui::Div) -> gpui::Div {
         })
 }
 
+#[allow(dead_code)]
 pub fn creative_status(
     actor: &str,
     live_tool: Option<(&str, &str)>,
@@ -319,4 +375,65 @@ pub fn creative_status(
         "is polishing the details...",
     ];
     format!("{who} {}", phrases[tick % phrases.len()])
+}
+
+#[cfg(test)]
+mod style_tests {
+    /// Every source file of the app, with its path from `src`.
+    fn sources() -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, root, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let name = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    out.push((name, std::fs::read_to_string(&p).unwrap()));
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut out = vec![];
+        walk(&root, &root, &mut out);
+        out
+    }
+
+    /// The rules in `docs/ui-style.md` that a machine can check.
+    #[test]
+    fn every_page_follows_the_style_rules() {
+        let mut broken = vec![];
+        for (file, text) in sources() {
+            if file == "ui/mod.rs" || file == "ui/effort_slider.rs" {
+                continue;
+            }
+            for (i, line) in text.lines().enumerate() {
+                let next = text.lines().nth(i + 1).unwrap_or_default();
+                let outline = (line.contains(".border_1()") || line.contains(".border_2()")) && !line.contains("transparent_black") && !next.contains("transparent_black") && !line.contains("when(marked");
+                if outline {
+                    broken.push(format!("{file}:{}: no outlines", i + 1));
+                }
+                if [".shadow(", ".shadow_sm(", ".shadow_md(", ".shadow_lg(", ".shadow_xl("].iter().any(|s| line.contains(s)) {
+                    broken.push(format!("{file}:{}: no shadows", i + 1));
+                }
+            }
+        }
+        assert!(broken.is_empty(), "{}", broken.join("\n"));
+    }
+
+    /// On Windows a button that blocks the mouse ends its row's hover, so one
+    /// shown on hover vanishes under the pointer.
+    #[test]
+    fn hover_buttons_stay_under_the_pointer() {
+        let ui = include_str!("mod.rs");
+        let start = ui.find("pub fn icon_button(").unwrap();
+        let body = &ui[start..start + ui[start..].find("\n}").unwrap()];
+        assert!(!body.contains("occlude"), "only title_button may block the mouse");
+        for (file, text) in sources().into_iter().filter(|(f, _)| f != "ui/mod.rs") {
+            for part in text.split("title_button(").skip(1) {
+                let end = part.find(";\n").unwrap_or(part.len()).min(400);
+                let head: String = part.chars().take(end).collect();
+                assert!(!head.contains(".invisible()"), "{file}: a title_button must always be visible");
+            }
+        }
+    }
 }

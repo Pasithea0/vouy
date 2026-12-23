@@ -548,7 +548,8 @@ fn parse_cursor(home: &Path) -> (Vec<DiscoveredSession>, Vec<String>) {
             let Ok(raw) = std::fs::read_to_string(&ws_file) else { continue };
             let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
             if let Some(folder) = v["folder"].as_str() {
-                let path = folder.strip_prefix("file://").unwrap_or(folder).replace("%20", " ");
+                // Windows folders look like file:///c%3A/Users/me/app.
+                let path = crate::markdown::local_file_path(folder).unwrap_or_else(|| folder.to_string());
                 if Path::new(&path).is_dir() {
                     projects.push(path);
                 }

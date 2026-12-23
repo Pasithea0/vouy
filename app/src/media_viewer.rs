@@ -224,9 +224,11 @@ pub fn show_in_folder(path: &Path) {
     let _ = std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn();
     #[cfg(windows)]
     {
-        let mut arg = std::ffi::OsString::from("/select,");
-        arg.push(path.as_os_str());
-        let _ = std::process::Command::new("explorer").arg(arg).spawn();
+        use std::os::windows::process::CommandExt;
+        // Explorer opens Documents instead when the quotes go around `/select,`
+        // too, or when the path has forward slashes.
+        let arg = format!("/select,\"{}\"", path.to_string_lossy().replace('/', "\\"));
+        let _ = std::process::Command::new("explorer").raw_arg(arg).spawn();
     }
 }
 

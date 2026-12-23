@@ -73,10 +73,6 @@ pub fn estimate_cost_with_cache(provider: &str, model: &str, input: u64, cache_r
     (uncached as f64 * ri + cache_read as f64 * (ri * 0.10) + output as f64 * ro) / 1_000_000.0
 }
 
-pub fn estimate_cost(provider: &str, model: &str, input: u64, output: u64) -> f64 {
-    estimate_cost_with_cache(provider, model, input, 0, output)
-}
-
 pub fn usd(cost: f64) -> String {
     if cost <= 0.000_001 {
         "$0".into()
@@ -221,11 +217,11 @@ mod tests {
 
     #[test]
     fn estimates_and_formats_cost() {
-        assert_eq!(estimate_cost("ollama", "qwen2.5-coder:32b", 100_000, 10_000), 0.0);
-        assert_eq!(estimate_cost("ollama-local", "qwen2.5-coder:32b", 100_000, 10_000), 0.0);
+        assert_eq!(estimate_cost_with_cache("ollama", "qwen2.5-coder:32b", 100_000, 0, 10_000), 0.0);
+        assert_eq!(estimate_cost_with_cache("ollama-local", "qwen2.5-coder:32b", 100_000, 0, 10_000), 0.0);
         assert_eq!(usd(0.0), "$0");
         assert_eq!(usd(0.002), "<$0.01");
-        let c = estimate_cost("anthropic", "claude-sonnet-4", 1_000_000, 100_000);
+        let c = estimate_cost_with_cache("anthropic", "claude-sonnet-4", 1_000_000, 0, 100_000);
         assert!((c - 4.5).abs() < 1e-6);
         assert_eq!(usd(c), "$4.50");
     }
@@ -269,6 +265,6 @@ mod tests {
 
         // Backward compatibility when cache_read == 0.
         let full = estimate_cost_with_cache("anthropic", "claude-sonnet-4", 1_000_000, 0, 100_000);
-        assert!((full - estimate_cost("anthropic", "claude-sonnet-4", 1_000_000, 100_000)).abs() < 1e-9);
+        assert!((full - estimate_cost_with_cache("anthropic", "claude-sonnet-4", 1_000_000, 0, 100_000)).abs() < 1e-9);
     }
 }

@@ -224,13 +224,23 @@ pub fn persist_title(id: &str, workspace: &str, title: &str, updated: u64, turns
 }
 
 pub fn load() -> Vec<Project> {
-    let Some(home) = dirs::home_dir() else { return vec![] };
-    let text = match std::fs::read_to_string(home.join(".vouy/sessions/v2/index.jsonl")) {
-        Ok(t) if !t.trim().is_empty() => t,
-        _ => return cached(),
-    };
+    let Some(text) = index_text() else { return cached() };
+    let (rows, has_deletions) = parse_index(&text);
+    if rows.is_empty() && !has_deletions { return cached(); }
+    let all: Vec<Thread> = rows.into_values().collect();
+    let _ = crate::db::replace_threads(
+        all.iter()
+            .filter(|t| t.parent_id.is_none())
+            .map(|t| crate::db::ThreadRow { id: t.id.clone(), cwd: t.workspace.clone(), title: t.title.clone(), updated: t.updated })
+            .collect(),
+    );
+    build(all)
+}
+
+/// The chats of an index file, and whether it deletes any.
+fn parse_index(text: &str) -> (HashMap<String, Thread>, bool) {
     let mut rows: HashMap<String, Thread> = HashMap::new();
-    let mut has_deletions = false;
+    let mut gone: HashSet<String> = HashSet::new();
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
         let id = v["id"].as_str().unwrap_or_default().to_string();
@@ -238,10 +248,13 @@ pub fn load() -> Vec<Project> {
             continue;
         }
         if v["op"].as_str() == Some("del") {
-            has_deletions = true;
             rows.remove(&id);
+            gone.insert(id);
             continue;
         }
+        // An engine that was still writing can note a chat after it was
+        // deleted. Only an import brings a deleted id back on purpose.
+        if gone.contains(&id) && !id.starts_with("imp-") { continue; }
         if v["op"] == "opened" { continue; }
         let parent_id = v["parent_id"]
             .as_str()
@@ -259,7 +272,7 @@ pub fn load() -> Vec<Project> {
         let agent_name = v["agent_name"]
             .as_str()
             .or_else(|| v["agent"].as_str())
-            .or_else(|| v["role"].as_str().filter(|r| *r != "root" && *r != "subagent"))
+            .or_else(|| v["role"].as_str().filter(|r| !matches!(*r, "root" | "child" | "subagent")))
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         rows.insert(
@@ -275,15 +288,30 @@ pub fn load() -> Vec<Project> {
             },
         );
     }
-    if rows.is_empty() && !has_deletions { return cached(); }
-    let all: Vec<Thread> = rows.into_values().collect();
-    let _ = crate::db::replace_threads(
-        all.iter()
-            .filter(|t| t.parent_id.is_none())
-            .map(|t| crate::db::ThreadRow { id: t.id.clone(), cwd: t.workspace.clone(), title: t.title.clone(), updated: t.updated })
-            .collect(),
-    );
-    build(all)
+    (rows, !gone.is_empty())
+}
+
+fn index_text() -> Option<String> {
+    std::fs::read_to_string(dirs::home_dir()?.join(".vouy/sessions/v2/index.jsonl")).ok().filter(|t| !t.trim().is_empty())
+}
+
+/// Archived chats by project, also of projects that were taken off the sidebar.
+pub fn load_archived(ids: &HashSet<String>) -> Vec<Project> {
+    if ids.is_empty() { return vec![]; }
+    let all: Vec<Thread> = match index_text() {
+        Some(text) => parse_index(&text).0.into_values().collect(),
+        None => crate::db::cached_threads().into_iter().map(|r| Thread { id: r.id, title: r.title, workspace: r.cwd, updated: r.updated, ..Default::default() }).collect(),
+    };
+    keep_archived(group(all, &HashSet::new()), ids)
+}
+
+fn keep_archived(mut projects: Vec<Project>, ids: &HashSet<String>) -> Vec<Project> {
+    for p in &mut projects {
+        p.threads.retain(|t| ids.contains(&t.id));
+    }
+    projects.retain(|p| !p.threads.is_empty());
+    projects.sort_by_key(|p| std::cmp::Reverse(p.threads[0].updated));
+    projects
 }
 
 fn is_internal_thread(workspace: &str, title: &str) -> bool {
@@ -307,7 +335,7 @@ fn timestamp_ms(raw: u64) -> u64 {
 pub fn visible_prompt(raw: &str) -> &str {
     let mut text = raw.trim();
     loop {
-        let Some(tag) = ["environment_context", "environmentcontext", "pasted_content", "pastedcontent", "ide_opened_file", "system-reminder", "user_instructions"]
+        let Some(tag) = ["environment_context", "environmentcontext", "pasted_content", "pastedcontent", "ide_opened_file", "vouy-command", "system-reminder", "user_instructions"]
             .into_iter().find(|tag| text.strip_prefix('<').and_then(|s| s.strip_prefix(tag)).is_some_and(|tail| tail.starts_with(['>', ' ', '\n']))) else { break };
         let Some((_, rest)) = text.split_once(&format!("</{tag}>")) else { return "" };
         text = rest.trim();
@@ -354,7 +382,131 @@ fn recovered_title(id: &str, updated: u64) -> String {
     name
 }
 
+/// The role a subagent was started with. Only its own log names it.
+fn recovered_role(id: &str) -> Option<String> {
+    use std::io::BufRead;
+    use std::sync::{LazyLock, Mutex};
+    static CACHE: LazyLock<Mutex<HashMap<String, Option<String>>>> = LazyLock::new(Default::default);
+    if let Some(role) = CACHE.lock().ok().and_then(|c| c.get(id).cloned()) {
+        return role;
+    }
+    if !safe_id(id) {
+        return None;
+    }
+    let file = std::fs::File::open(crate::config::dir().join("sessions/v2").join(id).join("log.jsonl")).ok()?;
+    let role = std::io::BufReader::new(file.take(96 * 1024)).lines().take(8).map_while(Result::ok).find_map(|line| {
+        let v: serde_json::Value = serde_json::from_str(&line).ok()?;
+        (v["key"] == "prefs").then(|| role_in(v["value"]["instructions"].as_str().unwrap_or_default())).flatten()
+    });
+    if let Ok(mut c) = CACHE.lock() {
+        c.insert(id.to_string(), role.clone());
+    }
+    role
+}
+
+fn safe_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+/// "You are the css-audit subagent. ..." is about "css-audit".
+fn role_in(text: &str) -> Option<String> {
+    let line = text.trim_start().lines().next()?;
+    let head = line.get(..8).filter(|h| h.eq_ignore_ascii_case("you are ")).map(|_| &line[8..])?;
+    let head = ["the ", "a ", "an "].iter().find_map(|a| head.get(..a.len()).filter(|h| h.eq_ignore_ascii_case(a)).map(|_| &head[a.len()..])).unwrap_or(head);
+    let words: Vec<&str> = head.split_whitespace().take(5).collect();
+    let at = words.iter().position(|w| matches!(w.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase().as_str(), "subagent" | "agent"))?;
+    (1..=3).contains(&at).then(|| words[..at].join(" ").trim_matches(['"', '\'', '`']).to_string()).filter(|n| !n.is_empty())
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) if !s.split(' ').next().unwrap_or_default().contains(['.', '/', '(']) => f.to_uppercase().collect::<String>() + c.as_str(),
+        _ => s.to_string(),
+    }
+}
+
+/// A prompt such as "Implement ONLY posts.ts and export ..." as a short name.
+pub fn short_name(raw: &str) -> String {
+    if let Some(role) = role_in(raw) {
+        return capital(&role.replace(['-', '_'], " "));
+    }
+    let mut text = raw.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().trim_start_matches(['#', '-', '*', '>', ' ']);
+    const LEAD: [&str; 16] = ["child ·", "child:", "subagent:", "task:", "goal:", "title:", "please ", "your only task is to ", "your task is to ", "your job is to ", "your only job is to ", "you must ", "you should ", "i want you to ", "can you ", "now "];
+    while let Some(l) = LEAD.iter().find(|l| text.get(..l.len()).is_some_and(|h| h.eq_ignore_ascii_case(l))) {
+        text = text[l.len()..].trim_start();
+    }
+    for stop in [". ", "; ", ": ", ", ", " (", " - ", "..."] {
+        if let Some((head, _)) = text.split_once(stop) && head.split_whitespace().count() >= 2 {
+            text = head;
+        }
+    }
+    let mut words: Vec<String> = vec![];
+    let mut len = 0;
+    for w in text.split_whitespace() {
+        let w = w.trim_matches(['`', '"', '\'', '*', ',']).trim_end_matches(['.', '!', '?', ':', '…']);
+        if w.is_empty() || matches!(w, "ONLY" | "EXACTLY" | "JUST" | "STRICTLY" | "MUST") || matches!(w.to_ascii_lowercase().as_str(), "the" | "a" | "an" | "only") {
+            continue;
+        }
+        // "and" starts the next step, which is more than a name needs.
+        if words.len() >= 2 && matches!(w, "and" | "then" | "so" | "that" | "which" | "AND") {
+            break;
+        }
+        let w = if w.contains('/') && !w.contains("://") { w.trim_end_matches('/').rsplit('/').next().unwrap_or(w) } else { w };
+        len += w.chars().count() + 1;
+        if words.len() >= 6 || len > 36 && !words.is_empty() {
+            break;
+        }
+        words.push(w.chars().take(36).collect());
+    }
+    while words.len() > 1 && words.last().is_some_and(|w| matches!(w.to_ascii_lowercase().as_str(), "to" | "in" | "of" | "for" | "with" | "or" | "from" | "on" | "by" | "at" | "into" | "and" | "is" | "as")) {
+        words.pop();
+    }
+    if words.is_empty() { crate::i18n::tr("Subagent") } else { capital(&words.join(" ")) }
+}
+
+/// One short name for each subagent of a chat. Two never read the same.
+pub fn child_names(children: &[Thread]) -> Vec<String> {
+    let role = |t: &Thread| t.agent_name.as_deref().map(str::trim).filter(|n| !n.is_empty() && !["child", "root", "subagent", "agent", "general", "default"].iter().any(|g| n.eq_ignore_ascii_case(g))).map(short_name);
+    let roles: Vec<Option<String>> = children.iter().map(role).collect();
+    let mut used: HashMap<String, usize> = HashMap::new();
+    children
+        .iter()
+        .zip(&roles)
+        .map(|(t, r)| {
+            let name = match r {
+                Some(r) if roles.iter().flatten().filter(|o| *o == r).count() == 1 || placeholder(&t.title) => r.clone(),
+                _ => short_name(&t.title),
+            };
+            let n = used.entry(name.clone()).or_default();
+            *n += 1;
+            if *n == 1 { name } else { format!("{name} {n}") }
+        })
+        .collect()
+}
+
 fn build(threads: Vec<Thread>) -> Vec<Project> {
+    let hide: HashSet<String> = hidden().into_iter().map(|h| norm_path(&h)).collect();
+    let mut projects = group(threads, &hide);
+    let mut seen_keys: HashSet<String> = projects.iter().map(|p| norm_path(&p.path)).collect();
+    for path in known() {
+        let key = norm_path(&path);
+        if !key.is_empty() && !hide.contains(&key) && !seen_keys.contains(&key) && Path::new(&path).is_dir() {
+            seen_keys.insert(key);
+            let name = display_name(&path);
+            projects.push(Project { path, name, threads: vec![] });
+        }
+    }
+    projects.sort_by(|a, b| {
+        let pa = crate::db::project_pinned(&a.path);
+        let pb = crate::db::project_pinned(&b.path);
+        pb.cmp(&pa).then(b.threads.first().map(|t| t.updated).cmp(&a.threads.first().map(|t| t.updated)))
+    });
+    projects
+}
+
+/// Puts subagents under their chat and chats under their project.
+fn group(threads: Vec<Thread>, hide: &HashSet<String>) -> Vec<Project> {
     let mut roots: Vec<Thread> = Vec::new();
     let mut children_by_parent: HashMap<String, Vec<Thread>> = HashMap::new();
     for mut t in threads {
@@ -362,6 +514,9 @@ fn build(threads: Vec<Thread>) -> Vec<Project> {
         t.title = visible_prompt(&t.title).to_owned();
         if placeholder(&t.title) || t.title == crate::i18n::tr("New task") {
             t.title = recovered_title(&t.id, t.updated);
+        }
+        if t.parent_id.is_some() && t.agent_name.is_none() {
+            t.agent_name = recovered_role(&t.id);
         }
         if let Some(pid) = t.parent_id.clone().filter(|p| !p.is_empty()) {
             children_by_parent.entry(pid).or_default().push(t);
@@ -384,46 +539,37 @@ fn build(threads: Vec<Thread>) -> Vec<Project> {
         }
         entry.1.push(t);
     }
-    let hide: HashSet<String> = hidden().into_iter().map(|h| norm_path(&h)).collect();
-    let mut seen_keys: HashSet<String> = HashSet::new();
-    let mut projects: Vec<Project> = by
-        .into_iter()
+    by.into_iter()
         .filter(|(key, _)| !hide.contains(key))
-        .map(|(key, (path, mut threads))| {
-            seen_keys.insert(key);
+        .map(|(_, (path, mut threads))| {
             threads.sort_by(|a, b| b.updated.cmp(&a.updated));
             let name = display_name(&path);
             Project { path, name, threads }
         })
-        .collect();
-    for path in known() {
-        let key = norm_path(&path);
-        if !key.is_empty() && !hide.contains(&key) && !seen_keys.contains(&key) && Path::new(&path).is_dir() {
-            seen_keys.insert(key);
-            let name = display_name(&path);
-            projects.push(Project { path, name, threads: vec![] });
-        }
-    }
-    projects.sort_by(|a, b| {
-        let pa = crate::db::project_pinned(&a.path);
-        let pb = crate::db::project_pinned(&b.path);
-        pb.cmp(&pa).then(b.threads.first().map(|t| t.updated).cmp(&a.threads.first().map(|t| t.updated)))
-    });
-    projects
+        .collect()
 }
 
 pub fn archived() -> std::collections::HashSet<String> {
     crate::db::pref("archived_threads").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
 }
 
-pub fn set_archived(id: &str, archive: bool) {
-    let mut set = archived();
-    if archive {
-        set.insert(id.to_string());
-    } else {
-        set.remove(id);
+/// `set` with these chats archived or brought back.
+pub fn with_archived(set: &HashSet<String>, ids: &[String], archive: bool) -> HashSet<String> {
+    let mut set = set.clone();
+    for id in ids {
+        if archive {
+            set.insert(id.clone());
+        } else {
+            set.remove(id);
+        }
     }
-    let _ = crate::db::set_pref("archived_threads", serde_json::json!(set));
+    set
+}
+
+pub fn set_archived(ids: &[String], archive: bool) -> Result<HashSet<String>, String> {
+    let set = with_archived(&archived(), ids, archive);
+    crate::db::set_pref("archived_threads", serde_json::json!(set))?;
+    Ok(set)
 }
 
 pub fn search_content(query: &str) -> std::collections::HashSet<String> {
@@ -485,22 +631,32 @@ pub fn set_hidden(path: &str, hide: bool) {
     let _ = crate::db::set_pref("hidden_projects", serde_json::json!(list));
 }
 
-pub fn delete_thread_row(id: &str) {
-    let remaining: Vec<crate::db::ThreadRow> = crate::db::cached_threads().into_iter().filter(|r| r.id != id).collect();
-    let _ = crate::db::replace_threads(remaining);
+/// Deletes chats for good: the index first, so a failure leaves them whole.
+pub fn delete(ids: &[String]) -> Result<(), String> {
+    let root = dirs::home_dir().ok_or("no home folder")?.join(".vouy/sessions/v2");
+    erase(&root, ids)?;
+    let gone: HashSet<&String> = ids.iter().collect();
+    crate::db::replace_threads(crate::db::cached_threads().into_iter().filter(|r| !gone.contains(&r.id)).collect())?;
+    set_archived(ids, false).map(|_| ())
 }
 
-pub fn delete(id: &str) -> Result<(), String> {
-    let root = dirs::home_dir().ok_or("no home folder")?.join(".vouy/sessions/v2");
-    let line = serde_json::json!({"op": "del", "id": id, "ts": now_ms()}).to_string();
-    let formatted = crate::import::format_v2_event(&line[..line.len() - 1]);
-    append_v2_index_line(&root.join("index.jsonl"), &formatted)?;
-    delete_thread_row(id);
-    set_archived(id, false);
-    if !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
-        let session_dir = root.join(id);
-        if session_dir.is_dir() {
-            let _ = std::fs::remove_dir_all(&session_dir);
+fn erase(root: &Path, ids: &[String]) -> Result<(), String> {
+    let lines: String = ids
+        .iter()
+        .filter(|id| safe_id(id))
+        .map(|id| {
+            let line = serde_json::json!({"op": "del", "id": id, "ts": now_ms()}).to_string();
+            crate::import::format_v2_event(&line[..line.len() - 1])
+        })
+        .collect();
+    if lines.is_empty() {
+        return Ok(());
+    }
+    append_v2_index_line(&root.join("index.jsonl"), &lines)?;
+    for id in ids.iter().filter(|id| safe_id(id)) {
+        let dir = root.join(id);
+        if dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
     Ok(())
@@ -622,5 +778,71 @@ mod tests {
         assert_eq!(proj.threads[0].children.len(), 2);
         assert_eq!(proj.threads[0].children[0].id, "sub-2");
         assert_eq!(proj.threads[0].children[1].id, "sub-1");
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn put(id: &str, parent: Option<&str>) -> String {
+        serde_json::json!({"op": "put", "id": id, "role": if parent.is_some() { "child" } else { "root" }, "parent": parent, "title": format!("Chat {id}"), "workspace": "/tmp/arch", "updated": 2_000_000_000_000u64}).to_string() + "\n"
+    }
+
+    #[test]
+    fn archived_chats_are_listed_restored_and_deleted_for_good() {
+        let root = std::env::temp_dir().join(format!("vouy-archive-test-{}-{}", std::process::id(), now_ms()));
+        for id in ["one", "two", "kid"] {
+            std::fs::create_dir_all(root.join(id)).unwrap();
+        }
+        let idx = root.join("index.jsonl");
+        std::fs::write(&idx, put("one", None) + &put("two", None) + &put("kid", Some("one"))).unwrap();
+        let shown = |set: &HashSet<String>| -> Vec<String> {
+            let (rows, _) = parse_index(&std::fs::read_to_string(&idx).unwrap());
+            let mut out: Vec<String> = keep_archived(group(rows.into_values().collect(), &HashSet::new()), set).into_iter().flat_map(|p| p.threads).map(|t| t.id).collect();
+            out.sort();
+            out
+        };
+        let set = with_archived(&HashSet::new(), &ids(&["one", "two"]), true);
+        assert_eq!(shown(&set), ["one", "two"]);
+        let back = with_archived(&set, &ids(&["two"]), false);
+        assert_eq!(shown(&back), ["one"]);
+        assert!(root.join("two").is_dir());
+
+        erase(&root, &ids(&["one", "kid"])).unwrap();
+        assert_eq!(shown(&set), ["two"]);
+        assert!(!root.join("one").exists() && !root.join("kid").exists() && root.join("two").is_dir());
+        // An engine that was still running writes the chat once more.
+        std::fs::write(&idx, std::fs::read_to_string(&idx).unwrap() + &put("one", None)).unwrap();
+        assert_eq!(shown(&set), ["two"]);
+        // A name that is not an id never reaches the disk.
+        erase(&root, &ids(&["../two", ""])).unwrap();
+        assert!(root.join("two").is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prompts_become_short_names() {
+        for (raw, name) in [
+            ("Implement ONLY posts.ts and export getPosts()", "Implement posts.ts"),
+            ("child · Implement ONLY audio.ts, nothing else", "Implement audio.ts"),
+            ("You are the reader subagent. Your only task is to read src/cart.ts", "Reader"),
+            ("You are the css-audit agent.", "Css audit"),
+            ("Your task is to check src/view/cart.ts for bugs. Do not edit.", "Check cart.ts for bugs"),
+            ("Edit ONLY game.ts and add a score", "Edit game.ts"),
+            ("Audit CSS tokens", "Audit CSS tokens"),
+            ("posts.ts", "posts.ts"),
+            ("", "Subagent"),
+        ] {
+            assert_eq!(short_name(raw), name, "{raw}");
+        }
+        assert!(short_name(&"word ".repeat(80)).chars().count() <= 36);
+        assert!(short_name("日本語のとても長いタイトルをここに書いてみるとどうなるのか確かめるためのテキストです").chars().count() <= 36);
+    }
+
+    #[test]
+    fn subagents_of_one_chat_have_their_own_names() {
+        let kid = |agent: &str, title: &str| Thread { title: title.into(), agent_name: Some(agent.into()), ..Default::default() };
+        let names = child_names(&[kid("explorer", "Find the parser"), kid("explorer", "Find the tests"), kid("reviewer", "Check it all"), kid("child", "Edit ONLY a.ts"), kid("child", "Edit ONLY a.ts")]);
+        assert_eq!(names, ["Find parser", "Find tests", "Reviewer", "Edit a.ts", "Edit a.ts 2"]);
     }
 }

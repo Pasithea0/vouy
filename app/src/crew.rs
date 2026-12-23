@@ -5,6 +5,8 @@
 //! command writes it too), so it is only ever patched in place. The six built-in
 //! characters and the line-up live in `~/.vouy/crew/relay.json`.
 
+pub mod clock;
+pub mod faces;
 pub mod relay;
 pub mod talk;
 
@@ -17,6 +19,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+
+/// How many characters a teammate can be; `avatar_idx` is saved, so this stays.
+const AVATARS: usize = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BotProfile {
@@ -128,7 +133,7 @@ fn bot_to_value(b: &BotProfile) -> Value {
         "instance_id": b.instance_id,
         "pinned": b.pinned,
         "accent_hex": b.accent_hex,
-        "avatar_idx": b.avatar_idx % crate::pip::NAMES.len(),
+        "avatar_idx": b.avatar_idx % AVATARS,
         "model": b.model,
         "status": b.status,
         "mood": b.mood,
@@ -176,7 +181,7 @@ fn bot_from_value(v: &Value) -> Option<BotProfile> {
         instance_id,
         pinned: v["pinned"].as_bool().unwrap_or(false),
         accent_hex: v["accent_hex"].as_u64().unwrap_or(0x3B82F6) as u32,
-        avatar_idx: (v["avatar_idx"].as_u64().unwrap_or(0) as usize) % crate::pip::NAMES.len(),
+        avatar_idx: (v["avatar_idx"].as_u64().unwrap_or(0) as usize) % AVATARS,
         model,
         status,
         mood: v["mood"].as_str().filter(|s| !s.is_empty()).unwrap_or("idle").to_string(),
@@ -305,10 +310,30 @@ pub fn add_bot(bot: &BotProfile) -> Result<Vec<BotProfile>, String> {
     edit_crew_at(&crew_file(), |list| list.push(bot_to_value(bot)))
 }
 
+/// Takes a teammate out of the crew. A ready one is only put away, so it can come
+/// back as it was. What either of them wrote stays in the chat, under its name.
+pub fn remove_mate(bot: &BotProfile) -> Result<(), String> {
+    match relay::Kind::from_id(&bot.id) {
+        Some(kind) => relay::Settings::edit(|s| s.hide(kind, true)),
+        None => {
+            relay::Settings::edit(|s| s.set(&bot.id, "name", &bot.name))?;
+            delete_bot(&bot.id).map(|_| ())
+        }
+    }
+}
+
+pub fn bring_back(kind: relay::Kind) -> Result<(), String> {
+    relay::Settings::edit(|s| s.hide(kind, false))
+}
+
 /// Takes a teammate off the list. Its old conversation stays on disk.
-pub fn delete_bot(id: &str) -> Result<Vec<BotProfile>, String> {
+fn delete_bot(id: &str) -> Result<Vec<BotProfile>, String> {
     let _guard = file_lock().lock().unwrap_or_else(|e| e.into_inner());
-    edit_crew_at(&crew_file(), |list| list.retain(|b| b["id"].as_str().map(str::trim) != Some(id)))
+    delete_bot_at(&crew_file(), id)
+}
+
+fn delete_bot_at(path: &Path, id: &str) -> Result<Vec<BotProfile>, String> {
+    edit_crew_at(path, |list| list.retain(|b| b["id"].as_str().map(str::trim) != Some(id)))
 }
 
 /// Everyone who can run a leg: the six characters, then the teammates a person made.
@@ -317,7 +342,7 @@ pub fn cast() -> Vec<BotProfile> {
 }
 
 fn cast_from(settings: &relay::Settings, own: Vec<BotProfile>) -> Vec<BotProfile> {
-    let mut all: Vec<BotProfile> = relay::Kind::ALL.iter().map(|k| settings.character(*k)).collect();
+    let mut all: Vec<BotProfile> = relay::Kind::ALL.iter().filter(|k| !settings.hidden().contains(k)).map(|k| settings.character(*k)).collect();
     all.extend(own.into_iter().filter(|b| !untouched_starter(b)));
     all
 }
@@ -418,7 +443,7 @@ pub fn new_message(from_bot: Option<String>, forwarded_to: Option<String>, text:
 
 fn resolve_bot_cwd(bot: &BotProfile, default_cwd: &str) -> Result<PathBuf, String> {
     if let Some(ws) = bot.workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let expanded = if let Some(rest) = ws.strip_prefix("~/") {
+        let expanded = if let Some(rest) = ws.strip_prefix("~/").or_else(|| ws.strip_prefix("~\\").filter(|_| cfg!(windows))) {
             dirs::home_dir().unwrap_or_default().join(rest)
         } else {
             PathBuf::from(ws)
@@ -594,7 +619,7 @@ fn run_problem(code: &str, stderr: &str, read_only: bool) -> String {
     if read_only {
         crate::tf!("This teammate may only read, and tried: {action}. It was blocked, so nothing changed.", action = action)
     } else {
-        crate::tf!("Your permission mode wants your approval for: {action}. A relay can't stop to ask, so do that step in a task or change the mode.", action = action)
+        crate::tf!("Your permission mode wants your approval for: {action}. A team task can't stop to ask, so do that step in a chat or change the mode.", action = action)
     }
 }
 

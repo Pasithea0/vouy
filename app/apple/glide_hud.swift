@@ -90,20 +90,7 @@ private final class GlideAnnotationCanvas: NSView {
             NSColor.systemBlue.withAlphaComponent(0.14).setFill()
             NSColor.systemBlue.withAlphaComponent(0.92).setStroke()
 
-            if item.kind == "pointer" {
-                let arrow = NSBezierPath()
-                arrow.move(to: NSPoint(x: rx, y: ry))
-                for (dx,dy) in [(4,23),(9,17),(15,26),(19,23),(13,14),(22,13)] {
-                    arrow.line(to: NSPoint(x:rx+CGFloat(dx), y:ry-CGFloat(dy)))
-                }
-                arrow.close()
-                arrow.lineJoinStyle = .round
-                arrow.lineWidth = 2
-                NSColor.systemBlue.setFill()
-                NSColor.white.setStroke()
-                arrow.fill()
-                arrow.stroke()
-            } else if item.kind == "circle" {
+            if item.kind == "circle" {
                 let p = NSBezierPath(ovalIn: rect)
                 p.lineWidth = 3.0
                 p.fill()
@@ -131,6 +118,118 @@ private final class GlideAnnotationCanvas: NSView {
     }
 }
 
+/// Vouy's own pointer: a blue arrow with a soft white edge, and a small round
+/// badge that grows into a label with what it is doing. Its origin is the tip.
+private final class VouyPointer: CALayer {
+    private static let blue = NSColor(srgbRed: 0.18, green: 0.48, blue: 1, alpha: 1).cgColor
+    private static let pale = NSColor(srgbRed: 0.82, green: 0.91, blue: 1, alpha: 1).cgColor
+    private let arrow = CAShapeLayer()
+    private let tag = CALayer()
+    private let badge = CATextLayer()
+    private let badgeBack = CALayer()
+    private let words = CATextLayer()
+    private let still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    private(set) var text = ""
+
+    init(scale: CGFloat) {
+        super.init()
+        let quiet: [String: CAAction] = ["position": NSNull(), "bounds": NSNull(), "contents": NSNull(), "hidden": NSNull(), "opacity": NSNull(), "sublayers": NSNull()]
+        for l in [self, arrow, tag, badge, badgeBack, words] { l.actions = quiet }
+        let p = CGMutablePath()
+        p.move(to: CGPoint(x: 1, y: -1))
+        p.addLine(to: CGPoint(x: 7.2, y: -20.5))
+        p.addQuadCurve(to: CGPoint(x: 9.6, y: -20.6), control: CGPoint(x: 8.3, y: -23))
+        p.addLine(to: CGPoint(x: 12.6, y: -13.4))
+        p.addLine(to: CGPoint(x: 19.9, y: -10.2))
+        p.addQuadCurve(to: CGPoint(x: 19.8, y: -7.8), control: CGPoint(x: 22.2, y: -8.9))
+        p.closeSubpath()
+        arrow.path = p
+        arrow.fillColor = Self.blue
+        arrow.strokeColor = NSColor.white.cgColor
+        arrow.lineWidth = 2.6
+        arrow.lineJoin = .round
+        arrow.contentsScale = scale
+        tag.backgroundColor = Self.blue
+        tag.cornerRadius = 12
+        badgeBack.backgroundColor = Self.pale
+        badgeBack.cornerRadius = 9
+        badgeBack.frame = CGRect(x: 3, y: 3, width: 18, height: 18)
+        badge.string = "V"
+        badge.font = NSFont.systemFont(ofSize: 11, weight: .bold)
+        badge.fontSize = 11
+        badge.foregroundColor = Self.blue
+        badge.alignmentMode = .center
+        badge.frame = CGRect(x: 3, y: 4.5, width: 18, height: 14)
+        words.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        words.fontSize = 12
+        words.foregroundColor = NSColor.white.cgColor
+        words.truncationMode = .end
+        badge.contentsScale = scale
+        words.contentsScale = scale
+        tag.addSublayer(badgeBack)
+        tag.addSublayer(badge)
+        tag.addSublayer(words)
+        addSublayer(tag)
+        addSublayer(arrow)
+    }
+
+    override init(layer: Any) { super.init(layer: layer) }
+    required init?(coder: NSCoder) { nil }
+
+    /// Puts the label on the side where there is room.
+    func say(_ next: String, at tip: CGPoint, in area: CGSize) {
+        text = next
+        var width: CGFloat = 24
+        if !next.isEmpty {
+            let size = (next as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold)])
+            let w = min(240, ceil(size.width) + 2)
+            words.string = next
+            words.frame = CGRect(x: 26, y: 4.5, width: w, height: 15)
+            width = 26 + w + 9
+        }
+        words.isHidden = next.isEmpty
+        let x: CGFloat = tip.x + 18 + width > area.width ? -width - 4 : 17
+        let y: CGFloat = tip.y - 42 < 0 ? 8 : -42
+        tag.frame = CGRect(x: x, y: y, width: width, height: 24)
+    }
+
+    /// Glides there. Returns how long that takes.
+    @discardableResult func go(to tip: CGPoint, jump: Bool) -> TimeInterval {
+        let from = presentation()?.position ?? position
+        position = tip
+        let far = hypot(from.x - tip.x, from.y - tip.y)
+        guard !jump, !still, far > 24 else { return 0 }
+        let move = CABasicAnimation(keyPath: "position")
+        move.fromValue = from
+        move.toValue = tip
+        move.duration = 0.26
+        move.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+        add(move, forKey: "go")
+        return move.duration
+    }
+
+    func ripple(after delay: TimeInterval) {
+        guard !still else { return }
+        let ring = CAShapeLayer()
+        ring.path = CGPath(ellipseIn: CGRect(x: -18, y: -18, width: 36, height: 36), transform: nil)
+        ring.fillColor = Self.blue
+        ring.opacity = 0
+        insertSublayer(ring, at: 0)
+        let grow = CABasicAnimation(keyPath: "transform.scale")
+        grow.fromValue = 0.35
+        grow.toValue = 1
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.4
+        fade.toValue = 0
+        let both = CAAnimationGroup()
+        both.animations = [grow, fade]
+        both.duration = 0.28
+        both.beginTime = CACurrentMediaTime() + delay
+        ring.add(both, forKey: "ripple")
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.4) { ring.removeFromSuperlayer() }
+    }
+}
+
 private final class GlideAnnotationOverlay {
     static let shared = GlideAnnotationOverlay()
     private var window: NSWindow?
@@ -144,6 +243,7 @@ private final class GlideAnnotationOverlay {
         w.isOpaque = false
         w.backgroundColor = .clear
         w.ignoresMouseEvents = true
+        w.sharingType = .none
         w.level = .screenSaver
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         let c = GlideAnnotationCanvas(frame: NSRect(origin: .zero, size: screen.frame.size))
@@ -152,54 +252,88 @@ private final class GlideAnnotationOverlay {
         canvas = c
     }
 
-    func add(kind: String, x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat, text: String) {
+    private var pointer: VouyPointer?
+
+    /// Shows the window over the whole main screen. Main thread only.
+    private func raise() -> GlideAnnotationCanvas? {
+        ensureWindow()
+        guard let win = window, let c = canvas else { return nil }
+        if let screen = NSScreen.screens.first {
+            win.setFrame(screen.frame, display: false)
+            c.frame = NSRect(origin: .zero, size: screen.frame.size)
+        }
+        if !win.isVisible { c.illuminate() }
+        GlideHUDController.shared.showActivity()
+        win.orderFrontRegardless()
+        clearTimer?.invalidate()
+        clearTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: false) { [weak self] _ in self?.lower() }
+        return c
+    }
+
+    private func lower() {
+        clearTimer?.invalidate()
+        canvas?.items.removeAll()
+        canvas?.needsDisplay = true
+        canvas?.layer?.sublayers?.filter { $0.name == "edge" }.forEach { $0.removeFromSuperlayer() }
+        pointer?.removeFromSuperlayer()
+        pointer = nil
+        window?.orderOut(nil)
+        GlideHUDController.shared.endActivity()
+    }
+
+    /// Moves Vouy's pointer. Without a place it stays, or starts at the mouse.
+    func point(x: CGFloat?, y: CGFloat?, label: String?, click: Bool = false, jump: Bool = false) {
         DispatchQueue.main.async {
-            self.ensureWindow()
-            guard let win = self.window, let c = self.canvas else { return }
-            if let screen = NSScreen.screens.first {
-                win.setFrame(screen.frame, display: false)
-                c.frame = NSRect(origin: .zero, size: screen.frame.size)
+            guard let c = self.raise(), let root = c.layer, let win = self.window else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let p: VouyPointer
+            if let old = self.pointer {
+                p = old
+            } else {
+                p = VouyPointer(scale: win.backingScaleFactor)
+                let mouse = win.convertPoint(fromScreen: NSEvent.mouseLocation)
+                p.position = CGPoint(x: min(max(mouse.x, 0), c.bounds.width), y: min(max(mouse.y, 0), c.bounds.height))
+                p.zPosition = 10
+                root.addSublayer(p)
+                self.pointer = p
             }
-            if !win.isVisible { c.illuminate() }
-            GlideHUDController.shared.showActivity()
-            if kind != "activity" { c.items.removeAll { $0.kind == "pointer" || $0.text.isEmpty } }
-            if kind == "activity", !c.items.contains(where: { $0.kind == "pointer" }) {
-                let point = NSEvent.mouseLocation
-                if win.frame.contains(point) {
-                    let local = win.convertPoint(fromScreen: point)
-                    c.items.append(GlideAnnotation(kind: "pointer", x: local.x / c.bounds.width, y: 1 - local.y / c.bounds.height, w: 0, h: 0, text: "", expiresAt: Date().timeIntervalSince1970 + 3.2))
-                }
-            }
-            if kind == "pointer" || (text.isEmpty && kind != "activity") {
-                c.items.append(GlideAnnotation(kind: "pointer", x: x, y: y, w: 0, h: 0, text: "", expiresAt: Date().timeIntervalSince1970 + 3.2))
-            }
-            if kind != "pointer" && kind != "activity" {
-                c.items.append(GlideAnnotation(kind: kind, x: x, y: y, w: w, h: h, text: text, expiresAt: Date().timeIntervalSince1970 + 3.2))
-            }
-            win.orderFrontRegardless()
-            c.needsDisplay = true
-            self.clearTimer?.invalidate()
-            self.clearTimer = Timer.scheduledTimer(withTimeInterval: 3.3, repeats: false) { _ in
-                c.items.removeAll()
-                c.needsDisplay = true
-                if c.items.isEmpty {
-                    win.orderOut(nil)
-                    c.layer?.sublayers?.filter { $0.name == "edge" }.forEach { $0.removeFromSuperlayer() }
-                    GlideHUDController.shared.endActivity()
-                }
-            }
+            var tip = p.position
+            if let x, let y { tip = CGPoint(x: x * c.bounds.width, y: (1 - y) * c.bounds.height) }
+            p.say(label ?? p.text, at: tip, in: c.bounds.size)
+            let wait = p.go(to: tip, jump: jump)
+            if click { p.ripple(after: wait) }
+            CATransaction.commit()
         }
     }
 
-    func clear() {
+    func add(kind: String, x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat, text: String) {
         DispatchQueue.main.async {
-            self.clearTimer?.invalidate()
-            self.canvas?.layer?.sublayers?.filter { $0.name == "edge" }.forEach { $0.removeFromSuperlayer() }
-            GlideHUDController.shared.endActivity()
-            self.canvas?.items.removeAll()
-            self.canvas?.needsDisplay = true
-            self.window?.orderOut(nil)
+            guard let c = self.raise() else { return }
+            c.items.removeAll { $0.text.isEmpty }
+            c.items.append(GlideAnnotation(kind: kind, x: x, y: y, w: w, h: h, text: text, expiresAt: Date().timeIntervalSince1970 + 5))
+            c.needsDisplay = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5.1) { c.needsDisplay = true }
         }
+    }
+
+    /// Takes the overlay off the screen while a picture is taken, so the model
+    /// never sees it. Returns once it is gone.
+    func setCapturing(_ on: Bool) {
+        let work = {
+            guard let win = self.window else { return }
+            win.alphaValue = on ? 0 : 1
+            win.displayIfNeeded()
+            CATransaction.flush()
+        }
+        if Thread.isMainThread { return work() }
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async { work(); done.signal() }
+        _ = done.wait(timeout: .now() + 0.5)
+    }
+
+    func clear() {
+        DispatchQueue.main.async { self.lower() }
     }
 }
 
@@ -612,16 +746,46 @@ private func keyCodeForName(_ name: String) -> CGKeyCode? {
     }
 }
 
-private func screenPoint(_ nx: Double, _ ny: Double) -> CGPoint {
+/// A place as parts of the screen. Values over 1 are points, as `read_ui` gives them.
+private func screenShare(_ x: Double, _ y: Double) -> (CGFloat, CGFloat) {
+    let size = CGDisplayBounds(CGMainDisplayID()).size
+    let points = x > 1 || y > 1
+    let sx = points ? CGFloat(x) / max(1, size.width) : CGFloat(x)
+    let sy = points ? CGFloat(y) / max(1, size.height) : CGFloat(y)
+    return (max(0, min(1, sx)), max(0, min(1, sy)))
+}
+
+/// The name of the control at a point on the screen, for the label of the pointer.
+private func controlName(at pt: CGPoint) -> String? {
+    guard AXIsProcessTrusted() else { return nil }
+    let all = AXUIElementCreateSystemWide()
+    AXUIElementSetMessagingTimeout(all, 0.12)
+    var found: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(all, Float(pt.x), Float(pt.y), &found) == .success, let el = found else { return nil }
+    AXUIElementSetMessagingTimeout(el, 0.12)
+    func read(_ key: String) -> String? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, key as CFString, &ref) == .success, let s = ref as? String else { return nil }
+        let line = s.split(whereSeparator: \.isNewline).first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+        return line.isEmpty ? nil : line
+    }
+    // Only controls. The text of a field could be private.
+    guard let role = read(kAXRoleAttribute), ["AXButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXMenuItem", "AXMenuBarItem", "AXTab"].contains(role) else { return nil }
+    return (read(kAXTitleAttribute) ?? read(kAXDescriptionAttribute)).map { $0.count > 26 ? $0.prefix(25) + "…" : $0 }
+}
+
+private func screenPoint(_ rx: Double, _ ry: Double) -> CGPoint {
+    let (nx, ny) = screenShare(rx, ry)
     let bounds = CGDisplayBounds(CGMainDisplayID())
-    let x = bounds.origin.x + bounds.size.width * CGFloat(max(0.0, min(1.0, nx)))
-    let y = bounds.origin.y + bounds.size.height * CGFloat(max(0.0, min(1.0, ny)))
+    let x = bounds.origin.x + bounds.size.width * nx
+    let y = bounds.origin.y + bounds.size.height * ny
     return CGPoint(x: x, y: y)
 }
 
 private func execDesktopAction(_ dict: [String: Any]) -> Bool {
     guard let op = dict["op"] as? String else { return false }
     let src = CGEventSource(stateID: .hidSystemState)
+    let label = dict["label"] as? String
 
     switch op {
     case "open_app":
@@ -636,14 +800,20 @@ private func execDesktopAction(_ dict: [String: Any]) -> Bool {
         return NSWorkspace.shared.open(url)
 
     case "move":
-        GlideAnnotationOverlay.shared.add(kind: "pointer", x: CGFloat(dict["x"] as? Double ?? 0.5), y: CGFloat(dict["y"] as? Double ?? 0.5), w: 0, h: 0, text: "")
+        let (sx, sy) = screenShare(dict["x"] as? Double ?? 0.5, dict["y"] as? Double ?? 0.5)
+        GlideAnnotationOverlay.shared.point(x: sx, y: sy, label: label)
         let pt = screenPoint(dict["x"] as? Double ?? 0.5, dict["y"] as? Double ?? 0.5)
         CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
         return true
 
     case "click", "double_click", "right_click", "middle_click":
         let pt = screenPoint(dict["x"] as? Double ?? 0.5, dict["y"] as? Double ?? 0.5)
-        GlideAnnotationOverlay.shared.add(kind: "circle", x: CGFloat(dict["x"] as? Double ?? 0.5), y: CGFloat(dict["y"] as? Double ?? 0.5), w: 0.028, h: 0.045, text: "")
+        let (sx, sy) = screenShare(dict["x"] as? Double ?? 0.5, dict["y"] as? Double ?? 0.5)
+        var says = label
+        if let named = dict["label_named"] as? String, let name = controlName(at: pt) { says = named.replacingOccurrences(of: "{what}", with: name) }
+        GlideAnnotationOverlay.shared.point(x: sx, y: sy, label: says, click: true)
+        // Let the pointer arrive before the click happens.
+        if !Thread.isMainThread { usleep(240_000) }
         let isRight = op == "right_click"
         let middle = op == "middle_click"
         let downType: CGEventType = middle ? .otherMouseDown : isRight ? .rightMouseDown : .leftMouseDown
@@ -667,13 +837,16 @@ private func execDesktopAction(_ dict: [String: Any]) -> Bool {
               let tx = (dict["x2"] ?? dict["to_x"]) as? Double, let ty = (dict["y2"] ?? dict["to_y"]) as? Double else { return false }
         let p1 = screenPoint(x, y)
         let p2 = screenPoint(tx, ty)
+        let (a, z) = (screenShare(x, y), screenShare(tx, ty))
+        GlideAnnotationOverlay.shared.point(x: a.0, y: a.1, label: label)
+        if !Thread.isMainThread { usleep(240_000) }
         CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left)?.post(tap: .cghidEventTap)
         let steps = 10
         for i in 1...steps {
             let t = CGFloat(i) / CGFloat(steps)
             let pt = CGPoint(x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t)
             CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-            GlideAnnotationOverlay.shared.add(kind: "pointer", x: x + (tx-x)*t, y: y + (ty-y)*t, w: 0, h: 0, text: "")
+            GlideAnnotationOverlay.shared.point(x: a.0 + (z.0 - a.0) * t, y: a.1 + (z.1 - a.1) * t, label: label, jump: true)
             usleep(8000)
         }
         CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left)?.post(tap: .cghidEventTap)
@@ -830,12 +1003,16 @@ public func vouyGlideExecAction(_ jsonPtr: UnsafePointer<CChar>?) -> Int32 {
           let data = String(cString: jsonPtr).data(using: .utf8),
           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return 0 }
     if dict["op"] as? String == "activity" {
-        GlideAnnotationOverlay.shared.add(kind: "activity", x: 0, y: 0, w: 0, h: 0, text: "")
+        GlideAnnotationOverlay.shared.point(x: nil, y: nil, label: dict["label"] as? String)
+        return 1
+    }
+    if dict["op"] as? String == "capturing" {
+        GlideAnnotationOverlay.shared.setCapturing(dict["on"] as? Bool ?? false)
         return 1
     }
     guard execDesktopAction(dict) else { return 0 }
     if GlideHUDController.shared.openState() {
-        GlideAnnotationOverlay.shared.add(kind: "activity", x: 0, y: 0, w: 0, h: 0, text: "")
+        GlideAnnotationOverlay.shared.point(x: nil, y: nil, label: nil)
     }
     return 1
 }

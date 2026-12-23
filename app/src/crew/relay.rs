@@ -17,6 +17,7 @@ use super::{BotProfile, Run, RunEvent, WriteClaim, now_ms, write_atomic};
 pub const BATON_CAP: usize = 1200;
 pub const GOAL_CAP: usize = 4000;
 pub const EXTRA_CAP: usize = 600;
+pub const TITLE_CAP: usize = 80;
 const NOTE_CAP: usize = 600;
 const PROBLEM_CAP: usize = 700;
 const TRAIL_CAP: usize = 140;
@@ -532,6 +533,8 @@ pub enum State {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Relay {
     pub id: String,
+    /// What the person called it. Empty when they gave it no name.
+    pub title: String,
     pub goal: String,
     pub cwd: String,
     pub attached: Vec<String>,
@@ -553,7 +556,20 @@ impl Relay {
         let mut ahead: VecDeque<Step> = (0..mates.len()).map(|mate| Step { mate, pass: Pass::Forward }).collect();
         let step = ahead.pop_front()?;
         let created_ms = now_ms();
-        Some(Self { id: format!("relay-{created_ms}"), goal, cwd, attached, created_ms, mates, legs: vec![], state: State::Running, step: Some(step), ahead, handoff: None, cut_off: false })
+        Some(Self { id: format!("relay-{created_ms}"), title: String::new(), goal, cwd, attached, created_ms, mates, legs: vec![], state: State::Running, step: Some(step), ahead, handoff: None, cut_off: false })
+    }
+
+    pub fn titled(mut self, title: &str) -> Self {
+        self.title = clip(&clean(title), TITLE_CAP);
+        self
+    }
+
+    /// Its title, or else the start of its goal.
+    pub fn heading(&self) -> String {
+        if !self.title.is_empty() {
+            return self.title.clone();
+        }
+        clip(&clean(self.goal.trim().lines().next().unwrap_or("")), TITLE_CAP)
     }
 
     pub fn running(&self) -> bool {
@@ -562,6 +578,11 @@ impl Relay {
 
     pub fn runner(&self) -> Option<&Mate> {
         self.step.map(|s| &self.mates[s.mate])
+    }
+
+    /// Who is still to come, after the current leg.
+    pub fn waiting(&self) -> Vec<&Mate> {
+        self.ahead.iter().map(|s| &self.mates[s.mate]).collect()
     }
 
     /// Files the relay has changed so far, newest leg last.
@@ -647,6 +668,7 @@ impl Relay {
         Some(leg_prompt(mate, &self.goal, self.handoff.as_ref(), &self.attached, diff, unchanged))
     }
 
+    #[allow(dead_code)]
     pub fn tokens(&self) -> (u64, u64) {
         self.legs.iter().fold((0, 0), |(i, o), l| (i + l.tokens_in, o + l.tokens_out))
     }
@@ -663,7 +685,7 @@ impl Relay {
             State::Stopped(why) => ("stopped", why.as_str()),
         };
         json!({
-            "version": 1, "id": self.id, "goal": self.goal, "cwd": self.cwd, "attached": self.attached, "created_ms": self.created_ms,
+            "version": 1, "id": self.id, "title": self.title, "goal": self.goal, "cwd": self.cwd, "attached": self.attached, "created_ms": self.created_ms,
             "mates": self.mates.iter().map(Mate::to_value).collect::<Vec<_>>(), "legs": self.legs.iter().map(Leg::to_value).collect::<Vec<_>>(),
             "state": state, "reason": reason, "step": self.step.as_ref().map(step), "ahead": self.ahead.iter().map(step).collect::<Vec<_>>(),
             "handoff": self.handoff.as_ref().map(Handoff::to_value),
@@ -686,6 +708,7 @@ impl Relay {
         };
         Some(Self {
             id: v["id"].as_str()?.into(),
+            title: v["title"].as_str().unwrap_or("").into(),
             goal: v["goal"].as_str()?.into(),
             cwd: v["cwd"].as_str().unwrap_or("").into(),
             attached: strings(&v["attached"]),
@@ -793,7 +816,26 @@ impl Settings {
     pub fn lineup(&self, cast: &[BotProfile]) -> Vec<String> {
         let saved: Option<Vec<String>> = self.0["lineup"].is_array().then(|| strings(&self.0["lineup"]));
         let kept: Vec<String> = saved.unwrap_or_default().into_iter().filter(|id| cast.iter().any(|b| b.id == *id)).collect();
-        if kept.is_empty() { Kind::ALL[..4].iter().map(|k| k.id()).collect() } else { kept }
+        if kept.is_empty() { cast.iter().take(4).map(|b| b.id.clone()).collect() } else { kept }
+    }
+
+    /// The ready teammates a person took out of the crew.
+    pub fn hidden(&self) -> Vec<Kind> {
+        strings(&self.0["hidden"]).iter().filter_map(|id| Kind::from_id(id)).collect()
+    }
+
+    pub fn hide(&mut self, kind: Kind, away: bool) {
+        let mut ids: Vec<String> = self.hidden().iter().map(|k| k.id()).filter(|id| *id != kind.id()).collect();
+        if away {
+            ids.push(kind.id());
+        }
+        self.0["hidden"] = json!(ids);
+    }
+
+    /// The name somebody had, for messages they left behind.
+    pub fn known_name(&self, id: &str) -> Option<String> {
+        let own = self.0["characters"][id]["name"].as_str().filter(|n| !n.is_empty()).map(str::to_string);
+        own.or_else(|| Kind::from_id(id).map(|k| k.name().to_string()))
     }
 
     pub fn set_lineup(&mut self, ids: &[String]) {

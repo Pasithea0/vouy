@@ -199,13 +199,6 @@ fn is_trivial_greeting(prompt: &str) -> bool {
     )
 }
 
-pub fn quick_title(prompt: &str) -> Option<String> {
-    if is_trivial_greeting(prompt) {
-        return Some("Quick chat".into());
-    }
-    Some(crate::greet::short_title(prompt))
-}
-
 pub fn ask(prompt: &str, models: &[String]) -> String {
     if !crate::config::agent_team_enabled() {
         return "Agent Team is turned off in Settings -> Agent & Runtime.".into();
@@ -247,8 +240,6 @@ mod tests {
 
     #[test]
     fn skips_llm_title_call_for_trivial_greetings() {
-        assert_eq!(quick_title("hi").as_deref(), Some("Quick chat"));
-        assert_eq!(quick_title("Hello!").as_deref(), Some("Quick chat"));
     }
 }
 

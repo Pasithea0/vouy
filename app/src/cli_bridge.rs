@@ -4,19 +4,31 @@
 //!
 //! What to know before changing it:
 //! - The project folder and the access mode come from the engine's own system
-//!   messages (`<vouy-turn-context>` and `Runtime context: permission mode`).
-//!   Only a message that starts with those words counts, so a project's
-//!   AGENTS.md, which the engine sends in its own message, can't set them.
-//! - Permissions: Ask runs the CLI in its asking mode. Nobody can answer from
-//!   here, so what needs an answer is refused and listed. Auto and Full access
-//!   both run the CLI's own `auto` mode. The skip-permissions flags are never
-//!   passed, so Full access here is still checked by the CLI.
+//!   messages (`<vouy-turn-context>` and `Runtime context: permission mode`)
+//!   and from the note it adds when one of them changes. Only a message that
+//!   starts with those words counts, so a project's AGENTS.md, which the engine
+//!   sends in its own message, can't set them.
+//! - Permissions: Ask runs the CLI in its asking mode, and what it asks shows
+//!   as Vouy's own card (`asks`). Auto and Full access both run the CLI's own
+//!   `auto` mode. The skip-permissions flags are never passed, so Full access
+//!   here is still checked by the CLI.
 //! - `claude -p` runs a repository's hooks and MCP servers without its trust
 //!   question. A folder never trusted in Claude Code runs without them.
-//! - Every turn sends the whole conversation. Resuming a CLI session isn't
-//!   used: Vouy can edit, compact, or switch models between turns, and the
-//!   session would then hold a different conversation.
+//! - Steps travel inside the reasoning (`frames`).
+//! - A CLI stays for a few minutes after its answer. When the next message
+//!   continues exactly the conversation it knows, it gets only that message, so
+//!   it still knows the files it read and its prompt cache holds. In any other
+//!   case (an edit, a compaction, another model or access mode, a restart) a new
+//!   one gets the whole conversation with the steps taken so far.
 //! - The address holds a secret, and a request from a web page is refused.
+
+mod agy;
+mod asks;
+mod claude;
+mod frames;
+
+pub use asks::{answer as answer_ask, seen as ask_seen};
+pub use frames::MARK as FRAME_MARK;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -39,6 +51,12 @@ const HEADERS_BY: Duration = Duration::from_secs(45);
 const KEEPALIVE: Duration = Duration::from_secs(15);
 const TICK: Duration = Duration::from_millis(200);
 
+/// How long a CLI waits for the next message, and how many do.
+const WARM_FOR: Duration = Duration::from_secs(6 * 60);
+const WARM_MOST: usize = 2;
+/// How long a question waits for a chat to show it.
+const SHOWN_BY: Duration = Duration::from_secs(8);
+
 /// How long the CLI may say nothing.
 #[derive(Clone, Copy)]
 struct Limits {
@@ -46,7 +64,7 @@ struct Limits {
     start: Duration,
     /// After that. One shell command may run for ten minutes in silence.
     idle: Duration,
-    /// After its answer, while something it left in the background goes on.
+    /// After its answer, for the words that follow a finished subagent.
     settle: Duration,
 }
 
@@ -415,7 +433,15 @@ enum Part {
 
 #[derive(Debug, Default)]
 struct Turn {
+    /// The whole conversation, for a CLI that starts afresh.
     parts: Vec<Part>,
+    /// Only what came after the last answer, for one that knows the rest.
+    fresh: Vec<Part>,
+    /// The conversation up to the last answer, and all of it, as hashes.
+    before: Option<u64>,
+    all: u64,
+    /// Rules from the engine, such as the project's AGENTS.md.
+    notes: String,
     folder: Option<String>,
     access: Option<Access>,
 }
@@ -470,69 +496,136 @@ const ENGINE_ONLY: [&str; 6] = [
     "<vouy-turn-context>",
 ];
 
-const PREFACE: &str = "[Note from Vouy]\nYou are answering inside the Vouy app, which shows your reply to the user. Work in the current folder with your own tools. Tools that the conversation below mentions and you don't have belong to Vouy.";
+const PREFACE: &str = "[Note from Vouy]\nYou are answering inside the Vouy app, which shows your reply to the user. Work in the current folder with your own tools. Below is the conversation so far. Answer its last message. Tools it mentions that you don't have belong to Vouy.";
 
-fn build_turn(messages: &[Value]) -> Result<Turn, String> {
-    let mut turn = Turn::default();
-    let mut notes = String::new();
-    for text in messages.iter().filter(|m| matches!(m["role"].as_str(), Some("system" | "developer"))).map(|m| text_of(&m["content"])) {
-        if text.starts_with("<vouy-turn-context>") {
+const UPDATE_OPEN: &str = "<vouy-context-update>\n";
+const UPDATE_CLOSE: &str = "</vouy-context-update>";
+
+/// Splits off the note the engine adds to the end of a message when the folder
+/// or the access mode changed. The engine escapes this tag in everything else.
+fn split_update(text: &str) -> (&str, Option<&str>) {
+    let whole = text.trim_end();
+    match (whole.rfind(UPDATE_OPEN), whole.ends_with(UPDATE_CLOSE)) {
+        (Some(at), true) => (text[..at].trim_end(), Some(&whole[at + UPDATE_OPEN.len()..whole.len() - UPDATE_CLOSE.len()])),
+        _ => (text, None),
+    }
+}
+
+impl Turn {
+    /// Takes the folder and the access mode from one of the engine's notes.
+    fn learn(&mut self, text: &str) {
+        if text.contains("<vouy-turn-context>") {
             let field = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)).map(|v| decode_scalar(v.trim())).filter(|v| !v.starts_with('('));
-            turn.folder = field("current_directory:").or_else(|| field("workspace_root:"));
-        } else if let Some(mode) = text.strip_prefix("Runtime context: permission mode is ") {
-            turn.access = match mode {
+            self.folder = field("current_directory:").or_else(|| field("workspace_root:")).or(self.folder.take());
+        }
+        if let Some(mode) = text.lines().find_map(|l| l.strip_prefix("Runtime context: permission mode is ")) {
+            self.access = match mode {
                 m if m.starts_with("ask") => Some(Access::Ask),
                 m if m.starts_with("auto") => Some(Access::Auto),
                 m if m.starts_with("full access") => Some(Access::Full),
                 _ => None,
             };
         }
+    }
+}
+
+/// Adds one message to the hash of a conversation. Spaces don't count, since
+/// the engine trims what it saves.
+fn mix(so_far: u64, who: &str, text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    (so_far, who).hash(&mut h);
+    text.split_whitespace().for_each(|w| w.hash(&mut h));
+    h.finish()
+}
+
+fn images(content: &Value) -> Result<(Vec<Part>, Vec<String>), String> {
+    let (mut inside, mut links) = (vec![], vec![]);
+    for p in content.as_array().into_iter().flatten() {
+        let Some(url) = p["image_url"]["url"].as_str().or_else(|| p["image_url"].as_str()) else { continue };
+        let Some(inline) = url.strip_prefix("data:") else {
+            links.push(url.to_string());
+            continue;
+        };
+        let Some((mime, data)) = inline.split_once(";base64,") else { return Err("One of the images couldn't be read.".into()) };
+        if !matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
+            return Err(format!("{mime} images can't be sent here. Use PNG, JPEG, GIF, or WebP."));
+        }
+        inside.push(Part::Image { mime: mime.into(), data: data.into() });
+    }
+    Ok((inside, links))
+}
+
+fn build_turn(messages: &[Value]) -> Result<Turn, String> {
+    let mut turn = Turn::default();
+    let is_note = |m: &&Value| matches!(m["role"].as_str(), Some("system" | "developer"));
+    for text in messages.iter().filter(is_note).map(|m| text_of(&m["content"])) {
+        if text.starts_with("<vouy-turn-context>") || text.starts_with("Runtime context: permission mode is ") {
+            turn.learn(&text);
+        }
         if !text.is_empty() && !ENGINE_ONLY.iter().any(|p| text.starts_with(p)) {
-            notes.push_str(&format!("\n\n[Instructions]\n{text}"));
+            turn.notes.push_str(&format!("\n\n[Instructions]\n{text}"));
         }
     }
 
-    let talk: Vec<&Value> = messages.iter().filter(|m| !matches!(m["role"].as_str(), Some("system" | "developer"))).collect();
-    let last_user = talk.iter().rposition(|m| m["role"].as_str().unwrap_or("user") == "user");
-    let mut text = format!("{PREFACE}{notes}");
+    // One part for each message, all worded the same way each time, so the part
+    // of a longer conversation that was sent before is still in the cache.
+    turn.parts.push(Part::Text(format!("{PREFACE}{}", turn.notes)));
     let mut asked = false;
-    for (i, m) in talk.iter().enumerate() {
-        let said = text_of(&m["content"]);
-        let label = match m["role"].as_str().unwrap_or("user") {
-            "assistant" => "[You, earlier]",
-            "tool" | "function" => "[Result of a Vouy tool, earlier]",
-            _ if Some(i) == last_user => "[The user, now]",
-            _ => "[The user, earlier]",
+    for m in messages.iter().filter(|m| !is_note(m)) {
+        let role = m["role"].as_str().unwrap_or("user");
+        let content = text_of(&m["content"]);
+        let (said, update) = if role == "assistant" { (content.as_str(), None) } else { split_update(&content) };
+        if let Some(note) = update {
+            turn.learn(note);
+        }
+        let (pictures, links) = images(&m["content"])?;
+        turn.all = mix(turn.all, role, &format!("{said} {} {}", pictures.len(), links.join(" ")));
+        asked |= !said.is_empty() || !pictures.is_empty();
+        let label = match role {
+            "assistant" => "[You]",
+            "tool" | "function" => "[Result of a Vouy tool]",
+            _ => "[The user]",
         };
-        let is_tool = label.starts_with("[Result");
+        let mut text = String::new();
+        if role == "assistant" {
+            let steps = frames::earlier_steps(m["reasoning_content"].as_str().or_else(|| m["reasoning"].as_str()).unwrap_or(""));
+            if !steps.is_empty() {
+                text.push_str(&format!("\n\n[What you did, shortened]\n{}", steps.join("\n")));
+            }
+        }
         if !said.is_empty() {
-            text.push_str(&format!("\n\n{label}\n{}", if is_tool { clip(&said, 6000) } else { said }));
-            asked = true;
+            text.push_str(&format!("\n\n{label}\n{}", if label.starts_with("[Result") { clip(said, 6000) } else { said.to_string() }));
         }
         for call in m["tool_calls"].as_array().into_iter().flatten() {
             let name = call["function"]["name"].as_str().unwrap_or("a tool");
-            text.push_str(&format!("\n\n[You used a Vouy tool, earlier]\n{name} {}", clip(call["function"]["arguments"].as_str().unwrap_or(""), 1500)));
+            text.push_str(&format!("\n\n[You used a Vouy tool]\n{name} {}", clip(call["function"]["arguments"].as_str().unwrap_or(""), 1500)));
         }
-        for p in m["content"].as_array().into_iter().flatten() {
-            let Some(url) = p["image_url"]["url"].as_str().or_else(|| p["image_url"].as_str()) else { continue };
-            asked = true;
-            let Some(inline) = url.strip_prefix("data:") else {
-                text.push_str(&format!("\n\n[Image at {url}]"));
-                continue;
-            };
-            let Some((mime, data)) = inline.split_once(";base64,") else { return Err("One of the images couldn't be read.".into()) };
-            if !matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
-                return Err(format!("{mime} images can't be sent here. Use PNG, JPEG, GIF, or WebP."));
+        for url in &links {
+            text.push_str(&format!("\n\n[Image at {url}]"));
+        }
+        if role == "assistant" {
+            turn.before = Some(turn.all);
+            turn.fresh.clear();
+        } else if role != "user" {
+            // The CLI never saw a Vouy tool's result.
+            turn.before = None;
+        } else if !said.is_empty() || !links.is_empty() {
+            turn.fresh.push(Part::Text(links.iter().fold(said.to_string(), |t, url| format!("{t}\n[Image at {url}]"))));
+        }
+        if !text.is_empty() {
+            turn.parts.push(Part::Text(text));
+        }
+        for p in pictures {
+            if let Part::Image { mime, data } = &p {
+                turn.fresh.push(Part::Image { mime: mime.clone(), data: data.clone() });
             }
-            turn.parts.push(Part::Text(std::mem::take(&mut text)));
-            turn.parts.push(Part::Image { mime: mime.into(), data: data.into() });
+            turn.parts.push(p);
         }
     }
     if !asked {
         return Err("There is no message to send.".into());
     }
-    turn.parts.push(Part::Text(text));
-    turn.parts.retain(|p| !matches!(p, Part::Text(t) if t.trim().is_empty()));
     Ok(turn)
 }
 
@@ -577,8 +670,8 @@ struct Plan {
     trusted: bool,
     /// The engine offered no tools, so it wants words only, as when it compacts.
     words_only: bool,
-    /// Antigravity's shared server would go on after Vouy stopped the CLI.
-    no_server: bool,
+    /// Options an older Claude Code doesn't know.
+    newest: bool,
 }
 
 fn effort_for(cli: Cli, model: &str, effort: &str) -> Option<String> {
@@ -595,38 +688,38 @@ fn effort_for(cli: Cli, model: &str, effort: &str) -> Option<String> {
 }
 
 fn arguments(plan: &Plan) -> Vec<String> {
-    let mut args: Vec<&str> = match plan.cli {
-        Cli::Claude => vec![
-            "-p",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-            // Else every turn adds an entry to the user's own `claude --resume` list.
-            "--no-session-persistence",
-        ],
-        // `-p` takes the prompt as its value. Without it the prompt is on stdin.
-        Cli::Agy => vec!["--input-format", "stream-json", "--output-format", "stream-json"],
-    };
-    match (plan.cli, plan.access) {
-        (Cli::Claude, Some(Access::Ask)) => args.extend(["--permission-mode", "manual"]),
-        (Cli::Claude, Some(Access::Auto | Access::Full)) => args.extend(["--permission-mode", "auto"]),
-        // An empty mode is its asking one. Without this, headless runs start in auto.
-        (Cli::Agy, Some(Access::Ask)) => args.extend(["--settings", r#"{"agentMode":""}"#]),
-        (Cli::Agy, Some(Access::Auto | Access::Full)) => args.extend(["--mode", "auto"]),
-        (_, None) => {}
+    // Antigravity gets its model, effort and mode through the protocol.
+    if plan.cli == Cli::Agy {
+        return vec!["acp".into()];
     }
-    if plan.cli == Cli::Claude {
-        if !plan.trusted {
-            args.extend(["--setting-sources", "user"]);
-        }
-        if plan.words_only {
-            args.extend(["--strict-mcp-config", "--tools", ""]);
-        }
-    } else if plan.no_server {
-        args.push("--no-server");
+    let mut args = vec![
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        // Else every turn adds an entry to the user's own `claude --resume` list.
+        "--no-session-persistence",
+    ];
+    if plan.newest {
+        // Without this it streams thinking as empty text.
+        args.extend(["--thinking-display", "summarized"]);
+    }
+    match plan.access {
+        Some(Access::Ask) => args.extend(["--permission-mode", "manual"]),
+        Some(Access::Auto | Access::Full) => args.extend(["--permission-mode", "auto"]),
+        None => {}
+    }
+    if !plan.trusted {
+        args.extend(["--setting-sources", "user"]);
+    }
+    if plan.words_only {
+        args.extend(["--strict-mcp-config", "--tools", ""]);
+    } else {
+        // It asks over the same pipe, as it does for its SDK.
+        args.extend(["--permission-prompt-tool", "stdio"]);
     }
     args.extend(["--model", &plan.model]);
     if let Some(e) = &plan.effort {
@@ -635,50 +728,15 @@ fn arguments(plan: &Plan) -> Vec<String> {
     args.into_iter().map(str::to_string).collect()
 }
 
-/// The one line the CLI reads from stdin. Antigravity reads only text, so its
-/// images are files it opens; `images` is where they go.
-fn input_line(cli: Cli, parts: &[Part], images: &Path) -> Result<String, String> {
-    let mut content = vec![];
-    for (i, p) in parts.iter().enumerate() {
-        content.push(match (p, cli) {
+fn blocks(cli: Cli, parts: &[Part]) -> Vec<Value> {
+    parts
+        .iter()
+        .map(|p| match (p, cli) {
             (Part::Text(t), _) => json!({"type": "text", "text": t}),
             (Part::Image { mime, data }, Cli::Claude) => json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}}),
-            (Part::Image { mime, data }, Cli::Agy) => {
-                use base64::Engine as _;
-                let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| "One of the images couldn't be read.")?;
-                let file = images.join(format!("image-{i}.{}", mime.trim_start_matches("image/")));
-                std::fs::write(&file, bytes).map_err(|e| format!("Couldn't save an image for Antigravity: {e}"))?;
-                json!({"type": "text", "text": format!("\n[Attached image. Open this file to see it: {}]", file.display())})
-            }
-        });
-    }
-    let line = match cli {
-        Cli::Claude => json!({"type": "user", "message": {"role": "user", "content": content}}),
-        Cli::Agy => json!({"event": "user", "message": {"content": content}}),
-    };
-    Ok(format!("{line}\n"))
-}
-
-/// A private folder, gone when the run is over.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Result<Self, String> {
-        let dir = std::env::temp_dir().join(format!("vouy-cli-{}", random_hex(8).ok_or("No random numbers")?));
-        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+            (Part::Image { mime, data }, Cli::Agy) => json!({"type": "image", "mimeType": mime, "data": data}),
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -694,14 +752,67 @@ struct Failure {
     message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Event {
     Text(String),
-    /// What the CLI thinks or does itself. Shown as reasoning, so it is never
-    /// taken for the answer or for one of Vouy's own tool calls.
+    /// What it thinks.
     Note(String),
+    /// A `session/update` for the chat.
+    Step(Value),
+    /// A line for the CLI.
+    Send(Value),
+    /// The CLI took back what it asked.
+    Withdrawn,
     Done,
     Failed(Failure),
+}
+
+/// The answer as it comes in, and what it used.
+#[derive(Default)]
+struct Words {
+    said: bool,
+    /// The message whose text is arriving, and the bytes of it already sent.
+    current: String,
+    sent: usize,
+    first: Option<Usage>,
+    total: Option<Usage>,
+}
+
+impl Words {
+    fn start(&mut self, id: &str) {
+        self.current = id.into();
+        self.sent = 0;
+    }
+
+    fn say(&mut self, id: &str, text: &str, out: &mut Vec<Event>) {
+        if text.is_empty() {
+            return;
+        }
+        if self.current != id {
+            self.start(id);
+        }
+        let gap = if self.sent == 0 && self.said { "\n\n" } else { "" };
+        self.sent += text.len();
+        self.said = true;
+        out.push(Event::Text(format!("{gap}{text}")));
+    }
+
+    /// `refused`: the user said no, and a CLI may end there without a word.
+    fn finish(&mut self, cli: Cli, model: &str, answer: &str, refused: bool, out: &mut Vec<Event>) {
+        if !self.said {
+            self.say("result", if answer.is_empty() && refused { "You said no, so I stopped here." } else { answer }, out);
+        }
+        out.push(if self.said { Event::Done } else { Event::Failed(explain(cli, model, "", "")) });
+    }
+
+    /// The prompt is the first model call's, the output the whole run's. A run
+    /// with tools adds its prompts up in the CLI's own total, and Vouy would
+    /// take that sum for a full context and compact a short conversation.
+    fn usage(&self) -> Option<Usage> {
+        let total = self.total.or(self.first)?;
+        let first = self.first.unwrap_or(total);
+        Some(Usage { output: total.output.max(first.output), ..first })
+    }
 }
 
 /// Turns what the CLI reports into what happened and what to do about it.
@@ -744,229 +855,79 @@ fn target(input: &Value) -> String {
     clip(found.split_whitespace().collect::<Vec<_>>().join(" ").as_str(), 120)
 }
 
-fn tool_note(cli: Cli, name: &str, input: &Value) -> Event {
-    let name = name.strip_prefix("mcp__").map(|n| n.replacen("__", " ", 1)).unwrap_or_else(|| name.to_string());
-    let name = if name.is_empty() { "tool".into() } else { name };
-    Event::Note(format!("\n{} · {name} {}", cli.label(), target(input)).trim_end().to_string() + "\n")
+/// Reads one CLI's output and says what to write to it.
+enum Driver {
+    Claude(claude::Reader),
+    Agy(agy::Reader),
 }
 
-fn tool_error(content: &Value) -> Event {
-    let text = text_of(content);
-    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no reason given");
-    Event::Note(format!("  failed: {}\n", clip(line, 160)))
-}
-
-struct Reader {
-    cli: Cli,
-    model: String,
-    access: Option<Access>,
-    said: bool,
-    /// The message or step whose text is arriving.
-    current: String,
-    /// Bytes of text already sent for `current`.
-    sent: usize,
-    shown_tools: std::collections::HashSet<String>,
-    first_call: Option<Usage>,
-    total: Option<Usage>,
-    api_error: Option<String>,
-}
-
-impl Reader {
-    fn new(cli: Cli, model: &str, access: Option<Access>) -> Self {
-        Self { cli, model: model.into(), access, said: false, current: String::new(), sent: 0, shown_tools: Default::default(), first_call: None, total: None, api_error: None }
+impl Driver {
+    fn new(plan: &Plan) -> Self {
+        match plan.cli {
+            Cli::Claude => Self::Claude(claude::Reader::new(&plan.model, plan.access)),
+            Cli::Agy => Self::Agy(agy::Reader::new(&plan.model, plan.effort.clone(), plan.access, &plan.folder.to_string_lossy())),
+        }
     }
 
-    /// The prompt is the first model call's, the output the whole run's. A run
-    /// with tools adds its prompts up in the CLI's own total, and Vouy would
-    /// take that sum for a full context and compact a short conversation.
-    fn usage(&self) -> Option<Usage> {
-        let total = self.total.or(self.first_call)?;
-        let first = self.first_call.unwrap_or(total);
-        Some(Usage { output: total.output.max(first.output), ..first })
-    }
-
-    fn text(&mut self, id: &str, text: &str, out: &mut Vec<Event>) {
-        if text.is_empty() {
-            return;
+    fn start(&mut self, parts: &[Part]) -> Value {
+        match self {
+            Self::Claude(r) => {
+                r.next_turn();
+                r.prompt(blocks(Cli::Claude, parts))
+            }
+            Self::Agy(r) => r.start(blocks(Cli::Agy, parts)),
         }
-        if self.current != id {
-            self.current = id.into();
-            self.sent = 0;
-        }
-        let gap = if self.sent == 0 && self.said { "\n\n" } else { "" };
-        self.sent += text.len();
-        self.said = true;
-        out.push(Event::Text(format!("{gap}{text}")));
-    }
-
-    fn finish(&mut self, answer: &str, out: &mut Vec<Event>) {
-        if !self.said {
-            self.text("result", answer, out);
-        }
-        out.push(if self.said { Event::Done } else { Event::Failed(explain(self.cli, &self.model, "", "")) });
     }
 
     fn read(&mut self, v: &Value) -> Vec<Event> {
-        match self.cli {
-            Cli::Claude => self.read_claude(v),
-            Cli::Agy => self.read_agy(v),
+        match self {
+            Self::Claude(r) => r.read(v),
+            Self::Agy(r) => r.read(v),
         }
     }
 
-    fn read_claude(&mut self, v: &Value) -> Vec<Event> {
-        let mut out = vec![];
-        // What a subagent does belongs to the call that started it.
-        if v["parent_tool_use_id"].is_string() {
-            return out;
+    fn ask(&self) -> Option<asks::Ask> {
+        match self {
+            Self::Claude(r) => r.ask(),
+            Self::Agy(r) => r.ask(),
         }
-        match v["type"].as_str().unwrap_or("") {
-            "stream_event" => {
-                let ev = &v["event"];
-                match ev["type"].as_str().unwrap_or("") {
-                    "message_start" => {
-                        self.current = ev["message"]["id"].as_str().unwrap_or("message").into();
-                        self.sent = 0;
-                        if self.first_call.is_none() {
-                            self.first_call = claude_usage(&ev["message"]["usage"]);
-                        }
-                    }
-                    "content_block_delta" => {
-                        let id = self.current.clone();
-                        self.text(&id, ev["delta"]["text"].as_str().unwrap_or(""), &mut out);
-                        if let Some(t) = ev["delta"]["thinking"].as_str().filter(|t| !t.is_empty()) {
-                            out.push(Event::Note(t.into()));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            "assistant" => {
-                let msg = &v["message"];
-                if v["is_api_error_message"] == true || v["error"].is_string() {
-                    self.api_error = Some(format!("{} {}", v["error"].as_str().unwrap_or(""), text_of(&msg["content"])));
-                    return out;
-                }
-                let id = msg["id"].as_str().unwrap_or("message").to_string();
-                // With partial messages on, its words already came in as deltas.
-                let streamed = self.current == id;
-                for b in msg["content"].as_array().into_iter().flatten() {
-                    match b["type"].as_str().unwrap_or("") {
-                        "text" if !streamed || self.sent == 0 => self.text(&id, b["text"].as_str().unwrap_or(""), &mut out),
-                        "thinking" if !streamed => out.extend(b["thinking"].as_str().filter(|t| !t.is_empty()).map(|t| Event::Note(t.into()))),
-                        "tool_use" => out.push(tool_note(self.cli, b["name"].as_str().unwrap_or(""), &b["input"])),
-                        _ => {}
-                    }
-                }
-            }
-            "user" => {
-                for b in v["message"]["content"].as_array().into_iter().flatten() {
-                    if b["type"] == "tool_result" && b["is_error"] == true {
-                        out.push(tool_error(&b["content"]));
-                    }
-                }
-            }
-            "system" if v["subtype"] == "api_retry" => {
-                let why = v["error"].as_str().unwrap_or("no answer").replace('_', " ");
-                out.push(Event::Note(format!("\nClaude Code is trying again ({why}, {} of {})\n", v["attempt"], v["max_retries"])));
-            }
-            "result" => {
-                self.total = claude_usage(&v["usage"]).or(self.total);
-                let denied: Vec<String> = v["permission_denials"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|d| format!("{} {}", d["tool_name"].as_str().unwrap_or("tool"), target(&d["tool_input"])).trim().to_string())
-                    .collect();
-                if !denied.is_empty() {
-                    out.push(self.blocked(&clip(&denied.join(", "), 400)));
-                }
-                let errors = v["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
-                let answer = v["result"].as_str().unwrap_or("");
-                if v["is_error"] == true || v["subtype"].as_str().is_some_and(|s| s.starts_with("error")) {
-                    let kind = self.api_error.take().unwrap_or_default();
-                    let text = if answer.is_empty() { &errors } else { answer };
-                    out.push(Event::Failed(explain(self.cli, &self.model, &kind, text)));
-                } else {
-                    self.finish(answer, &mut out);
-                }
-            }
-            _ => {}
-        }
-        out
     }
 
-    fn blocked(&self, what: &str) -> Event {
-        let label = self.cli.label();
-        let fix = match self.access {
-            Some(Access::Ask) => "Vouy is set to Ask, and it can't ask you from here. Switch to Auto to let it work.".to_string(),
-            _ => format!("Allow it in {label}'s own permission settings."),
-        };
-        Event::Note(format!("\n{label} wasn't allowed to do this: {what}. {fix}\n"))
-    }
-
-    fn read_agy(&mut self, v: &Value) -> Vec<Event> {
-        let mut out = vec![];
-        match v["event"].as_str().unwrap_or("") {
-            "step_update" => {
-                let s = &v["step_update"];
-                let id = format!("{}#{}", s["conversation_id"].as_str().unwrap_or(""), s["step_index"]);
-                let done = s["state"] == "DONE";
-                if self.first_call.is_none() && s["step_type"] == "agent_response" {
-                    self.first_call = agy_usage(&s["usage"]);
-                }
-                match s["step_type"].as_str().unwrap_or("") {
-                    "agent_response" => {
-                        let text = s["text_delta"].as_str().unwrap_or("");
-                        // The last update may repeat the whole step.
-                        let repeat = done && self.current == id && self.sent > 0 && text.len() == self.sent;
-                        if !repeat {
-                            self.text(&id, text, &mut out);
-                        }
-                    }
-                    "tool" => {
-                        let info = &s["tool_info"];
-                        let known = info["parameters"].as_object().is_some_and(|p| !p.is_empty());
-                        if (known || done) && self.shown_tools.insert(id) {
-                            let name = info["name"].as_str().or_else(|| s["tool_name"].as_str()).unwrap_or("");
-                            out.push(tool_note(self.cli, name, &info["parameters"]));
-                        }
-                        if done && let Some(m) = info["error"]["message"].as_str() {
-                            out.push(tool_error(&json!(m)));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            "result" => {
-                let r = &v["result"];
-                self.total = agy_usage(&r["usage"]).or(self.total);
-                if r["status"] == "SUCCESS" {
-                    self.finish(r["response"].as_str().unwrap_or(""), &mut out);
-                } else {
-                    let text = r["error"].as_str().unwrap_or_else(|| r["status"].as_str().unwrap_or(""));
-                    out.push(Event::Failed(explain(self.cli, &self.model, "", text)));
-                }
-            }
-            _ => {}
+    fn answered(&mut self, choice: Option<String>) -> Vec<Event> {
+        match self {
+            Self::Claude(r) => r.answered(choice),
+            Self::Agy(r) => r.answered(choice),
         }
-        out
     }
-}
 
-fn claude_usage(u: &Value) -> Option<Usage> {
-    let n = |k: &str| u[k].as_u64().unwrap_or(0);
-    let cached = n("cache_read_input_tokens");
-    let usage = Usage { prompt: n("input_tokens") + n("cache_creation_input_tokens") + cached, cached, output: n("output_tokens") };
-    (usage.prompt > 0).then_some(usage)
-}
+    fn usage(&self) -> Option<Usage> {
+        match self {
+            Self::Claude(r) => r.usage(),
+            Self::Agy(r) => r.usage(),
+        }
+    }
 
-fn agy_usage(u: &Value) -> Option<Usage> {
-    let n = |k: &str| u[k].as_u64().unwrap_or(0);
-    let (input, cached, output) = (n("input_tokens"), n("cache_read_tokens"), n("output_tokens"));
-    // The docs don't say whether the input holds the cached part. The total does.
-    let apart = cached > 0 && n("total_tokens") >= input + cached + output;
-    let usage = Usage { prompt: if apart { input + cached } else { input }, cached, output };
-    (usage.prompt > 0).then_some(usage)
+    /// Subagents still work after the answer, or it is about to say what they
+    /// found.
+    fn more(&self) -> bool {
+        matches!(self, Self::Claude(r) if r.working() || r.follows())
+    }
+
+    fn working(&self) -> bool {
+        matches!(self, Self::Claude(r) if r.working())
+    }
+
+    fn api_error(&mut self) -> String {
+        match self {
+            Self::Claude(r) => r.api_error().unwrap_or_default(),
+            Self::Agy(_) => String::new(),
+        }
+    }
+
+    /// A line that means it went on by itself after its answer.
+    fn unasked(&self, line: &[u8]) -> bool {
+        matches!(self, Self::Claude(_)) && serde_json::from_slice::<Value>(line).is_ok_and(|v| matches!(v["type"].as_str(), Some("assistant" | "stream_event" | "result" | "control_request")))
+    }
 }
 
 /// The reply to the engine. Headers wait for the first words, so a failure
@@ -982,6 +943,8 @@ struct Reply<'a> {
     open: bool,
     wrote: Instant,
     text: String,
+    /// Bytes of steps sent so far. See `frames::fit`.
+    steps: usize,
 }
 
 impl Reply<'_> {
@@ -1009,12 +972,18 @@ impl Reply<'_> {
 
     fn send(&mut self, event: &Event) -> std::io::Result<()> {
         match event {
-            Event::Text(t) if self.streaming => self.delta(json!({"content": t})),
-            Event::Note(t) if self.streaming => self.delta(json!({"reasoning_content": t})),
             Event::Text(t) => {
                 self.text.push_str(t);
-                Ok(())
+                if self.streaming { self.delta(json!({"content": t})) } else { Ok(()) }
             }
+            Event::Note(t) if self.streaming => self.delta(json!({"reasoning_content": frames::clean(t)})),
+            Event::Step(u) if self.streaming => match frames::fit(u, self.steps) {
+                Some(frame) => {
+                    self.steps += frame.len();
+                    self.delta(json!({"reasoning_content": frame}))
+                }
+                None => Ok(()),
+            },
             _ => Ok(()),
         }
     }
@@ -1129,12 +1098,9 @@ fn read_lines(out: std::process::ChildStdout) -> std::sync::mpsc::Receiver<Vec<u
     rx
 }
 
-fn spawn(plan: &Plan, input: String, images: Option<&Path>) -> Result<Running, Failure> {
+fn spawn(plan: &Plan) -> Result<Running, Failure> {
     let mut cmd = crate::engine::silent_cmd(&plan.bin);
     cmd.args(arguments(plan));
-    if let Some(dir) = images {
-        cmd.arg("--add-dir").arg(dir);
-    }
     // An app opened from the desktop has a short PATH, and an npm install needs
     // the `node` that sits next to it.
     let mut path: Vec<PathBuf> = plan.bin.parent().map(Path::to_path_buf).into_iter().collect();
@@ -1148,130 +1114,310 @@ fn spawn(plan: &Plan, input: String, images: Option<&Path>) -> Result<Running, F
     cmd.env_remove("CLAUDECODE").env_remove("CLAUDE_CODE_ENTRYPOINT");
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut child = cmd
+    let child = cmd
         .current_dir(&plan.folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Failure { code: "cli_not_started", message: format!("Couldn't start {}: {e}", plan.cli.label()) })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(input.as_bytes());
-        });
-    }
     let guard = crate::lifeline::guard(&child);
     Ok(Running { child, _guard: guard })
 }
 
-fn run(plan: &Plan, parts: &[Part], reply: &mut Reply, limits: Limits) {
-    use std::sync::mpsc::RecvTimeoutError;
-    let mut images = None;
-    if plan.cli == Cli::Agy && parts.iter().any(|p| matches!(p, Part::Image { .. })) {
-        match TempDir::new() {
-            Ok(dir) => images = Some(dir),
-            Err(e) => return reply.fail(&Failure { code: "cli_images", message: format!("Couldn't save the images for Antigravity: {e}") }),
+/// A CLI and its pipes, for as long as it knows the conversation.
+struct Live {
+    running: Running,
+    driver: Driver,
+    to: std::sync::mpsc::Sender<Value>,
+    lines: std::sync::mpsc::Receiver<Vec<u8>>,
+    stderr: std::sync::Arc<Mutex<Vec<u8>>>,
+}
+
+impl Live {
+    fn start(plan: &Plan) -> Result<Self, Failure> {
+        let mut running = spawn(plan)?;
+        let pipes = (running.child.stdin.take(), running.child.stdout.take(), running.child.stderr.take());
+        let (Some(mut stdin), Some(out), Some(err)) = pipes else {
+            return Err(Failure { code: "cli_not_started", message: format!("Couldn't start {}.", plan.cli.label()) });
+        };
+        // Its own thread, so a CLI that doesn't read can't hold up the rest.
+        let (to, lines) = std::sync::mpsc::channel::<Value>();
+        std::thread::spawn(move || {
+            for line in lines {
+                if stdin.write_all(format!("{line}\n").as_bytes()).and_then(|_| stdin.flush()).is_err() {
+                    break;
+                }
+            }
+        });
+        if plan.cli == Cli::Claude {
+            let _ = to.send(json!({"type": "control_request", "request_id": "vouy", "request": {"subtype": "initialize"}}));
+        }
+        Ok(Self { running, driver: Driver::new(plan), to, lines: read_lines(out), stderr: collect_stderr(err) })
+    }
+
+    fn said_on_stderr(&self) -> String {
+        String::from_utf8_lossy(&self.stderr.lock().unwrap_or_else(|e| e.into_inner())).trim().to_string()
+    }
+
+    /// Whether it is still there and did nothing since its answer.
+    fn ready(&mut self) -> bool {
+        if !matches!(self.running.child.try_wait(), Ok(None)) {
+            return false;
+        }
+        while let Ok(line) = self.lines.try_recv() {
+            if self.driver.unasked(&line) {
+                return false;
+            }
+            if let Ok(v) = serde_json::from_slice(&line) {
+                let _ = self.driver.read(&v);
+            }
+        }
+        true
+    }
+}
+
+struct Warm {
+    key: u64,
+    knows: u64,
+    since: Instant,
+    live: Live,
+}
+
+static WARM: Mutex<Vec<Warm>> = Mutex::new(Vec::new());
+
+fn warm() -> std::sync::MutexGuard<'static, Vec<Warm>> {
+    WARM.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn take_warm(key: u64, knows: u64) -> Option<Live> {
+    let found = {
+        let mut all = warm();
+        let at = all.iter().position(|w| w.key == key && w.knows == knows)?;
+        all.remove(at)
+    };
+    let mut live = found.live;
+    live.ready().then_some(live)
+}
+
+fn keep_warm(w: Warm) {
+    let old = {
+        let mut all = warm();
+        all.push(w);
+        let extra = all.len().saturating_sub(WARM_MOST);
+        all.drain(..extra).collect::<Vec<_>>()
+    };
+    // Stopping one takes a moment, so not under the lock.
+    drop(old);
+    std::thread::spawn(|| {
+        std::thread::sleep(WARM_FOR + Duration::from_secs(1));
+        let old: Vec<Warm> = {
+            let mut all = warm();
+            let (old, young) = std::mem::take(&mut *all).into_iter().partition(|w| w.since.elapsed() >= WARM_FOR);
+            *all = young;
+            old
+        };
+        drop(old);
+    });
+}
+
+fn key_of(plan: &Plan, notes: &str) -> u64 {
+    let what = [plan.bin.to_string_lossy().into_owned(), plan.folder.to_string_lossy().into_owned(), plan.model.clone(), format!("{:?} {:?} {:?}", plan.effort, plan.access, arguments(plan)), notes.to_string()];
+    what.iter().fold(0, |h, w| mix(h, "", w))
+}
+
+/// Set once the installed Claude Code refused the newest options.
+static OLD_CLAUDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+enum End {
+    Done,
+    Gone,
+    Failed(Failure),
+}
+
+fn run(plan: &mut Plan, turn: &Turn, reply: &mut Reply, limits: Limits) {
+    let key = key_of(plan, &turn.notes);
+    let known = turn.before.filter(|_| !turn.fresh.is_empty()).and_then(|b| take_warm(key, b));
+    let (mut live, parts) = match known {
+        Some(live) => (live, &turn.fresh),
+        None => match Live::start(plan) {
+            Ok(live) => (live, &turn.parts),
+            Err(f) => return reply.fail(&f),
+        },
+    };
+    let mut end = answer(plan, &mut live, parts, reply, limits);
+    if let End::Failed(f) = &end
+        && f.code == "cli_outdated" && plan.newest && !reply.open
+    {
+        OLD_CLAUDE.store(true, Ordering::Relaxed);
+        plan.newest = false;
+        live = match Live::start(plan) {
+            Ok(live) => live,
+            Err(f) => return reply.fail(&f),
+        };
+        end = answer(plan, &mut live, &turn.parts, reply, limits);
+    }
+    match end {
+        End::Done => {
+            let _ = reply.done(live.driver.usage());
+            if !plan.words_only && matches!(live.running.child.try_wait(), Ok(None)) {
+                keep_warm(Warm { key: key_of(plan, &turn.notes), knows: mix(turn.all, "assistant", &format!("{} 0 ", reply.text)), since: Instant::now(), live });
+            }
+        }
+        End::Failed(f) => reply.fail(&f),
+        End::Gone => {
+            if let Driver::Agy(r) = &live.driver && let Some(stop) = r.cancel() {
+                let _ = live.to.send(stop);
+                std::thread::sleep(TICK);
+            }
         }
     }
-    let dir = images.as_ref().map(|d| d.0.as_path());
-    let started = input_line(plan.cli, parts, dir.unwrap_or(Path::new("")))
-        .map_err(|message| Failure { code: "cli_images", message })
-        .and_then(|input| spawn(plan, input, dir));
-    let mut running = match started {
-        Ok(r) => r,
-        Err(f) => return reply.fail(&f),
-    };
-    let stderr = running.child.stderr.take().map(collect_stderr);
-    let said_on_stderr = || stderr.as_ref().map(|s| String::from_utf8_lossy(&s.lock().unwrap_or_else(|e| e.into_inner())).trim().to_string()).unwrap_or_default();
-    let Some(lines) = running.child.stdout.take().map(read_lines) else { return };
+}
 
-    let mut reader = Reader::new(plan.cli, &plan.model, plan.access);
+/// One message and all that follows from it.
+fn answer(plan: &Plan, live: &mut Live, parts: &[Part], reply: &mut Reply, limits: Limits) -> End {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+    let _ = live.to.send(live.driver.start(parts));
     let begun = Instant::now();
     let (mut heard, mut checked) = (begun, begun);
     let (mut any, mut done) = (false, false);
     let mut plain = String::new();
+    let mut open: Option<(asks::Open, Instant)> = None;
+    let over = |id: &str| Event::Step(json!({"sessionUpdate": "cli_ask_over", "id": id}));
     loop {
-        let line = lines.recv_timeout(TICK);
+        let line = live.lines.recv_timeout(TICK);
         if checked.elapsed() >= TICK {
             checked = Instant::now();
             if reply.client_gone() {
-                return;
+                return End::Gone;
             }
             let due = if reply.open { reply.wrote.elapsed() >= KEEPALIVE } else { begun.elapsed() >= HEADERS_BY };
             if reply.streaming && due && reply.write(": still working\n\n").is_err() {
-                return;
+                return End::Gone;
             }
         }
-        match line {
+        let mut events = match line {
             Ok(line) => {
                 heard = Instant::now();
                 any = true;
-                let Ok(v) = serde_json::from_slice::<Value>(&line) else {
-                    // Not an event: a warning, or a CLI too old for this format.
-                    if plain.len() < 2000 {
-                        plain.push_str(&String::from_utf8_lossy(&line));
-                    }
-                    continue;
-                };
-                for event in reader.read(&v) {
-                    match event {
-                        Event::Done => done = true,
-                        Event::Failed(f) => return reply.fail(&f),
-                        e => {
-                            if reply.send(&e).is_err() {
-                                return;
-                            }
+                match serde_json::from_slice::<Value>(&line) {
+                    Ok(v) => live.driver.read(&v),
+                    Err(_) => {
+                        // Not an event: a warning, or a CLI too old for this format.
+                        if plain.len() < 2000 {
+                            plain.push_str(&String::from_utf8_lossy(&line));
                         }
+                        vec![]
                     }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
                 let quiet = heard.elapsed();
-                if done && quiet >= limits.settle {
-                    break;
+                if done && quiet >= limits.settle && !live.driver.working() {
+                    return End::Done;
                 }
-                if !done && quiet >= if any { limits.idle } else { limits.start } {
-                    running.stop();
-                    let mut f = explain(plan.cli, &plan.model, "", &said_on_stderr());
+                if open.is_none() && quiet >= if any { limits.idle } else { limits.start } {
+                    if done {
+                        return End::Done;
+                    }
+                    live.running.stop();
+                    let mut f = explain(plan.cli, &plan.model, "", &live.said_on_stderr());
                     if f.code == "cli_failed" {
                         f = Failure { code: "cli_timeout", message: format!("{} said nothing for {} minutes, so Vouy stopped it. Send again to retry.", plan.cli.label(), (quiet.as_secs() / 60).max(1)) };
                     }
-                    return reply.fail(&f);
+                    return End::Failed(f);
+                }
+                vec![]
+            }
+            Err(RecvTimeoutError::Disconnected) if done => return End::Done,
+            Err(RecvTimeoutError::Disconnected) => {
+                live.running.stop();
+                let (kind, err) = (live.driver.api_error(), live.said_on_stderr());
+                return End::Failed(explain(plan.cli, &plan.model, &kind, if err.is_empty() { &plain } else { &err }));
+            }
+        };
+
+        if let Some((ask, since)) = &open {
+            heard = Instant::now();
+            let choice = match ask.reply.try_recv() {
+                Ok(choice) => Some(choice),
+                Err(TryRecvError::Disconnected) => Some(None),
+                Err(TryRecvError::Empty) if !ask.shown() && since.elapsed() >= SHOWN_BY => {
+                    events.push(over(ask.id()));
+                    events.push(Event::Step(json!({"sessionUpdate": "notice", "severity": "warning", "title": format!("{} needed your OK, and nobody could answer here.", plan.cli.label())})));
+                    Some(None)
+                }
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(choice) = choice {
+                open = None;
+                events.extend(live.driver.answered(choice));
+            }
+        }
+        for event in events {
+            match event {
+                Event::Done => done = true,
+                Event::Failed(f) => return End::Failed(f),
+                Event::Send(v) => {
+                    let _ = live.to.send(v);
+                }
+                Event::Withdrawn => {
+                    if let Some((ask, _)) = open.take()
+                        && reply.send(&over(ask.id())).is_err()
+                    {
+                        return End::Gone;
+                    }
+                }
+                e => {
+                    done = false;
+                    if reply.send(&e).is_err() {
+                        return End::Gone;
+                    }
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if open.is_none()
+            && let Some(ask) = live.driver.ask()
+        {
+            let shown = asks::Open::new(&ask).filter(|_| reply.streaming);
+            match shown {
+                Some((asked, update)) => {
+                    if reply.delta(json!({"reasoning_content": frames::wrap(&update)})).is_err() {
+                        return End::Gone;
+                    }
+                    open = Some((asked, Instant::now()));
+                }
+                None => {
+                    for event in live.driver.answered(None) {
+                        if let Event::Send(v) = event {
+                            let _ = live.to.send(v);
+                        }
+                    }
+                }
+            }
+        }
+        if done && !live.driver.more() {
+            return End::Done;
         }
     }
-    running.stop();
-    let err = said_on_stderr();
-    if done {
-        if plan.cli == Cli::Agy && let Some(denied) = err.lines().find(|l| l.to_ascii_lowercase().contains("denied")) {
-            let _ = reply.send(&reader.blocked(&clip(denied.trim(), 300)));
-        }
-        let _ = reply.done(reader.usage());
-        return;
-    }
-    let kind = reader.api_error.take().unwrap_or_default();
-    reply.fail(&explain(plan.cli, &plan.model, &kind, if err.is_empty() { &plain } else { &err }));
 }
 
-/// Whether this Antigravity can be driven at all, and has `--no-server`.
-fn agy_flags(bin: &Path) -> Result<bool, Failure> {
-    static SEEN: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
-    let seen = SEEN.get_or_init(Default::default);
-    if let Some(known) = seen.lock().unwrap_or_else(|e| e.into_inner()).get(bin) {
-        return Ok(*known);
+/// Whether this Antigravity has the protocol server Vouy drives it through.
+fn agy_ready(bin: &Path) -> Result<(), Failure> {
+    static SEEN: Mutex<Option<PathBuf>> = Mutex::new(None);
+    let seen = || SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen().as_deref() == Some(bin) {
+        return Ok(());
     }
     let out = crate::engine::silent_cmd(bin).arg("--help").stdin(Stdio::null()).output();
     let out = out.map_err(|e| Failure { code: "cli_not_started", message: format!("Couldn't start Antigravity: {e}") })?;
     let help = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     // Not kept when it is too old, so an update counts at once.
-    if !help.contains("--input-format") {
+    if !help.lines().any(|l| l.trim_start().starts_with("acp ")) {
         return Err(explain(Cli::Agy, "", "unknown flag", ""));
     }
-    let no_server = help.contains("--no-server");
-    seen.lock().unwrap_or_else(|e| e.into_inner()).insert(bin.to_path_buf(), no_server);
-    Ok(no_server)
+    *seen() = Some(bin.to_path_buf());
+    Ok(())
 }
 
 fn complete(stream: &mut TcpStream, route: Option<Cli>, body: &[u8]) {
@@ -1300,15 +1446,11 @@ fn complete(stream: &mut TcpStream, route: Option<Cli>, body: &[u8]) {
         Ok(f) => f,
         Err(e) => return bad(stream, "invalid_request_error", e),
     };
-    let no_server = match cli {
-        Cli::Claude => false,
-        Cli::Agy => match agy_flags(&bin) {
-            Ok(n) => n,
-            Err(f) => return bad(stream, f.code, f.message),
-        },
-    };
+    if cli == Cli::Agy && let Err(f) = agy_ready(&bin) {
+        return bad(stream, f.code, f.message);
+    }
     let effort = req["reasoning_effort"].as_str().or_else(|| req["reasoning"]["effort"].as_str()).and_then(|e| effort_for(cli, &model, e.trim()));
-    let plan = Plan {
+    let mut plan = Plan {
         cli,
         bin,
         effort,
@@ -1316,7 +1458,7 @@ fn complete(stream: &mut TcpStream, route: Option<Cli>, body: &[u8]) {
         folder,
         access: turn.access,
         words_only: req["tools"].as_array().is_none_or(Vec::is_empty),
-        no_server,
+        newest: !OLD_CLAUDE.load(Ordering::Relaxed),
         model,
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -1330,8 +1472,9 @@ fn complete(stream: &mut TcpStream, route: Option<Cli>, body: &[u8]) {
         open: false,
         wrote: Instant::now(),
         text: String::new(),
+        steps: 0,
     };
-    run(&plan, &turn.parts, &mut reply, LIMITS);
+    run(&mut plan, &turn, &mut reply, LIMITS);
 }
 
 fn models(route: Option<Cli>) -> Value {
@@ -1375,10 +1518,43 @@ fn serve(mut stream: TcpStream, secret: &str) {
 mod tests {
     use super::*;
 
-    fn events(cli: Cli, lines: &[Value]) -> (Vec<Event>, Reader) {
-        let mut r = Reader::new(cli, "m", Some(Access::Ask));
+    /// A private folder, gone when the test is over.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("vouy-cli-{}", random_hex(8).unwrap()));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn events(lines: &[Value]) -> (Vec<Event>, claude::Reader) {
+        let mut r = claude::Reader::new("m", Some(Access::Ask));
         let out = lines.iter().flat_map(|l| r.read(l)).collect();
         (out, r)
+    }
+
+    fn steps(events: &[Event]) -> Vec<&Value> {
+        events.iter().filter_map(|e| if let Event::Step(u) = e { Some(u) } else { None }).collect()
+    }
+
+    fn words(events: &[Event]) -> String {
+        events.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect()
+    }
+
+    fn sent(events: &[Event]) -> Vec<&Value> {
+        events.iter().filter_map(|e| if let Event::Send(v) = e { Some(v) } else { None }).collect()
+    }
+
+    fn recorded(text: &str) -> Vec<Value> {
+        text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
     }
 
     fn delta(text: &str) -> Value {
@@ -1419,8 +1595,33 @@ mod tests {
         .unwrap();
         assert_eq!(t.folder.as_deref(), Some("/a/b & c's"));
         assert_eq!(t.access, Some(Access::Ask));
-        let Part::Text(text) = &t.parts[0] else { panic!() };
-        assert!(text.contains("Project rules") && !text.contains("permission mode is ask"));
+        assert!(t.notes.contains("Project rules") && !t.notes.contains("permission mode is ask"));
+    }
+
+    #[test]
+    fn a_change_of_access_or_folder_counts_at_once() {
+        let first = json!({"role": "system", "content": "Runtime context: permission mode is full access. More."});
+        let note = "<vouy-context-update>\nThe runtime context changed.\n\n<vouy-turn-context>\ncurrent_directory: /b\n</vouy-turn-context>\n\nRuntime context: permission mode is ask. More.\n</vouy-context-update>";
+        let t = build_turn(&[first.clone(), json!({"role": "user", "content": format!("go on\n\n{note}")})]).unwrap();
+        assert_eq!((t.access, t.folder.as_deref()), (Some(Access::Ask), Some("/b")));
+        assert_eq!(t.fresh, [Part::Text("go on".into())]);
+        // Not at the end, so not the engine's.
+        let t = build_turn(&[first, json!({"role": "user", "content": format!("{note} go on")})]).unwrap();
+        assert_eq!(t.access, Some(Access::Full));
+    }
+
+    #[test]
+    fn a_cli_is_reused_only_for_the_same_conversation() {
+        let user = |t: &str| json!({"role": "user", "content": t});
+        let you = |t: &str| json!({"role": "assistant", "content": t});
+        let one = build_turn(&[user("first")]).unwrap();
+        assert_eq!(one.before, None);
+        let knows = mix(one.all, "assistant", &format!("{} 0 ", "Hello\n\nthere "));
+        let two = build_turn(&[user("first"), you("Hello\n\nthere"), user("second")]).unwrap();
+        assert_eq!(two.before, Some(knows));
+        assert_eq!(two.fresh, [Part::Text("second".into())]);
+        assert_ne!(build_turn(&[user("edited"), you("Hello\n\nthere"), user("second")]).unwrap().before, Some(knows));
+        assert_eq!(build_turn(&[user("a"), you("b"), json!({"role": "tool", "content": "c"}), user("d")]).unwrap().before, None);
     }
 
     #[test]
@@ -1433,33 +1634,26 @@ mod tests {
 
     #[test]
     fn a_prompt_never_starts_as_a_command_and_keeps_its_images() {
+        let step = frames::wrap(&json!({"sessionUpdate": "tool_call", "toolCallId": "a", "title": "Read", "rawInput": {"file_path": "/p/a"}}));
         let t = build_turn(&[
             json!({"role": "user", "content": "first"}),
-            json!({"role": "assistant", "content": "ok", "tool_calls": [{"function": {"name": "read", "arguments": "{}"}}]}),
+            json!({"role": "assistant", "content": "ok", "reasoning_content": format!("hm{step}"), "tool_calls": [{"function": {"name": "read", "arguments": "{}"}}]}),
             json!({"role": "tool", "content": "x".repeat(9000)}),
             json!({"role": "user", "content": [{"type": "text", "text": "/clear"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}),
         ])
         .unwrap();
-        assert_eq!(t.parts.len(), 2);
-        let Part::Text(text) = &t.parts[0] else { panic!() };
-        assert!(text.starts_with("[Note from Vouy]") && text.ends_with("[The user, now]\n/clear") && text.len() < 8000);
-        let line: Value = serde_json::from_str(&input_line(Cli::Claude, &t.parts, Path::new("")).unwrap()).unwrap();
-        assert_eq!(line["message"]["content"][1]["source"], json!({"type": "base64", "media_type": "image/png", "data": "AAAA"}));
-
-        let dir = TempDir::new().unwrap();
-        let line: Value = serde_json::from_str(&input_line(Cli::Agy, &t.parts, &dir.0).unwrap()).unwrap();
-        assert_eq!(line["event"], "user");
-        assert!(line["message"]["content"][1]["text"].as_str().unwrap().contains("image-1.png") && dir.0.join("image-1.png").is_file());
-        let path = dir.0.clone();
-        drop(dir);
-        assert!(!path.exists());
+        let text: String = t.parts.iter().filter_map(|p| if let Part::Text(t) = p { Some(t.as_str()) } else { None }).collect();
+        assert!(text.starts_with("[Note from Vouy]") && text.ends_with("[The user]\n/clear") && text.len() < 8000);
+        assert!(text.contains("Read /p/a") && !text.contains("hm"));
+        assert_eq!(blocks(Cli::Claude, &t.parts).last().unwrap()["source"], json!({"type": "base64", "media_type": "image/png", "data": "AAAA"}));
+        assert_eq!(blocks(Cli::Agy, &t.parts).last().unwrap(), &json!({"type": "image", "mimeType": "image/png", "data": "AAAA"}));
 
         assert!(build_turn(&[json!({"role": "system", "content": "x"})]).is_err());
         assert!(build_turn(&[json!({"role": "user", "content": [{"image_url": {"url": "data:image/svg+xml;base64,AA"}}]})]).is_err());
     }
 
     fn plan(cli: Cli, access: Option<Access>) -> Plan {
-        Plan { cli, bin: "x".into(), model: "m".into(), effort: None, folder: std::env::temp_dir(), access, trusted: false, words_only: false, no_server: true }
+        Plan { cli, bin: "x".into(), model: "m".into(), effort: None, folder: std::env::temp_dir(), access, trusted: false, words_only: false, newest: true }
     }
 
     #[test]
@@ -1472,16 +1666,19 @@ mod tests {
         }
         assert!(arguments(&plan(Cli::Claude, Some(Access::Ask))).join(" ").contains("--permission-mode manual"));
         assert!(arguments(&plan(Cli::Claude, Some(Access::Full))).join(" ").contains("--permission-mode auto"));
-        assert!(!arguments(&plan(Cli::Agy, Some(Access::Ask))).iter().any(|a| a == "--mode"));
+        for (access, mode) in [(Access::Ask, "default"), (Access::Auto, "auto"), (Access::Full, "auto")] {
+            let mut r = agy::Reader::new("m", None, Some(access), "/p");
+            r.start(vec![]);
+            let out = r.read(&json!({"id": 2, "result": {"sessionId": "s"}}));
+            assert!(sent(&out).iter().any(|v| v["method"] == "session/set_mode" && v["params"]["modeId"] == mode));
+        }
         assert!(arguments(&plan(Cli::Claude, None)).join(" ").contains("--setting-sources user"));
         assert!(!arguments(&Plan { trusted: true, ..plan(Cli::Claude, None) }).join(" ").contains("--setting-sources"));
-        // The prompt goes to stdin, where other users of the computer can't read it.
-        assert!(!arguments(&plan(Cli::Agy, None)).iter().any(|a| a == "-p"));
     }
 
     #[test]
     fn trust_is_exact() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new();
         let sub = dir.0.join("sub");
         std::fs::create_dir(&sub).unwrap();
         let yes = json!({"projects": {dir.0.to_string_lossy(): {"hasTrustDialogAccepted": true}}});
@@ -1494,55 +1691,130 @@ mod tests {
     }
 
     #[test]
-    fn claude_words_come_once_and_tools_are_notes() {
-        let (out, r) = events(
-            Cli::Claude,
-            &[
-                start("a", 10),
-                delta("Hel"),
-                delta("lo"),
-                json!({"type": "assistant", "message": {"id": "a", "content": [{"type": "text", "text": "Hello"}]}}),
-                json!({"type": "assistant", "message": {"id": "a", "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "/p/a.rs"}}]}}),
-                json!({"type": "assistant", "parent_tool_use_id": "t1", "message": {"id": "s", "content": [{"type": "text", "text": "subagent"}]}}),
-                json!({"type": "user", "message": {"content": [{"type": "tool_result", "is_error": true, "content": "No such file\nmore"}]}}),
-                start("b", 5000),
-                delta("Done"),
-                json!({"type": "result", "subtype": "success", "is_error": false, "result": "Done", "usage": {"input_tokens": 5010, "cache_read_input_tokens": 200, "output_tokens": 42}}),
-            ],
-        );
-        assert_eq!(
-            out,
-            [
-                Event::Text("Hel".into()),
-                Event::Text("lo".into()),
-                Event::Note("\nClaude Code · Read /p/a.rs\n".into()),
-                Event::Note("  failed: No such file\n".into()),
-                Event::Text("\n\nDone".into()),
-                Event::Done,
-            ]
-        );
+    fn claude_words_come_once() {
+        let (out, r) = events(&[
+            start("a", 10),
+            delta("Hel"),
+            delta("lo"),
+            json!({"type": "assistant", "message": {"id": "a", "content": [{"type": "text", "text": "Hello"}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": "t1", "message": {"id": "s", "content": [{"type": "text", "text": "subagent"}]}}),
+            start("b", 5000),
+            delta("Done"),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "Done", "usage": {"input_tokens": 5010, "cache_read_input_tokens": 200, "output_tokens": 42}}),
+        ]);
+        assert_eq!(out, [Event::Text("Hel".into()), Event::Text("lo".into()), Event::Text("\n\nDone".into()), Event::Done]);
         // The first call's prompt, not the sum of both, and the whole output.
         assert_eq!(r.usage(), Some(Usage { prompt: 110, cached: 100, output: 42 }));
     }
 
     #[test]
+    fn a_recorded_claude_run_shows_every_step() {
+        let mut r = claude::Reader::new("haiku", Some(Access::Ask));
+        let (mut out, mut turns) = (vec![], vec![]);
+        for line in recorded(include_str!("cli_bridge/fixtures/claude.jsonl")) {
+            out.extend(r.read(&line));
+            while let Some(ask) = r.ask() {
+                let choice = if ask.question { "Red" } else { "deny" };
+                assert!(ask.options.as_array().unwrap().iter().any(|o| o["optionId"] == choice), "{ask:?}");
+                out.extend(r.answered(Some(choice.into())));
+            }
+            if out.last() == Some(&Event::Done) {
+                turns.push(std::mem::take(&mut out));
+                r.next_turn();
+            }
+        }
+        let [first, second] = &turns[..] else { panic!("{} turns", turns.len()) };
+        assert_eq!(words(second), "Beta");
+        let ups = steps(first);
+        assert_eq!((ups[0]["name"].as_str(), ups[0]["model"].as_str()), (Some("Claude Code"), Some("claude-haiku-5-5")));
+        let calls: Vec<_> = ups.iter().filter(|u| u["sessionUpdate"] == "tool_call").collect();
+        assert_eq!(calls.iter().map(|u| u["name"].as_str().unwrap()).collect::<Vec<_>>(), ["Read", "Bash", "Write", "subagent", "Bash"]);
+        let end = |i: usize| *ups.iter().rfind(|u| u["sessionUpdate"] == "tool_call_update" && u["toolCallId"] == calls[i]["toolCallId"]).unwrap();
+        assert_eq!(end(0)["content"][0]["content"]["text"], "1\talpha\n2\tbeta\n3");
+        assert_eq!((end(1)["status"].as_str(), end(1)["content"][0]["content"]["text"].as_str()), (Some("completed"), Some("hi")));
+        assert_eq!((calls[2]["kind"].as_str(), calls[2]["content"][0]["newText"].as_str(), end(2)["status"].as_str()), (Some("edit"), Some("x"), Some("failed")));
+        // The subagent's report without the notes around it, and its own step under it.
+        assert!(end(3)["content"][0]["content"]["text"].as_str().unwrap().starts_with("ok\n"));
+        assert_eq!(end(3)["_meta"]["vouy"]["tokens"], 13994);
+        assert_eq!(calls[4]["_meta"]["vouy"]["parent"], calls[3]["toolCallId"]);
+        let replies = sent(first);
+        assert_eq!(replies[0]["response"]["response"]["behavior"], "deny");
+        assert_eq!(replies[1]["response"]["response"]["updatedInput"]["answers"]["Do you like red or blue?"], "Red");
+        // The user said no on the card, so it isn't told again.
+        assert!(!ups.iter().any(|u| u["sessionUpdate"] == "notice"));
+    }
+
+    #[test]
+    fn a_recorded_antigravity_run_shows_every_step() {
+        let mut r = agy::Reader::new("m", None, Some(Access::Ask), "/p");
+        assert_eq!(r.start(vec![json!({"type": "text", "text": "one"})])["method"], "initialize");
+        let (mut out, mut turns) = (vec![], vec![]);
+        for line in recorded(include_str!("cli_bridge/fixtures/agy.jsonl")) {
+            out.extend(r.read(&line));
+            if let Some(ask) = r.ask() {
+                let edit = ask.call["kind"] == "edit";
+                out.extend(r.answered(Some(if edit { "deny" } else { "allow" }.into())));
+            }
+            if out.last() == Some(&Event::Done) {
+                turns.push((std::mem::take(&mut out), r.usage()));
+                assert_eq!(r.start(vec![json!({"type": "text", "text": "two"})])["method"], "session/prompt");
+            }
+        }
+        let [(first, used), (second, _)] = &turns[..] else { panic!("{} turns", turns.len()) };
+        assert_eq!(words(second), "beta");
+        assert_eq!(words(first), "You said no, so I stopped here.");
+        assert_eq!(used.unwrap(), Usage { prompt: 14387, cached: 0, output: 676 });
+        let calls: Vec<_> = steps(first).into_iter().filter(|u| u["sessionUpdate"] == "tool_call").collect();
+        assert_eq!(calls.iter().map(|u| u["name"].as_str().unwrap()).collect::<Vec<_>>(), ["read_file", "run_command", "write_file"]);
+        assert_eq!((calls[0]["rawInput"]["path"].as_str(), calls[1]["rawInput"]["command"].as_str()), (Some("/p/notes.txt"), Some("echo hi")));
+        let ends: Vec<_> = steps(first).into_iter().filter(|u| u["sessionUpdate"] == "tool_call_update").collect();
+        assert_eq!(ends.iter().map(|u| u["status"].as_str().unwrap()).collect::<Vec<_>>(), ["completed", "completed", "failed"]);
+        assert_eq!(ends[1]["content"][0]["content"]["text"], "hi");
+        assert!(sent(first).iter().any(|v| v["method"] == "session/prompt"));
+        assert!(first.iter().any(|e| matches!(e, Event::Note(n) if n.starts_with("Request dictates"))));
+    }
+
+    #[test]
+    fn a_list_claude_keeps_is_a_checklist() {
+        let call = |id: &str, name: &str, input: Value| json!({"type": "assistant", "message": {"id": "a", "content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}});
+        let (out, _) = events(&[
+            call("1", "TaskCreate", json!({"subject": "Check"})),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "1", "content": "ok"}]}, "tool_use_result": {"task": {"id": "7"}}}),
+            call("2", "TaskUpdate", json!({"taskId": "7", "status": "completed"})),
+            call("3", "TodoWrite", json!({"todos": [{"content": "One", "status": "in_progress"}]})),
+        ]);
+        let plans: Vec<_> = steps(&out).iter().map(|u| u["entries"][0].clone()).collect();
+        assert_eq!(plans, [json!({"content": "Check", "status": "pending"}), json!({"content": "Check", "status": "completed"}), json!({"content": "One", "status": "in_progress"})]);
+    }
+
+    #[test]
+    fn allowing_for_the_chat_never_reaches_the_users_settings() {
+        let (_, mut r) = events(&[json!({"type": "control_request", "request_id": "q", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "t", "input": {"command": "make"}, "permission_suggestions": [{"type": "addRules", "destination": "localSettings"}]}})]);
+        assert_eq!(r.ask().unwrap().call["rawInput"]["command"], "make");
+        let out = r.answered(Some("always".into()));
+        assert_eq!(sent(&out)[0]["response"]["response"]["updatedPermissions"][0]["destination"], "session");
+        let (_, mut r) = events(&[json!({"type": "control_request", "request_id": "q", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {}}})]);
+        assert_eq!(r.read(&json!({"type": "control_cancel_request", "request_id": "q"})), [Event::Withdrawn]);
+        assert!(r.ask().is_none());
+    }
+
+    #[test]
     fn an_error_is_never_an_answer() {
-        let (out, _) = events(
-            Cli::Claude,
-            &[
-                json!({"type": "assistant", "error": "model_not_found", "is_api_error_message": true, "message": {"id": "x", "content": [{"type": "text", "text": "There's an issue"}]}}),
-                json!({"type": "result", "subtype": "success", "is_error": true, "api_error_status": 404, "result": "There's an issue with the selected model (m)."}),
-            ],
-        );
+        let (out, _) = events(&[
+            json!({"type": "assistant", "error": "model_not_found", "is_api_error_message": true, "message": {"id": "x", "content": [{"type": "text", "text": "There's an issue"}]}}),
+            json!({"type": "result", "subtype": "success", "is_error": true, "api_error_status": 404, "result": "There's an issue with the selected model (m)."}),
+        ]);
         let [Event::Failed(f)] = &out[..] else { panic!("{out:?}") };
         assert_eq!(f.code, "model_not_found");
 
         // It ended well and said nothing.
-        let (out, _) = events(Cli::Claude, &[json!({"type": "result", "subtype": "success", "result": ""})]);
+        let (out, _) = events(&[json!({"type": "result", "subtype": "success", "result": ""})]);
         assert!(matches!(&out[..], [Event::Failed(_)]), "{out:?}");
-        let (out, _) = events(Cli::Claude, &[json!({"type": "result", "subtype": "error_during_execution", "errors": ["boom"]})]);
+        let (out, _) = events(&[json!({"type": "result", "subtype": "error_during_execution", "errors": ["boom"]})]);
         assert!(matches!(&out[..], [Event::Failed(f)] if f.message.contains("boom")), "{out:?}");
-        let (out, _) = events(Cli::Agy, &[json!({"event": "result", "result": {"status": "ERROR", "error": "RESOURCE_EXHAUSTED: weekly quota"}})]);
+        let mut r = agy::Reader::new("m", None, None, "/p");
+        r.start(vec![]);
+        let out = r.read(&json!({"id": 1, "error": {"code": -32000, "message": "RESOURCE_EXHAUSTED: weekly quota"}}));
         assert!(matches!(&out[..], [Event::Failed(f)] if f.code == "cli_usage_limit"), "{out:?}");
     }
 
@@ -1554,47 +1826,14 @@ mod tests {
         assert_eq!(code(Cli::Claude, "Prompt is too long"), "context_length_exceeded");
         assert_eq!(code(Cli::Claude, "error: unknown option '--input-format'"), "cli_outdated");
         assert_eq!(code(Cli::Agy, "invalid model selection (--model zzz)"), "model_not_found");
-        assert_eq!(code(Cli::Agy, "flag provided but not defined: -mode"), "cli_outdated");
         assert_eq!(target(&json!({"limit": 5, "FileToRead": "/p/a"})), "/p/a");
         assert!(explain(Cli::Agy, "m", "", "authentication required").message.contains("agy login"));
     }
 
     #[test]
-    fn what_was_refused_is_shown() {
-        let (out, _) = events(
-            Cli::Claude,
-            &[start("a", 1), delta("ok"), json!({"type": "result", "subtype": "success", "result": "ok", "permission_denials": [{"tool_name": "Bash", "tool_input": {"command": "rm x"}}]})],
-        );
-        assert!(matches!(&out[1], Event::Note(n) if n.contains("Bash rm x") && n.contains("Switch to Auto")), "{out:?}");
-    }
-
-    #[test]
-    fn agy_steps() {
-        let step = |v: Value| json!({"event": "step_update", "step_update": v});
-        let (out, r) = events(
-            Cli::Agy,
-            &[
-                json!({"event": "init", "init": {"cwd": "/p"}}),
-                step(json!({"step_index": 0, "state": "DONE", "step_type": "user_input", "text_delta": "hi"})),
-                step(json!({"step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_info": {"name": "view_file"}})),
-                step(json!({"step_index": 1, "state": "DONE", "step_type": "tool", "tool_info": {"name": "view_file", "parameters": {"AbsolutePath": "/p/a"}, "error": {"message": "nope"}}})),
-                step(json!({"step_index": 2, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "He"})),
-                step(json!({"step_index": 2, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "llo"})),
-                step(json!({"step_index": 2, "state": "DONE", "step_type": "agent_response", "text_delta": "Hello"})),
-                json!({"event": "result", "result": {"status": "SUCCESS", "response": "Hello", "usage": {"input_tokens": 50, "cache_read_tokens": 30, "output_tokens": 5, "total_tokens": 55}}}),
-            ],
-        );
-        assert_eq!(
-            out,
-            [
-                Event::Note("\nAntigravity · view_file /p/a\n".into()),
-                Event::Note("  failed: nope\n".into()),
-                Event::Text("He".into()),
-                Event::Text("llo".into()),
-                Event::Done,
-            ]
-        );
-        assert_eq!(r.usage(), Some(Usage { prompt: 50, cached: 30, output: 5 }));
+    fn what_claude_refused_by_itself_is_shown() {
+        let (out, _) = events(&[start("a", 1), delta("ok"), json!({"type": "result", "subtype": "success", "result": "ok", "permission_denials": [{"tool_name": "Bash", "tool_input": {"command": "rm x"}}]})]);
+        assert!(steps(&out)[0]["title"].as_str().unwrap().contains("Bash rm x"), "{out:?}");
     }
 
     #[test]
@@ -1644,7 +1883,7 @@ mod tests {
     #[cfg(unix)]
     fn fake(script: &str, limits: Limits, cli: Cli) -> (TcpStream, std::thread::JoinHandle<()>, TempDir) {
         use std::os::unix::fs::PermissionsExt;
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new();
         let bin = dir.0.join("cli");
         std::fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1652,10 +1891,10 @@ mod tests {
         let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         let mut server = l.accept().unwrap().0;
-        let plan = Plan { bin, folder: dir.0.clone(), ..plan(cli, Some(Access::Ask)) };
+        let mut plan = Plan { bin, folder: dir.0.clone(), ..plan(cli, Some(Access::Ask)) };
         let t = std::thread::spawn(move || {
-            let mut reply = Reply { stream: &mut server, id: "i".into(), now: 1, model: "m".into(), streaming: true, include_usage: true, open: false, wrote: Instant::now(), text: String::new() };
-            run(&plan, &[Part::Text("hi".into())], &mut reply, limits);
+            let mut reply = Reply { stream: &mut server, id: "i".into(), now: 1, model: "m".into(), streaming: true, include_usage: true, open: false, wrote: Instant::now(), text: String::new(), steps: 0 };
+            run(&mut plan, &build_turn(&[json!({"role": "user", "content": "hi"})]).unwrap(), &mut reply, limits);
         });
         (client, t, dir)
     }
@@ -1680,6 +1919,46 @@ printf '{"type":"result","subtype":"success","result":"x","usage":{"input_tokens
         t.join().unwrap();
         assert!(out.starts_with("HTTP/1.1 200") && out.contains(real.to_str().unwrap()), "{out}");
         assert!(out.contains(r#""finish_reason":"stop""#) && out.contains(r#""prompt_tokens":7"#) && out.trim_end().ends_with("[DONE]"), "{out}");
+    }
+
+    /// The whole way of a question: the CLI asks, the chat shows a card, the
+    /// user allows, the CLI gets it.
+    #[cfg(unix)]
+    #[test]
+    fn a_question_reaches_the_chat_and_its_answer_the_cli() {
+        let script = r#"read -r a; read -r b
+printf '{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"make"}}}\n'
+read -r c
+case "$c" in *'"behavior":"allow"'*) w=yes;; *) w=no;; esac
+printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"text":"%s"}}}\n' $w
+printf '{"type":"result","subtype":"success","result":"x"}\n'"#;
+        let (mut client, t, _dir) = fake(script, LIMITS, Cli::Claude);
+        let mut out = String::new();
+        let mut buf = [0u8; 4096];
+        while !out.contains("cli-ask-") {
+            let n = client.read(&mut buf).unwrap();
+            assert!(n > 0, "{out}");
+            out.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        let at = out.find("cli-ask-").unwrap();
+        let id = out[at..at + "cli-ask-".len() + 16].to_string();
+        assert!(ask_seen(&id));
+        assert!(answer_ask(&json!(id), &json!({"outcome": {"outcome": "selected", "optionId": "allow"}})));
+        assert!(!ask_seen(&id) && !answer_ask(&json!("1"), &Value::Null));
+        let rest = all(client);
+        t.join().unwrap();
+        assert!(rest.contains(r#""content":"yes""#), "{rest}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_older_claude_is_asked_without_the_newest_options() {
+        let script = r#"case "$*" in *thinking-display*) echo "error: unknown option '--thinking-display'" >&2; exit 1;; esac
+printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"text":"fine"}}}\n{"type":"result","subtype":"success","result":"x"}\n'"#;
+        let (client, t, _dir) = fake(script, LIMITS, Cli::Claude);
+        let out = all(client);
+        t.join().unwrap();
+        assert!(out.contains("fine") && out.contains("[DONE]"), "{out}");
     }
 
     #[cfg(unix)]

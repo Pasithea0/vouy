@@ -1165,7 +1165,6 @@ struct Bubble {
     pet: String,
     name: String,
     talk: Talk,
-    app: WeakEntity<VouyApp>,
     input: Entity<TextInput>,
     focus: FocusHandle,
     files: Vec<String>,
@@ -1211,7 +1210,6 @@ fn open_bubble(id: String, pet: Pet, view: Entity<PetView>, talk: Talk, chat: Op
             pet: id,
             name: pet.name.clone(),
             talk,
-            app,
             input,
             focus: cx.focus_handle(),
             files: vec![],
@@ -1537,7 +1535,7 @@ impl Render for Bubble {
         let wide = self.pill_width(window, cx);
         // One shape. Over the system's glass a thin coat of the menu colour keeps the
         // words readable on any wallpaper; without glass it is the plain colour.
-        let card = div().rounded(px(round)).overflow_hidden().map(|d| if native::GLASS { d.bg(gpui::Hsla::from(t.menu).opacity(if t.is_dark() { 0.55 } else { 0.78 })) } else { d.bg(t.menu).border_1().border_color(t.line_strong) }).child(self.body(wide, cx));
+        let card = div().rounded(px(round)).overflow_hidden().map(|d| if native::GLASS { d.bg(gpui::Hsla::from(t.menu).opacity(if t.is_dark() { 0.55 } else { 0.78 })) } else { d.bg(t.menu) }).child(self.body(wide, cx));
         let above = self.above;
         let (w, _) = self.size.get();
         let left = (self.tail - w / 2.).clamp(0., (f32::from(view.width) - w).max(0.));
@@ -1763,7 +1761,7 @@ impl VouyApp {
         );
         let sizes = div().flex().gap(px(2.)).children(pet::Size::ALL.map(|s| pick(format!("pet-size-{}", s.key()), s.label(), p.size == s, cx).on_click(set(Rc::new(move |p| p.size = s)))));
         let tones = div().flex().gap(px(2.)).children(pet::Tone::ALL.map(|s| pick(format!("pet-tone-{}", s.key()), s.label(), p.tone == s, cx).on_click(set(Rc::new(move |p| p.tone = s)))));
-        let wide = |i: &Entity<TextInput>, cx: &App| div().w(px(280.)).rounded(px(15.)).border_1().border_color(t.line_strong).child(crate::ui::field(i, cx)).into_any_element();
+        let wide = |i: &Entity<TextInput>, cx: &App| div().w(px(280.)).child(crate::ui::field(i, cx)).into_any_element();
         let mut rows = vec![div().py(px(12.)).child(looks).into_any_element()];
         rows.push(self.row(tr("Name"), None, wide(&name, cx), cx).into_any_element());
         rows.push(self.row(tr("Size"), None, sizes.into_any_element(), cx).into_any_element());

@@ -586,12 +586,12 @@ pub fn childSystemPrompt(
 ) Allocator.Error![]const u8 {
     const base_prompt = if (profile) |value| try profiles.systemPrompt(alloc, value, base) else base;
     const with_role = try alloc.print(
-        "{s}\n\n<subagent_role>\nYou are the subagent \"{s}\", started by \"{s}\". When work it gives you " ++
-            "ends, your output reaches it on its own as your report. To message it sooner, for example when the " ++
-            "user asks you to tell {s} something, call the subagent tool with action \"message\" and agent " ++
-            "\"parent\", if you have that tool. Your questions go to {s}, never the user: ask_user_question sends " ++
-            "them to it, and its answer comes back as a message.\n</subagent_role>",
-        .{ base_prompt, role.name, role.parent, role.parent, role.parent },
+        "{s}\n\n<subagent_role>\nYou are the subagent \"{s}\", started by \"{s}\". Do the brief, nothing more. Your last message goes " ++
+            "to {s} as your report: result, files changed, checks run, what is not done, under 200 words. The user " ++
+            "may write here too: answer them. To tell {s} something sooner, call subagent with action " ++
+            "\"message\" and agent \"parent\", if you have it. ask_user_question goes to {s}, whose answer comes " ++
+            "back as a message.\n</subagent_role>",
+        .{ base_prompt, role.name, role.parent, role.parent, role.parent, role.parent },
     );
     if (overlay.len == 0) return with_role;
     return alloc.print(
@@ -695,6 +695,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .propagate_grant = discardGrant,
         .push_event = pushLiveEvent,
         .push_text = pushLiveText,
+        .push_reasoning_delta = if (context.turn.live_view != null) pushLiveReasoning else null,
         .push_tool_lifecycle = pushLiveToolLifecycle,
         .push_diff_block = pushLiveDiff,
         .push_system_notice = pushLiveNotice,
@@ -884,7 +885,12 @@ fn takeChildSteeringBoundary(
 ) !worker_runtime.SteeringBoundaryResult {
     const context: *Context = @ptrCast(@alignCast(raw));
     if (context.cancel.load(.seq_cst)) return if (kind == .cancelled) .interrupt else .none;
-    return context.turn.workerRuntime().takeSteeringBoundaryInto(context.turn.alloc, arena, turn_id, kind);
+    const taken = try context.turn.workerRuntime().takeSteeringBoundaryInto(context.turn.alloc, arena, turn_id, kind);
+    if (context.turn.live_view) |view| switch (taken) {
+        .continue_turn => |messages| for (messages) |message| view.message_fn(view.context, message.text),
+        else => {},
+    };
+    return taken;
 }
 
 fn releaseAgentTerminalLease(raw: *anyopaque, session_id: []const u8) !void {
@@ -1296,17 +1302,15 @@ fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const 
 fn discardGrant(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {}
 fn pushLiveText(raw: *anyopaque, emission: agent_runtime.TextEmission) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    switch (emission) {
-        .assistant_started => {},
-        .assistant_source, .answer_break => {},
-        .assistant_rendered => |text| context.turn.appendLiveText(text),
-        .assistant_restarted => |text| context.turn.appendLiveText(text),
-        .operational, .turn_failure, .saved_reply => |text| context.turn.appendLiveText(text),
-    }
+    context.turn.appendLiveText(emission);
+}
+fn pushLiveReasoning(raw: *anyopaque, delta: []const u8) !void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    if (context.turn.live_view) |view| view.reasoning_fn(view.context, delta);
 }
 fn pushLiveNotice(raw: *anyopaque, text: []const u8) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.appendLiveText(text);
+    context.turn.appendLiveText(.{ .operational = text });
 }
 
 fn pushLiveToolLifecycle(
@@ -1417,11 +1421,11 @@ test "a child's system prompt names it and who started it, then wraps the run's 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const role: Role = .{ .name = "reviewer", .parent = "main" };
-    const expected_role = "<subagent_role>\nYou are the subagent \"reviewer\", started by \"main\". When work it " ++
-        "gives you ends, your output reaches it on its own as your report. To message it sooner, for example when " ++
-        "the user asks you to tell main something, call the subagent tool with action \"message\" and agent " ++
-        "\"parent\", if you have that tool. Your questions go to main, never the user: ask_user_question sends " ++
-        "them to it, and its answer comes back as a message.\n</subagent_role>";
+    const expected_role = "<subagent_role>\nYou are the subagent \"reviewer\", started by \"main\". Do the brief, nothing more. Your last message goes " ++
+        "to main as your report: result, files changed, checks run, what is not done, under 200 words. The user " ++
+        "may write here too: answer them. To tell main something sooner, call subagent with action " ++
+        "\"message\" and agent \"parent\", if you have it. ask_user_question goes to main, whose answer comes " ++
+        "back as a message.\n</subagent_role>";
     try std.testing.expectEqualStrings(
         "base prompt\n\n" ++ expected_role,
         try childSystemPrompt(arena.allocator(), null, "base prompt", role, ""),

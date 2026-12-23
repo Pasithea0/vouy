@@ -161,6 +161,9 @@ const ShellResultView = struct {
     notice: ?[]const u8 = null,
 };
 
+/// How much of a tool's output a client is shown.
+pub const preview_bytes = 4000;
+
 const shell_output_cut_marker = "... output truncated ...";
 
 /// Content for a finished `shell` call's tool_call_update, live or replayed.
@@ -204,7 +207,7 @@ pub fn shellUpdateContentText(
 
 /// Applies the live path's tool_call_update content contract: unsafe bytes are
 /// replaced with a notice, permission-denied and review-held failures keep
-/// their full text, and everything else is clipped to the 200-byte preview.
+/// their full text, and everything else is clipped to `preview_bytes`.
 pub fn toolUpdateContentText(is_failure: bool, output: []const u8) []const u8 {
     if (!text_utils.isModelSafeText(output)) {
         debug_trace.logf(
@@ -220,7 +223,7 @@ pub fn toolUpdateContentText(is_failure: bool, output: []const u8) []const u8 {
     {
         return output;
     }
-    return text_utils.utf8PrefixByBytes(output, 200);
+    return text_utils.utf8PrefixByBytes(output, preview_bytes);
 }
 
 test "a toolbox run of an alias no catalog knows reads as an MCP tool, and a direct call keeps its name" {
@@ -328,9 +331,9 @@ test "FXC-2322_U1: describeToolCall passes OutOfMemory up instead of the generic
 }
 
 test "toolUpdateContentText clips long output and guards unsafe bytes" {
-    const long = text_utils.repeat("x", 500);
-    const clipped = toolUpdateContentText(false, long);
-    try std.testing.expectEqual(@as(usize, 200), clipped.len);
+    const long: [preview_bytes + 300]u8 = @splat('x');
+    const clipped = toolUpdateContentText(false, &long);
+    try std.testing.expectEqual(@as(usize, preview_bytes), clipped.len);
 
     const unsafe = toolUpdateContentText(false, "ok\xFF\xFEbinary");
     try std.testing.expectEqualStrings("binary or non-utf8 tool output omitted", unsafe);
@@ -375,9 +378,10 @@ test "shell update content shows the command output instead of the result JSON" 
 }
 
 test "shell update content keeps the preview bound and marks cut output" {
-    const long = text_utils.repeat("x", 500);
+    const long: [preview_bytes + 300]u8 = @splat('x');
+    const kept: [preview_bytes]u8 = @splat('x');
     try expectShellUpdateContent(
-        text_utils.repeat("x", 200) ++ "\n" ++ shell_output_cut_marker,
+        kept ++ "\n" ++ shell_output_cut_marker,
         "shell",
         "{\"state\":\"completed\",\"output_truncated\":false,\"output_delta\":\"" ++ long ++ "\"}",
     );

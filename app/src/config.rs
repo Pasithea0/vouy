@@ -848,7 +848,7 @@ pub fn set_notifications(on: bool) -> Result<(), String> {
 /// Waits on a fire-and-forget child off the UI thread, so it never lingers
 /// as a zombie process. Returns whether it started.
 #[allow(dead_code)]
-fn reap(child: std::io::Result<std::process::Child>) -> bool {
+pub(crate) fn reap(child: std::io::Result<std::process::Child>) -> bool {
     match child {
         Ok(mut child) => {
             std::thread::spawn(move || {
@@ -869,47 +869,34 @@ pub fn play_attention_sound() {
     {
         reap(std::process::Command::new("canberra-gtk-play").args(["-i", "dialog-question"]).spawn());
     }
-}
-
-pub fn notify(title: &str, body: &str) {
-    let clean = |s: &str| s.chars().filter(|c| !c.is_control() && *c != '"' && *c != '\\').take(120).collect::<String>();
-    let (title, body) = (clean(title), clean(body));
-    #[cfg(target_os = "macos")]
-    {
-        #[cfg(vouy_preview)]
-        let native = match (std::ffi::CString::new(title.as_str()), std::ffi::CString::new(body.as_str())) {
-            (Ok(t), Ok(b)) => unsafe { vouy_notify(t.as_ptr(), b.as_ptr()) == 1 },
-            _ => false,
-        };
-        #[cfg(not(vouy_preview))]
-        let native = false;
-        if !native {
-            reap(std::process::Command::new("osascript").args(["-e", &format!("display notification \"{body}\" with title \"Vouy\" subtitle \"{title}\"")]).spawn());
-        }
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        reap(std::process::Command::new("notify-send").args(["-a", "Vouy", &title, &body]).spawn());
-    }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let q = |s: &str| s.replace('\'', "''").replace('<', "").replace('>', "").replace('&', "and");
-        let script = format!(
-            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
-             $x = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
-             $n = $x.GetElementsByTagName('text'); $n.Item(0).AppendChild($x.CreateTextNode('{t}')) > $null; $n.Item(1).AppendChild($x.CreateTextNode('{b}')) > $null; \
-             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe').Show([Windows.UI.Notifications.ToastNotification]::new($x))",
-            t = q(&title),
-            b = q(&body)
-        );
-        let _ = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script]).creation_flags(0x0800_0000).spawn();
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBeep(kind: u32) -> i32;
+        }
+        const MB_ICONASTERISK: u32 = 0x40;
+        unsafe { MessageBeep(MB_ICONASTERISK) };
     }
 }
 
-#[cfg(vouy_preview)]
-unsafe extern "C" {
-    fn vouy_notify(title: *const std::ffi::c_char, body: *const std::ffi::c_char) -> i32;
+/// `s` for use between single quotes in PowerShell, which also ends such a
+/// string at a curly quote.
+#[cfg(any(windows, test))]
+pub fn ps_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// For the model's own notifications. The app's are in `notices.rs`.
+pub fn notify(title: &str, body: &str) {
+    crate::notices::show(title, body, None, false);
 }
 
 #[derive(Clone)]
@@ -984,15 +971,21 @@ pub fn reveal(path: &Path) {
     #[cfg(windows)]
     {
         if path.is_dir() {
-            let _ = std::process::Command::new("explorer").arg(path).spawn();
+            // Explorer opens Documents for a path with forward slashes.
+            let _ = std::process::Command::new("explorer").arg(path.to_string_lossy().replace('/', "\\")).spawn();
         } else {
             let _ = crate::engine::silent_cmd("rundll32").arg("url.dll,FileProtocolHandler").arg(path).spawn();
         }
     }
 }
 
-pub const PROJECT_ICONS: [&str; 12] = ["folder", "terminal", "cube", "globe", "code", "sliders", "file", "laptop", "chat", "book", "puzzle", "user"];
-pub const PROJECT_COLORS: [u32; 7] = [0, 0xe8e8e8, 0xf9452c, 0xf2a93b, 0x5aa9e6, 0xb38cf0, 0xf07ab8];
+/// An icon starting with this is a picture on disk, not one of these.
+pub const PROJECT_IMAGE: &str = "image:";
+pub const PROJECT_ICONS: [&str; 40] = [
+    "folder", "code", "terminal", "globe", "cube", "database", "server", "cloud", "laptop", "phone", "rocket", "bolt", "flask", "bug", "puzzle", "layers", "chart", "dollar", "cart", "briefcase", "book", "graduation", "file", "calendar", "chat",
+    "users", "user", "heart", "star", "flag", "gamepad", "music", "film", "camera", "image", "palette", "leaf", "coffee", "home", "lock",
+];
+pub const PROJECT_COLORS: [u32; 10] = [0, 0x5aa9e6, 0x3fb8af, 0x5cb870, 0xe0b23c, 0xf28a3c, 0xf0604d, 0xf07ab8, 0xb38cf0, 0xa58a75];
 
 pub fn project_style(path: &str) -> (Option<String>, u32) {
     crate::db::project_style(path)
@@ -1344,7 +1337,7 @@ pub fn play_done_sound() {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let p = path.to_string_lossy().replace('\'', "''");
+        let p = ps_quoted(&path.to_string_lossy());
         let _ = std::process::Command::new("powershell")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &format!("(New-Object Media.SoundPlayer '{p}').PlaySync()")])
             .creation_flags(0x0800_0000)
@@ -1352,18 +1345,56 @@ pub fn play_done_sound() {
     }
 }
 
-pub fn keep_awake() -> Option<std::process::Child> {
+/// Keeps the computer awake until `kill`.
+#[cfg(not(windows))]
+pub type Awake = std::process::Child;
+
+/// Windows ties the request to the thread that made it, so `keep_awake` and
+/// `kill` both run on the main thread. It also ends with the app.
+#[cfg(windows)]
+pub struct Awake;
+
+#[cfg(windows)]
+impl Awake {
+    const CONTINUOUS: u32 = 0x8000_0000;
+    const SYSTEM_REQUIRED: u32 = 0x1;
+
+    fn set(flags: u32) -> bool {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetThreadExecutionState(flags: u32) -> u32;
+        }
+        unsafe { SetThreadExecutionState(flags) != 0 }
+    }
+
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        Self::set(Self::CONTINUOUS);
+        Ok(())
+    }
+
+    pub fn wait(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn keep_awake() -> Option<Awake> {
     #[cfg(target_os = "macos")]
     return std::process::Command::new("caffeinate").args(["-i", "-w", &std::process::id().to_string()]).spawn().ok();
     #[cfg(all(unix, not(target_os = "macos")))]
     return std::process::Command::new("systemd-inhibit").args(["--what=idle:sleep", "--why=Vouy task running", "sh", "-c", "while kill -0 $1 2>/dev/null; do sleep 2; done", "sh", &std::process::id().to_string()]).spawn().ok();
     #[cfg(windows)]
-    return None;
+    return Awake::set(Awake::CONTINUOUS | Awake::SYSTEM_REQUIRED).then_some(Awake);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn powershell_strings_survive_every_single_quote() {
+        assert_eq!(ps_quoted("it's don\u{2019}t"), "it''s don\u{2019}\u{2019}t");
+        assert_eq!(ps_quoted("plain"), "plain");
+    }
 
     #[test]
     fn google_secret_error_is_detected() {

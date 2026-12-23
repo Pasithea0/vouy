@@ -300,8 +300,8 @@ pub fn behindToolbox(settings: Overrides, command_line: []const Override) Behind
 
 test "the defaults offer the rarer tools on demand and the rest always" {
     const behind = behindToolbox(.{}, &.{});
-    try std.testing.expectEqual(@as(usize, 6), behind.len);
-    for ([_][]const u8{ "monitor", "install_skill", "json_query", "diff_files", "git_history", "folder_tree" }, behind.slice()) |expected, name| {
+    try std.testing.expectEqual(@as(usize, 9), behind.len);
+    for ([_][]const u8{ "monitor", "install_skill", "file_outline", "regex_search", "json_query", "diff_files", "find_symbol", "git_history", "folder_tree" }, behind.slice()) |expected, name| {
         try std.testing.expectEqualStrings(expected, name);
     }
     try std.testing.expectEqual(Placement.on_demand, placementOf(.{}, .monitor));
@@ -319,6 +319,9 @@ test "settings move tools either way, and the command line wins over them" {
     settings.set(.diff_files, .always);
     settings.set(.git_history, .always);
     settings.set(.folder_tree, .always);
+    settings.set(.file_outline, .always);
+    settings.set(.regex_search, .always);
+    settings.set(.find_symbol, .always);
     var behind = behindToolbox(settings, &.{});
     try std.testing.expectEqual(@as(usize, 1), behind.len);
     try std.testing.expectEqualStrings("web_search", behind.slice()[0]);

@@ -62,28 +62,6 @@ pub fn provider_icon(provider: &str, model: &str) -> Option<&'static str> {
     pick(&p).or_else(|| pick(&m))
 }
 
-/// The maker's own colour. Black and white brands return none.
-pub fn color(icon: &str) -> Option<u32> {
-    Some(match icon {
-        "anthropic" | "claude" => 0xd97757,
-        "gemini" | "google" | "vertexai" => 0x3b78e7,
-        "deepseek" => 0x4d6bfe,
-        "openrouter" => 0x6467f2,
-        "githubcopilot" => 0x8250df,
-        "mistral" => 0xfa520f,
-        "groq" => 0xe8472f,
-        "nvidia" => 0x5e9400,
-        "meta" => 0x0668e1,
-        "qwen" | "alibaba" => 0x615ced,
-        "cohere" => 0x39594d,
-        "perplexity" => 0x1f8a93,
-        "cloudflare" => 0xe06c0a,
-        "minimax" => 0xe2336b,
-        "lmstudio" => 0x5a4fdc,
-        _ => return None,
-    })
-}
-
 pub fn icon_path(name: &str) -> String {
     format!("providers/{name}")
 }

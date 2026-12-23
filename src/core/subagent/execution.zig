@@ -318,6 +318,18 @@ fn offeredChildGrant(call_name: []const u8, target: []const u8) types.Permission
     };
 }
 
+/// Where a host shows a child's running turn as it happens, such as the chat
+/// an ACP client opens on it. What it is given is borrowed for the call.
+/// Display only: a view that fails to show something never ends the turn.
+pub const LiveView = struct {
+    context: *anyopaque,
+    text_fn: *const fn (*anyopaque, runtime_deps.TextEmission) void,
+    reasoning_fn: *const fn (*anyopaque, []const u8) void,
+    event_fn: *const fn (*anyopaque, worker_runtime.WorkerEvent) void,
+    /// A message that joined the running turn.
+    message_fn: *const fn (*anyopaque, []const u8) void,
+};
+
 pub const TurnContext = struct {
     alloc: Allocator,
     runtime: session.SessionRuntime,
@@ -371,6 +383,9 @@ pub const TurnContext = struct {
     approval_note_context: ?*anyopaque = null,
     approval_note_fn: ?*const fn (*anyopaque, []const u8, []const u8, []const u8) bool = null,
     live_metrics: ?*live_metrics.LiveMetrics = null,
+    /// Shows the turn as it runs; null when nothing watches. Borrowed for the
+    /// turn.
+    live_view: ?LiveView = null,
     /// The record in which a stop, a cancel, or a close of this turn's work
     /// asks for the mark of turn `host_turn`, never a shutdown. The child's
     /// log keeps the cancel by it (D108). Borrowed from the work's slot,
@@ -535,12 +550,16 @@ pub const TurnContext = struct {
         return &self.managed_executions;
     }
 
-    pub fn appendLiveText(_: *TurnContext, _: []const u8) void {}
+    pub fn appendLiveText(self: *TurnContext, emission: runtime_deps.TextEmission) void {
+        if (self.live_view) |view| view.text_fn(view.context, emission);
+    }
 
     pub fn appendLiveEvent(
-        _: *TurnContext,
-        _: worker_runtime.WorkerEvent,
-    ) void {}
+        self: *TurnContext,
+        event: worker_runtime.WorkerEvent,
+    ) void {
+        if (self.live_view) |view| view.event_fn(view.context, event);
+    }
 
     pub fn resolveLiveAuthority(
         self: *TurnContext,

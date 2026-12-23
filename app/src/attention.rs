@@ -512,15 +512,6 @@ fn create_db_in(conn: &Connection, name: &str, columns: &[String], view_mode: &s
     })
 }
 
-pub fn set_db_view_mode(db_id: i64, view_mode: &str) -> Result<(), String> {
-    let mode = if view_mode == "board" { "board" } else { "table" };
-    with_conn(|c| {
-        c.execute("UPDATE attention_databases SET view_mode = ?1 WHERE id = ?2", params![mode, db_id])
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    })
-}
-
 pub fn list_rows(db_id: i64) -> Vec<AttentionRow> {
     with_conn(|c| list_rows_in(c, db_id))
 }

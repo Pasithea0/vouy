@@ -23,6 +23,8 @@ pub enum Section {
     Shortcuts,
     Usage,
     About,
+    /// A page of its own, reached from the sidebar.
+    Archive,
 }
 
 pub struct Prefs {
@@ -1149,6 +1151,38 @@ impl VouyApp {
             ],
             cx,
         ));
+        let shown = crate::wardrobe::home_shown();
+        out.push(self.group(
+            "Home",
+            vec![self
+                .row(
+                    tr("Vouy on the home screen"),
+                    Some(tr("Pick a character and dress it up")),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .when(shown, |d| {
+                            d.child(
+                                div()
+                                    .relative()
+                                    .child(button("home-look-open", tr("Customize"), false, cx).on_click(cx.listener(|this, _, _, cx| {
+                                        this.menu = Some("home-look".into());
+                                        cx.notify();
+                                    })))
+                                    .children(self.home_wardrobe(gpui::Anchor::TopRight, cx).map(|m| div().absolute().top_0().left_0().child(m))),
+                            )
+                        })
+                        .child(toggle("home-vouy", shown, cx).on_click(cx.listener(move |_, _, _, cx| {
+                            let _ = crate::db::set_pref("home_vouy", serde_json::json!(!shown));
+                            cx.notify();
+                        })))
+                        .into_any_element(),
+                    cx,
+                )
+                .into_any_element()],
+            cx,
+        ));
         let mut rows = Vec::new();
         let crew_pets = crate::view_crew::crew_pets_enabled();
         rows.push(self.icon_row("user", tr("Crew pets"), Some(tr("Give each teammate a character")), None,
@@ -1156,13 +1190,6 @@ impl VouyApp {
                 let _ = crate::db::set_pref("crew_pets", serde_json::json!(!crew_pets));
                 cx.notify();
             })).into_any_element(), cx).into_any_element());
-        if crew_pets {
-            let glasses=crate::db::pref("companion_glasses").and_then(|v|v.as_bool()).unwrap_or(false);
-            rows.push(self.icon_row("round-glasses",tr("Round glasses"),None,None,toggle("glasses",glasses,cx).on_click(cx.listener(move |_,_,_,cx|{
-                let _=crate::db::set_pref("companion_glasses",serde_json::json!(!glasses));
-                cx.notify();
-            })).into_any_element(),cx).into_any_element());
-        }
         out.push(self.group("Crew", rows, cx));
         out.push(self.group(
             "Colors",
@@ -1206,6 +1233,10 @@ impl VouyApp {
                     let _ = crate::db::set_pref("rounded_canvas", serde_json::json!(!rounded));
                     cx.notify();
                 })).into_any_element(), cx).into_any_element(),
+                self.row(tr("Floating page"), Some(tr("Leave a thin gap between the page and the window")), toggle("float-panel", crate::theme::float_panel(), cx).on_click(cx.listener(|_, _, _, cx| {
+                    let _ = crate::db::set_pref("float_panel", serde_json::json!(!crate::theme::float_panel()));
+                    cx.notify();
+                })).into_any_element(), cx).into_any_element(),
                 self.row(tr("ASCII horizon"), Some(tr("Move the pointer over the letters or click for a ripple")), toggle("dither-bg", dither, cx).on_click(cx.listener(move |_, _, _, cx| {
                     let _ = crate::db::set_pref("dither_backdrop", serde_json::json!(!dither));
                     cx.notify();
@@ -1217,7 +1248,7 @@ impl VouyApp {
                     })).into_any_element(),cx).into_any_element(),
                 self.row(tr("See-through sidebar"), Some(tr("Let the desktop show through the sidebar")), toggle("blur", blur, cx).on_click(cx.listener(move |_, _, window, cx| {
                     let _ = crate::db::set_pref("blur", serde_json::json!(!blur));
-                    window.set_background_appearance(if blur { if cfg!(target_os = "linux") || cfg!(windows) { gpui::WindowBackgroundAppearance::Transparent } else { gpui::WindowBackgroundAppearance::Opaque } } else { gpui::WindowBackgroundAppearance::Blurred });
+                    window.refresh();
                     crate::theme::Theme::refresh(cx);
                 })).into_any_element(), cx).into_any_element(),
             ],
@@ -1231,7 +1262,7 @@ impl VouyApp {
                 .gap(px(10.))
                 .child(button("appearance-reset", tr("Reset appearance"), false, cx).on_click(cx.listener(|this, _, window, cx| {
                     this.prefs.color_target = None;
-                    window.set_background_appearance(gpui::WindowBackgroundAppearance::Blurred);
+                    window.refresh();
                     crate::theme::reset(cx);
                     cx.notify();
                 })))
@@ -1397,10 +1428,17 @@ impl VouyApp {
         let on = config::notifications();
         out.push(self.group(
             "Notifications",
-            vec![self.row(tr("Notify when a task finishes"), Some(tr("Only while Vouy is in the background")), toggle("notif", on, cx).on_click(cx.listener(move |this, _, _, cx| {
+            vec![self.row(tr("System notifications"), Some(tr("Only while Vouy is in the background. Click one to open its task")), toggle("notif", on, cx).on_click(cx.listener(move |this, _, _, cx| {
                 let res = config::set_notifications(!on);
                 this.done(res, if on { "Notifications off" } else { "Notifications on" }, false, cx);
             })).into_any_element(), cx).into_any_element(),
+            div().when(!on, |d| d.hidden()).children(crate::notices::KINDS.map(|(kind, title)| {
+                let set = kind.on();
+                self.row(tr(title), None, toggle(kind.pref(), set, cx).on_click(cx.listener(move |_, _, _, cx| {
+                    let _ = crate::db::set_pref(kind.pref(), serde_json::json!(!set));
+                    cx.notify();
+                })).into_any_element(), cx)
+            })).into_any_element(),
             {
                 let snd = crate::db::pref("sound").and_then(|v| v.as_bool()).unwrap_or(true);
                 self.row(tr("Play a sound when a task finishes"), Some(tr("Plays the Vouy chime when a task completes")), toggle("sound", snd, cx).on_click(cx.listener(move |_, _, _, cx| {
@@ -2712,6 +2750,9 @@ impl VouyApp {
         if self.ext.open {
             return self.render_extensions(cx);
         }
+        if self.prefs.section == Section::Archive {
+            return self.render_archive(cx);
+        }
         let t = *Theme::get(cx);
         let body = match self.prefs.section {
             Section::General => self.page_general(cx),
@@ -2725,7 +2766,7 @@ impl VouyApp {
             Section::Skills => self.page_skills(cx),
             Section::Shortcuts => self.page_shortcuts(cx),
             Section::Usage => self.page_usage(cx),
-            Section::About => self.page_about(cx),
+            Section::About | Section::Archive => self.page_about(cx),
         };
         let body = crate::ui::appear(SharedString::from(format!("set-{:?}", self.prefs.section)), div().flex().flex_col().children(body), 6.).into_any_element();
         let status = self.prefs.status.clone();

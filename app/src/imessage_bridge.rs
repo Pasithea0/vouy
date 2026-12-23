@@ -77,10 +77,6 @@ pub fn voice_model() -> String {
         .unwrap_or_else(|| "auto".to_string())
 }
 
-pub fn set_voice_model(m: &str) {
-    let _ = crate::db::set_pref("voice_model", json!(m.trim()));
-}
-
 #[cfg(target_os = "macos")]
 fn chat_db_path() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join("Library/Messages/chat.db")

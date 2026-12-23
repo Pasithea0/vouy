@@ -1,5 +1,7 @@
 const engine_main = @import("main.zig");
 const builtin = @import("builtin");
+/// The default gives every thread 256 KB of its own just to report a crash.
+pub const std_options: @import("std").Options = .{ .signal_stack_size = null };
 pub const std_options_FilePermissions: ?type = if (builtin.os.tag == .windows) @import("win_permissions.zig").Permissions else null;
 
 pub const vouy_embedded = true;

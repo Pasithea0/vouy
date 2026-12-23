@@ -140,6 +140,34 @@ pub fn surprise(mut seed: u64) -> String {
     o.look()
 }
 
+/// What Vouy wears on the home screen.
+pub fn home_look() -> String {
+    crate::db::pref("home_look").and_then(|v| v.as_str().filter(|l| valid(l)).map(str::to_string)).unwrap_or_else(|| "vouy".into())
+}
+
+pub fn home_shown() -> bool {
+    crate::db::pref("home_vouy").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
+/// The hello a look opens with. Only the original Vouy has a wave.
+fn hello(look: &str) -> String {
+    if look == "vouy" {
+        return "vouy-wave".into();
+    }
+    // A ready character without a happy clip of its own borrows its parts' one.
+    let own = format!("{look}-happy");
+    match READY.iter().find(|(n, _)| *n == look) {
+        Some((_, parts)) if !crate::sprite::Clip::exists(&own) => format!("{parts}-happy"),
+        _ => own,
+    }
+}
+
+/// Vouy on the home screen, dressed the way it was left.
+pub fn home(size: f32) -> crate::sprite::Sprite {
+    let look = home_look();
+    crate::sprite::sprite("home-vouy", hello(&look), size).once_then(format!("{look}-idle"))
+}
+
 type Change = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 /// Fur colours and every piece of clothing, each shown on this character.
@@ -256,6 +284,15 @@ mod tests {
             for (action, frames) in [("idle", 24), ("work", 18), ("happy", 18)] {
                 let clip = crate::sprite::Clip::load(&format!("{name}-{action}")).unwrap_or_else(|| panic!("no {name}-{action}"));
                 assert_eq!(clip.count(), frames, "{name}-{action}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_look_can_say_hello() {
+        for look in CAST.iter().map(|(l, _)| l.to_string()).chain((0..20).map(surprise)) {
+            for clip in [hello(&look), format!("{look}-idle")] {
+                assert!(crate::sprite::Clip::load(&clip).is_some(), "{clip}");
             }
         }
     }

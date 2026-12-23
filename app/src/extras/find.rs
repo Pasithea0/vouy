@@ -67,6 +67,12 @@ impl VouyApp {
         cx.notify();
     }
 
+    /// Looks for `text` right away.
+    pub(crate) fn find_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = text.to_string();
+        self.extras.find.input.update(cx, |i, cx| i.set_text(text, cx));
+    }
+
     fn close_find(&mut self, cx: &mut Context<Self>) {
         self.extras.find.open = false;
         self.extras.find.current = None;

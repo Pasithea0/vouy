@@ -304,6 +304,10 @@ try {
     Write-Log "Update completed successfully"
 } catch {
     Write-Log "ERROR: $_"
+    # The app already closed for this update, so bring the old version back.
+    if (-not (Get-Process -Id $processId -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $target)) {
+        Start-Process -FilePath $target
+    }
     exit 1
 }
 "#

@@ -38,13 +38,6 @@ fn server_is_connected(s: &Server) -> bool {
         || (s.status == "idle" && (s.login.as_deref() == Some("saved") || s.tools.is_some()))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum MarketSource {
-    #[default]
-    LobeHub,
-    Smithery,
-}
-
 #[derive(Clone, Debug)]
 pub struct MarketItem {
     pub id: String,
@@ -63,7 +56,8 @@ pub struct MarketItem {
     pub featured: bool,
     pub starter: bool,
     pub is_mcp: bool,
-    pub source: MarketSource,
+    /// An icon of ours, for a server we know.
+    pub brand: Option<&'static str>,
     pub mcp_url: Option<String>,
     pub mcp_command: Option<(String, Vec<String>)>,
 }
@@ -72,10 +66,12 @@ pub struct Ext {
     market: [Vec<MarketItem>; 2],
     pages: [usize; 2],
     loading: [bool; 2],
-    market_source: MarketSource,
-    smithery_items: Vec<MarketItem>,
-    smithery_loading: bool,
-    smithery_loaded: bool,
+    /// The last try to load a catalog didn't work.
+    failed: [bool; 2],
+    /// What the servers on screen were searched for, and where the next page starts.
+    asked: String,
+    cursor: Option<String>,
+    search_wait: Option<gpui::Task<()>>,
     tag: [String; 2],
     selected: [Option<String>; 2],
     subtab: [usize; 2],
@@ -164,7 +160,7 @@ fn spawn_telegram_process(token: &str, owner: &str, models: &str, allow_all: boo
 
 impl Ext {
     pub fn new(cx: &mut Context<VouyApp>) -> (Self, Vec<Subscription>) {
-        let search = cx.new(|cx| TextInput::new("Search marketplace, tags, servers, and skills...", cx).translated());
+        let search = cx.new(|cx| TextInput::new("Search", cx).translated());
         let quick_install = cx.new(|cx| TextInput::new("Quick install: MCP URL, npx command, @scope/pkg, or github.com/user/repo", cx).translated());
         let name = cx.new(|cx| TextInput::new("Name", cx).translated());
         let target = cx.new(|cx| TextInput::new("URL or command", cx).translated());
@@ -204,19 +200,23 @@ impl Ext {
         } else {
             None
         };
-        let subs = [&search, &quick_install, &name, &target, &agent_name, &repo, &tg_token, &tg_owner, &tg_models]
+        let mut subs: Vec<Subscription> = [&quick_install, &name, &target, &agent_name, &repo, &tg_token, &tg_owner, &tg_models]
             .iter()
             .map(|e| cx.subscribe(*e, |_, _, _: &InputEvent, cx| cx.notify()))
             .collect();
+        subs.push(cx.subscribe(&search, |this, _, _: &InputEvent, cx| {
+            this.search_servers(cx);
+            cx.notify();
+        }));
         (
             Self {
                 market: Default::default(),
                 pages: [0; 2],
                 loading: [false; 2],
-                market_source: MarketSource::LobeHub,
-                smithery_items: Vec::new(),
-                smithery_loading: false,
-                smithery_loaded: false,
+                failed: [false; 2],
+                asked: String::new(),
+                cursor: None,
+                search_wait: None,
                 tag: ["All".into(), "All".into()],
                 selected: [None, None],
                 subtab: [0, 0],
@@ -401,12 +401,6 @@ enum McpInstallSpec {
     Stdio(String, Vec<String>),
 }
 
-fn json_str_args(v: &Value) -> Vec<String> {
-    v.as_array()
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-        .unwrap_or_default()
-}
-
 fn clean_http_url(raw: &str) -> Option<String> {
     let u = raw.trim();
     if !(u.starts_with("http://") || u.starts_with("https://")) || u.chars().any(char::is_whitespace) {
@@ -420,247 +414,107 @@ fn clean_http_url(raw: &str) -> Option<String> {
     Some(u.to_string())
 }
 
-fn split_stdio_command(raw_cmd: &str, mut args: Vec<String>) -> Option<(String, Vec<String>)> {
-    let cmd = raw_cmd.trim();
-    if cmd.is_empty() {
-        return None;
-    }
-    if args.is_empty() && cmd.contains(char::is_whitespace) {
-        let mut parts = cmd.split_whitespace().map(str::to_string);
-        let head = parts.next()?;
-        args = parts.collect();
-        return Some((head, args));
-    }
-    Some((cmd.to_string(), args))
-}
+/// The official MCP registry. It answers without an account.
+const REGISTRY: &str = "https://registry.modelcontextprotocol.io/v0/servers";
 
-fn extract_mcp_spec_from_json(v: &Value) -> Option<McpInstallSpec> {
-    if let Some(spec) = extract_mcp_spec_inner(v) {
-        return Some(spec);
-    }
-    for nested in ["manifest", "data"] {
-        if v[nested].is_object()
-            && let Some(spec) = extract_mcp_spec_inner(&v[nested])
-        {
-            return Some(spec);
-        }
-    }
-    None
-}
-
-fn extract_mcp_spec_inner(v: &Value) -> Option<McpInstallSpec> {
-    // 1. Direct HTTP/SSE URL fields
-    for candidate in [
-        v["config"]["url"].as_str(),
-        v["mcp"]["url"].as_str(),
-        v["url"].as_str(),
-        v["serverUrl"].as_str(),
-        v["deploymentUrl"].as_str(),
-        v["endpoint"].as_str(),
-    ] {
-        if let Some(u) = candidate.and_then(clean_http_url)
-            && !u.contains("github.com")
-            && !u.contains("lobehub.com")
-            && !u.contains("npmjs.com")
-        {
-            return Some(McpInstallSpec::Http(u));
-        }
-    }
-
-    // 2. Direct stdio command + args
-    for obj in [&v["config"], &v["stdio"], &v["mcp"], v] {
-        if let Some(cmd_raw) = obj["command"].as_str()
-            && let Some((cmd, args)) = split_stdio_command(cmd_raw, json_str_args(&obj["args"]))
-        {
-            return Some(McpInstallSpec::Stdio(cmd, args));
-        }
-    }
-
-    // 3. LobeHub deploymentOptions / Smithery connections arrays
-    for arr_key in ["deploymentOptions", "connections"] {
-        if let Some(arr) = v[arr_key].as_array() {
-            // Prefer remote HTTP/SSE if available
-            for opt in arr {
-                let conn = if opt["connection"].is_object() { &opt["connection"] } else { opt };
-                for url_key in ["deploymentUrl", "url", "endpoint"] {
-                    if let Some(u) = conn[url_key].as_str().and_then(clean_http_url) {
-                        return Some(McpInstallSpec::Http(u));
-                    }
-                }
+/// The servers in one page of the registry that can be added, and where the
+/// next page starts.
+fn parse_registry(v: &Value) -> Option<(Vec<MarketItem>, Option<String>)> {
+    let text = |v: &Value| v.as_str().unwrap_or("").trim().to_string();
+    let mut items = vec![];
+    for entry in v["servers"].as_array()? {
+        let s = &entry["server"];
+        let id = text(&s["name"]);
+        // An address with a blank to fill in can't be added as it is.
+        let mcp_url = s["remotes"].as_array().into_iter().flatten().filter_map(|r| r["url"].as_str()).filter(|u| !u.contains('{')).find_map(clean_http_url);
+        let mcp_command = s["packages"].as_array().into_iter().flatten().find_map(|p| {
+            let name = p["identifier"].as_str().filter(|n| !n.is_empty() && !n.starts_with('-') && !n.contains(char::is_whitespace))?.to_string();
+            let run = |cmd: &str, args: &[&str]| Some((cmd.to_string(), args.iter().map(|a| a.to_string()).chain([name.clone()]).collect::<Vec<_>>()));
+            match p["registryType"].as_str()? {
+                "npm" => run("npx", &["-y"]),
+                "pypi" => run("uvx", &[]),
+                "oci" => run("docker", &["run", "-i", "--rm"]),
+                _ => None,
             }
-            // Otherwise check stdio connection or npx/uvx package
-            for opt in arr {
-                let conn = if opt["connection"].is_object() { &opt["connection"] } else { opt };
-                if let Some(cmd_raw) = conn["command"].as_str()
-                    && let Some((cmd, args)) = split_stdio_command(cmd_raw, json_str_args(&conn["args"]))
-                {
-                    return Some(McpInstallSpec::Stdio(cmd, args));
-                }
-                let method = opt["installationMethod"].as_str().unwrap_or("");
-                if let Some(pkg) = opt["packageName"]
-                    .as_str()
-                    .or_else(|| conn["packageName"].as_str())
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty() && !p.chars().any(char::is_whitespace))
-                {
-                    if method.eq_ignore_ascii_case("uv") || method.eq_ignore_ascii_case("uvx") || method.eq_ignore_ascii_case("pypi") {
-                        return Some(McpInstallSpec::Stdio("uvx".into(), vec![pkg.to_string()]));
-                    }
-                    return Some(McpInstallSpec::Stdio("npx".into(), vec!["-y".into(), pkg.to_string()]));
-                }
-            }
-        }
-    }
-
-    // 4. Package name fallback
-    for pkg_key in ["packageName", "npm", "package"] {
-        if let Some(pkg) = v[pkg_key]
-            .as_str()
-            .map(str::trim)
-            .filter(|p| !p.is_empty() && !p.chars().any(char::is_whitespace))
-        {
-            return Some(McpInstallSpec::Stdio("npx".into(), vec!["-y".into(), pkg.to_string()]));
-        }
-    }
-
-    None
-}
-
-fn fetch_smithery_items(query: &str) -> Option<Vec<MarketItem>> {
-    let q = url_encode_query(query.trim());
-    let url = if q.is_empty() {
-        "https://registry.smithery.ai/servers?pageSize=24".to_string()
-    } else {
-        format!("https://registry.smithery.ai/servers?q={q}&pageSize=24")
-    };
-    let v = curl_json(&url, 10)?;
-    let arr = v["servers"].as_array()?;
-    let mut items = Vec::with_capacity(arr.len());
-    for s in arr {
-        let id = s["qualifiedName"].as_str().or_else(|| s["id"].as_str()).unwrap_or("").trim();
-        if id.is_empty() {
+        });
+        if id.is_empty() || (mcp_url.is_none() && mcp_command.is_none()) {
             continue;
         }
-        let title = s["displayName"]
-            .as_str()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| title_case_slug(id));
-        let author = id.split('/').next().unwrap_or("smithery").trim_start_matches('@').to_string();
-        let description = s["description"].as_str().unwrap_or("MCP server from Smithery registry.").trim().to_string();
-        let avatar_url = s["iconUrl"].as_str().filter(|u| u.starts_with("https://")).unwrap_or("").to_string();
-        let cached = if !avatar_url.is_empty() {
-            let p = avatar_cache_path(&avatar_url);
-            if p.is_file() { Some(p) } else { None }
-        } else {
-            None
-        };
-        let use_count = s["useCount"].as_u64().unwrap_or(0);
-        let installs = if use_count >= 1000 {
-            format!("{:.1}k", use_count as f64 / 1000.0)
-        } else if use_count > 0 {
-            use_count.to_string()
-        } else {
-            String::new()
-        };
-        let github_url = s["homepage"].as_str().filter(|u| u.starts_with("https://github.com/")).unwrap_or("").to_string();
-        let page_url = format!("https://smithery.ai/server/{id}");
-        let mcp_url = s["deploymentUrl"].as_str().and_then(clean_http_url);
-        let remote = s["remote"].as_bool().unwrap_or(false);
-        let category = if remote { "Remote".into() } else { "Smithery".into() };
+        let last = id.rsplit('/').next().unwrap_or(&id);
+        let title = Some(text(&s["title"])).filter(|t| !t.is_empty()).unwrap_or_else(|| title_case_slug(last));
+        let owner = id.split('/').next().unwrap_or("");
+        let avatar_url = s["icons"].as_array().into_iter().flatten().filter_map(|i| i["src"].as_str()).find(|u| u.starts_with("https://") && !u.ends_with(".svg")).unwrap_or("").to_string();
         items.push(MarketItem {
-            id: id.to_string(),
             title,
-            author,
-            description,
-            category,
+            author: owner.strip_prefix("io.github.").map(str::to_string).unwrap_or_else(|| owner.rsplit('.').collect::<Vec<_>>().join(".")),
+            description: text(&s["description"]),
+            category: if mcp_url.is_some() { "Remote" } else { "Local" }.into(),
             rating: String::new(),
-            rating_val: if s["verified"].as_bool().unwrap_or(false) { 4.8 } else { 0.0 },
-            installs,
+            rating_val: 0.,
+            installs: String::new(),
             stars: String::new(),
+            avatar_path: Some(avatar_cache_path(&avatar_url)).filter(|p| !avatar_url.is_empty() && p.is_file()),
             avatar_url,
-            avatar_path: cached,
-            github_url,
-            page_url,
-            featured: s["verified"].as_bool().unwrap_or(false),
+            github_url: Some(text(&s["repository"]["url"])).filter(|u| u.starts_with("https://github.com/")).unwrap_or_default(),
+            page_url: text(&s["websiteUrl"]),
+            featured: false,
             starter: false,
             is_mcp: true,
-            source: MarketSource::Smithery,
+            brand: None,
             mcp_url,
-            mcp_command: None,
+            mcp_command,
+            id,
         });
     }
-    Some(items)
+    Some((items, v["metadata"]["nextCursor"].as_str().filter(|c| !c.is_empty()).map(str::to_string)))
+}
+
+/// Servers we know, so the page has something good before any search.
+fn known_servers() -> Vec<MarketItem> {
+    CONNECTORS
+        .iter()
+        .filter(|c| !c.url.is_empty())
+        .map(|c| MarketItem {
+            id: slug(c.name),
+            title: c.name.into(),
+            author: c.url.split('/').nth(2).unwrap_or("").into(),
+            description: String::new(),
+            category: c.cat.into(),
+            rating: String::new(),
+            rating_val: 0.,
+            installs: String::new(),
+            stars: String::new(),
+            avatar_url: String::new(),
+            avatar_path: None,
+            github_url: String::new(),
+            page_url: String::new(),
+            featured: true,
+            starter: false,
+            is_mcp: true,
+            brand: Some(c.icon).filter(|i| !i.is_empty()),
+            mcp_url: Some(c.url.into()),
+            mcp_command: None,
+        })
+        .collect()
+}
+
+/// The name a server gets in the settings.
+fn server_name(item: &MarketItem) -> String {
+    let last = slug(item.id.rsplit('/').next().unwrap_or(&item.id));
+    let mut name = if last.is_empty() { slug(&item.title) } else { last };
+    name.truncate(40);
+    name.trim_end_matches('-').to_string()
 }
 
 fn resolve_mcp_install(item: &MarketItem) -> Result<(String, McpInstallSpec), String> {
-    let mut name = slug(&item.id);
+    let name = server_name(item);
     if name.is_empty() {
-        name = slug(&item.title);
+        return Err("This server has no usable name.".into());
     }
-    if name.len() > 40 {
-        name.truncate(40);
-        name = name.trim_end_matches('-').to_string();
-    }
-    if name.is_empty() {
-        return Err("Invalid MCP server identifier".into());
-    }
-    if let Some(u) = item.mcp_url.as_deref().and_then(clean_http_url) {
-        return Ok((name, McpInstallSpec::Http(u)));
-    }
-    if let Some((cmd, args)) = &item.mcp_command
-        && let Some((c, a)) = split_stdio_command(cmd, args.clone())
-    {
-        return Ok((name, McpInstallSpec::Stdio(c, a)));
-    }
-
-    match item.source {
-        MarketSource::LobeHub => {
-            let encoded = url_encode_query(&item.id);
-            for url in [
-                format!("https://market.lobehub.com/api/v1/plugins/{encoded}/manifest"),
-                format!("https://market.lobehub.com/api/v1/plugins/{encoded}"),
-            ] {
-                if let Some(v) = curl_json(&url, 10)
-                    && let Some(spec) = extract_mcp_spec_from_json(&v)
-                {
-                    return Ok((name, spec));
-                }
-            }
-            // Fallback: try Smithery registry lookup by id or title
-            if let Some(v) = curl_json(&format!("https://registry.smithery.ai/servers/{encoded}"), 8)
-                && let Some(spec) = extract_mcp_spec_from_json(&v)
-            {
-                return Ok((name, spec));
-            }
-            if item.id.starts_with('@') && item.id.contains('/') {
-                return Ok((name, McpInstallSpec::Stdio("npx".into(), vec!["-y".into(), item.id.clone()])));
-            }
-            Err(format!("Could not fetch install manifest for {}", item.title))
-        }
-        MarketSource::Smithery => {
-            let encoded_path = item
-                .id
-                .split('/')
-                .map(url_encode_query)
-                .collect::<Vec<_>>()
-                .join("/");
-            let detail_url = format!("https://registry.smithery.ai/servers/{encoded_path}");
-            if let Some(v) = curl_json(&detail_url, 10)
-                && let Some(spec) = extract_mcp_spec_from_json(&v)
-            {
-                return Ok((name, spec));
-            }
-            // Fallback: Smithery CLI runner via npx
-            Ok((
-                name,
-                McpInstallSpec::Stdio(
-                    "npx".into(),
-                    vec!["-y".into(), "@smithery/cli@latest".into(), "run".into(), item.id.clone()],
-                ),
-            ))
-        }
+    match (&item.mcp_url, &item.mcp_command) {
+        (Some(url), _) => Ok((name, McpInstallSpec::Http(url.clone()))),
+        (None, Some((cmd, args))) => Ok((name, McpInstallSpec::Stdio(cmd.clone(), args.clone()))),
+        _ => Err("This server can't be added from here.".into()),
     }
 }
 
@@ -811,9 +665,8 @@ fn extract_github_urls(html: &str) -> HashMap<String, String> {
     map
 }
 
-fn parse_lobehub_items(html: &str, is_mcp: bool) -> Vec<MarketItem> {
-    let section = if is_mcp { "mcp" } else { "skills" };
-    let href_prefix = format!("href=\"/{section}/");
+fn parse_skill_items(html: &str) -> Vec<MarketItem> {
+    let href_prefix = "href=\"/skills/".to_string();
     let gh_map = extract_github_urls(html);
     let mut items = Vec::new();
     let mut seen = HashSet::new();
@@ -900,11 +753,7 @@ fn parse_lobehub_items(html: &str, is_mcp: bool) -> Vec<MarketItem> {
             author = id.split('-').next().unwrap_or("community").to_string();
         }
         if description.is_empty() {
-            description = if is_mcp {
-                format!("MCP server maintained by {author}.")
-            } else {
-                format!("Reusable skill playbook maintained by {author}.")
-            };
+            description = format!("Reusable skill playbook maintained by {author}.");
         }
 
         let installs = metrics.first().cloned().unwrap_or_default();
@@ -913,7 +762,7 @@ fn parse_lobehub_items(html: &str, is_mcp: bool) -> Vec<MarketItem> {
             .get(id)
             .cloned()
             .unwrap_or_else(|| format!("https://github.com/{author}"));
-        let page_url = format!("https://lobehub.com/{section}/{id}");
+        let page_url = format!("https://lobehub.com/skills/{id}");
         let cached = if !avatar_url.is_empty() {
             let p = avatar_cache_path(&avatar_url);
             if p.is_file() { Some(p) } else { None }
@@ -937,8 +786,8 @@ fn parse_lobehub_items(html: &str, is_mcp: bool) -> Vec<MarketItem> {
             page_url,
             featured,
             starter: false,
-            is_mcp,
-            source: MarketSource::LobeHub,
+            is_mcp: false,
+            brand: None,
             mcp_url: None,
             mcp_command: None,
         });
@@ -967,7 +816,7 @@ fn starter_market_items() -> Vec<MarketItem> {
             featured: true,
             starter: true,
             is_mcp: false,
-            source: MarketSource::LobeHub,
+            brand: None,
             mcp_url: None,
             mcp_command: None,
         })
@@ -1011,7 +860,7 @@ impl VouyApp {
         self.menu = None;
         self.ext_refresh(cx);
         match tab {
-            Tab::Servers if self.ext.pages[0] == 0 && !self.ext.loading[0] => self.load_market(0, cx),
+            Tab::Servers => self.search_servers(cx),
             Tab::Skills if self.ext.pages[1] == 0 && !self.ext.loading[1] => self.load_market(1, cx),
             _ => {}
         }
@@ -1310,35 +1159,64 @@ impl VouyApp {
         }
     }
 
-    fn load_smithery(&mut self, query: String, cx: &mut Context<Self>) {
-        if self.ext.smithery_loading {
+    /// Searches the registry once the typing rests.
+    fn search_servers(&mut self, cx: &mut Context<Self>) {
+        if self.ext.tab != Tab::Servers {
             return;
         }
-        self.ext.smithery_loading = true;
-        cx.notify();
-        let task = cx.background_executor().spawn(async move { fetch_smithery_items(&query) });
+        let q = self.ext.search.read(cx).text().trim().to_string();
+        if q == self.ext.asked {
+            return;
+        }
+        self.ext.asked = q.clone();
+        self.ext.market[0].clear();
+        self.ext.cursor = None;
+        self.ext.failed[0] = false;
+        self.ext.loading[0] = !q.is_empty();
+        self.ext.search_wait = (!q.is_empty()).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(350)).await;
+                let _ = this.update(cx, |app, cx| {
+                    app.ext.loading[0] = false;
+                    app.load_servers(cx);
+                });
+            })
+        });
+    }
+
+    /// The first page of the search, or the next one.
+    fn load_servers(&mut self, cx: &mut Context<Self>) {
+        let asked = self.ext.asked.clone();
+        if self.ext.loading[0] || asked.is_empty() {
+            return;
+        }
+        self.ext.loading[0] = true;
+        self.ext.failed[0] = false;
+        let mut url = format!("{REGISTRY}?limit=30&version=latest&search={}", url_encode_query(&asked));
+        if let Some(c) = &self.ext.cursor {
+            url.push_str(&format!("&cursor={}", url_encode_query(c)));
+        }
+        let task = cx.background_executor().spawn(async move { curl_json(&url, 12).as_ref().and_then(parse_registry) });
         cx.spawn(async move |this, cx| {
-            let results = task.await;
+            let found = task.await;
             let _ = this.update(cx, |a, cx| {
-                a.ext.smithery_loading = false;
-                a.ext.smithery_loaded = true;
-                if let Some(items) = results {
-                    let mut avatars = Vec::new();
-                    for it in &items {
-                        if !it.avatar_url.is_empty() && it.avatar_path.is_none() {
-                            avatars.push(it.avatar_url.clone());
-                        }
-                    }
-                    a.ext.smithery_items = items;
-                    a.ext.status = None;
-                    a.fetch_avatars(avatars, cx);
-                } else {
-                    a.ext.status = Some((false, tr("Could not reach Smithery registry. Try again.")));
+                // The user typed on, and that search has its own answer coming.
+                if a.ext.asked != asked {
+                    return;
+                }
+                a.ext.loading[0] = false;
+                a.ext.failed[0] = found.is_none();
+                if let Some((items, next)) = found {
+                    a.ext.cursor = next;
+                    let new: Vec<_> = items.into_iter().filter(|i| !a.ext.market[0].iter().any(|x| x.id == i.id)).collect();
+                    a.fetch_avatars(new.iter().filter(|i| i.avatar_path.is_none()).map(|i| i.avatar_url.clone()).collect(), cx);
+                    a.ext.market[0].extend(new);
                 }
                 cx.notify();
             });
         })
         .detach();
+        cx.notify();
     }
 
     fn fetch_avatars(&mut self, urls: Vec<String>, cx: &mut Context<Self>) {
@@ -1414,11 +1292,6 @@ impl VouyApp {
                             }
                         }
                     }
-                    for item in &mut app.ext.smithery_items {
-                        if item.avatar_url == url {
-                            item.avatar_path = Some(path.clone());
-                        }
-                    }
                 }
                 cx.notify();
             });
@@ -1427,22 +1300,24 @@ impl VouyApp {
     }
 
     fn load_market(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx == 0 {
+            return self.load_servers(cx);
+        }
         if self.ext.loading[idx] {
             return;
         }
         self.ext.loading[idx] = true;
-        let is_mcp = idx == 0;
-        let section = if is_mcp { "mcp" } else { "skills" };
+        self.ext.failed[idx] = false;
         let page = self.ext.pages[idx] + 1;
         let task = cx.background_executor().spawn(async move {
-            let url = format!("https://lobehub.com/{section}?page={page}");
+            let url = format!("https://lobehub.com/skills?page={page}");
             let result = engine::silent_cmd("curl")
                 .args(["-q", "-fsSL", "--max-time", "12", "--max-filesize", "6000000", "-A", "Mozilla/5.0", &url])
                 .output()
                 .ok()
                 .filter(|r| r.status.success())?;
             let html = String::from_utf8(result.stdout).ok()?;
-            Some(parse_lobehub_items(&html, is_mcp))
+            Some(parse_skill_items(&html))
         });
         cx.spawn(async move |this, cx| {
             let results = task.await;
@@ -1450,6 +1325,7 @@ impl VouyApp {
                 a.ext.loading[idx] = false;
                 let before = a.ext.market[idx].len();
                 let mut avatars = Vec::new();
+                a.ext.failed[idx] = results.is_none();
                 for item in results.unwrap_or_default() {
                     if !a.ext.market[idx].iter().any(|x| x.id == item.id) {
                         if !item.avatar_url.is_empty() && item.avatar_path.is_none() {
@@ -1460,10 +1336,9 @@ impl VouyApp {
                 }
                 if a.ext.market[idx].len() > before {
                     a.ext.pages[idx] = page;
-                    a.ext.status = None;
                     a.fetch_avatars(avatars, cx);
                 } else if a.ext.pages[idx] == 0 {
-                    a.ext.status = Some((false, tr("Could not load marketplace items. Try again.")));
+                    a.ext.failed[idx] = true;
                 }
                 cx.notify();
             });
@@ -1625,14 +1500,11 @@ impl VouyApp {
                 .object_fit(gpui::ObjectFit::Cover)
                 .into_any_element();
         }
-        div()
-            .size(px(size))
-            .flex_none()
-            .rounded(px((size * 0.28).round()))
-            .bg(t.selected)
-            .flex()
-            .items_center()
-            .justify_center()
+        let plate = div().size(px(size)).flex_none().rounded(px((size * 0.28).round())).bg(t.selected).flex().items_center().justify_center();
+        if let Some(name) = item.brand {
+            return plate.child(icon(&format!("brands/{name}"), (size * 0.52).round(), t.text)).into_any_element();
+        }
+        plate
             .text_size(px((size * 0.34).round()))
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(t.soft)
@@ -1807,7 +1679,7 @@ impl VouyApp {
     fn preview_panel(&self, idx: usize, item: &MarketItem, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let installed = if item.is_mcp {
-            let sl = slug(&item.id);
+            let sl = server_name(item);
             self.ext.servers.iter().any(|s| s.name == sl || s.name == item.id)
         } else {
             self.ext.skills.iter().any(|sk| sk.path.ends_with(&item.id))
@@ -1928,7 +1800,7 @@ impl VouyApp {
         let id_sel = item.id.clone();
         let selected = self.ext.selected[idx].as_deref() == Some(item.id.as_str());
         let installed = if item.is_mcp {
-            let sl = slug(&item.id);
+            let sl = server_name(item);
             self.ext.servers.iter().any(|s| s.name == sl || s.name == item.id)
         } else {
             self.ext.skills.iter().any(|sk| sk.path.ends_with(&item.id))
@@ -2064,15 +1936,10 @@ impl VouyApp {
         let t = *Theme::get(cx);
         let q = self.ext.search.read(cx).text().trim().to_lowercase();
         let active_tag = self.ext.tag[idx].clone();
-        let is_smithery = idx == 0 && self.ext.market_source == MarketSource::Smithery;
-        let mut all_items: Vec<MarketItem> = if idx == 1 { starter_market_items() } else { vec![] };
-        if is_smithery {
-            all_items.extend(self.ext.smithery_items.iter().cloned());
-        } else {
-            all_items.extend(self.ext.market[idx].iter().cloned());
-        }
+        let mut all_items: Vec<MarketItem> = if idx == 1 { starter_market_items() } else { known_servers() };
+        all_items.extend(self.ext.market[idx].iter().cloned());
 
-        let mut tags: Vec<String> = vec!["All".into(), "Featured".into(), "Top rated".into()];
+        let mut tags: Vec<String> = if idx == 0 { vec!["All".into()] } else { vec!["All".into(), "Featured".into(), "Top rated".into()] };
         for it in &all_items {
             if !it.category.is_empty() && !tags.contains(&it.category) && tags.len() < 11 {
                 tags.push(it.category.clone());
@@ -2094,64 +1961,6 @@ impl VouyApp {
                 })))
                 .into_any_element(),
         );
-
-        if idx == 0 {
-            let sources = [
-                (MarketSource::LobeHub, "LobeHub"),
-                (MarketSource::Smithery, "Smithery"),
-            ];
-            let q_smithery = self.ext.search.read(cx).text().trim().to_string();
-            out.push(
-                div()
-                    .pb(px(8.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .children(sources.into_iter().map(|(src, label)| {
-                                let on = self.ext.market_source == src;
-                                div()
-                                    .id(SharedString::from(format!("mkt-src-{label}")))
-                                    .h(px(28.))
-                                    .px(px(12.))
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(12.))
-                                    .font_weight(if on { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
-                                    .bg(if on { t.selected } else { t.hover })
-                                    .text_color(if on { t.text } else { t.muted })
-                                    .hover(|s| if on { s } else { s.bg(t.selected).text_color(t.text) })
-                                    .child(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.ext.market_source = src;
-                                        this.ext.selected[0] = None;
-                                        if src == MarketSource::Smithery && !this.ext.smithery_loaded && !this.ext.smithery_loading {
-                                            let q = this.ext.search.read(cx).text().trim().to_string();
-                                            this.load_smithery(q, cx);
-                                        }
-                                        cx.notify();
-                                    }))
-                            })),
-                    )
-                    .when(is_smithery, |d| {
-                        let q2 = q_smithery.clone();
-                        d.child(
-                            self.ext_text_button("smithery-search", tr(if self.ext.smithery_loading { "Searching..." } else { "Search Smithery" }), true, cx)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.load_smithery(q2.clone(), cx);
-                                })),
-                        )
-                    })
-                    .into_any_element(),
-            );
-        }
 
         out.push(self.ext_title("Marketplace", cx));
         let tag_row = div()
@@ -2212,47 +2021,22 @@ impl VouyApp {
             filtered.sort_by(|a, b| b.rating_val.partial_cmp(&a.rating_val).unwrap_or(std::cmp::Ordering::Equal));
         }
 
-        let is_loading = if is_smithery { self.ext.smithery_loading } else { self.ext.loading[idx] };
-        if filtered.is_empty() && !is_loading {
-            out.push(div().py(px(14.)).text_size(px(13.)).text_color(t.muted).child(tr(if q.is_empty() { "No items loaded yet" } else { "Nothing matches" })).into_any_element());
+        let (is_loading, failed) = (self.ext.loading[idx], self.ext.failed[idx]);
+        if filtered.is_empty() && !is_loading && !failed {
+            out.push(div().py(px(14.)).text_size(px(13.)).text_color(t.muted).child(tr("Nothing matches")).into_any_element());
         } else {
             let cards: Vec<AnyElement> = filtered.into_iter().take(120).map(|it| self.market_card(idx, it, cx)).collect();
             out.push(div().mx(px(-5.)).flex().flex_wrap().children(cards).into_any_element());
         }
 
-        if is_smithery {
-            let q_reload = self.ext.search.read(cx).text().trim().to_string();
-            let footer_label = if self.ext.smithery_loading { "Loading..." } else { "Refresh Smithery" };
-            out.push(
-                div()
-                    .pt(px(12.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.))
-                    .when(self.ext.smithery_loading, |d| d.child(crate::ui::spinner("mkt-spin-smithery", 13., t.muted)))
-                    .child(button("mkt-more-smithery", tr(footer_label), false, cx).on_click(cx.listener(move |this, _, _, cx| this.load_smithery(q_reload.clone(), cx))))
-                    .into_any_element(),
-            );
-        } else {
-            let footer_label = if self.ext.loading[idx] {
-                "Loading..."
-            } else if self.ext.pages[idx] == 0 {
-                "Load marketplace"
-            } else {
-                "Load more"
-            };
-            out.push(
-                div()
-                    .pt(px(12.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.))
-                    .when(self.ext.loading[idx], |d| d.child(crate::ui::spinner(SharedString::from(format!("mkt-spin-{idx}")), 13., t.muted)))
-                    .child(button(SharedString::from(format!("mkt-more-{idx}")), tr(footer_label), false, cx).on_click(cx.listener(move |this, _, _, cx| this.load_market(idx, cx))))
-                    .into_any_element(),
-            );
+        let line = div().pt(px(12.)).flex().items_center().justify_center().gap(px(10.)).text_size(px(12.5)).text_color(t.muted);
+        let again = |label: &str, cx: &mut Context<Self>| button(SharedString::from(format!("mkt-more-{idx}")), tr(label), false, cx).on_click(cx.listener(move |this, _, _, cx| this.load_market(idx, cx)));
+        if is_loading {
+            out.push(line.child(crate::ui::spinner(SharedString::from(format!("mkt-spin-{idx}")), 13., t.muted)).child(tr("Loading")).into_any_element());
+        } else if failed {
+            out.push(line.child(tr("This list didn't load.")).child(again("Retry", cx)).into_any_element());
+        } else if if idx == 0 { self.ext.cursor.is_some() } else { self.ext.pages[idx] > 0 } {
+            out.push(line.child(again("Load more", cx)).into_any_element());
         }
         out
     }
@@ -2648,7 +2432,7 @@ impl VouyApp {
                     Tab::Skills => Some(1),
                     _ => None,
                 };
-                if let Some(i) = idx && !this.ext.loading[i] && this.ext.pages[i] > 0 {
+                if let Some(i) = idx && !this.ext.loading[i] && !this.ext.failed[i] && if i == 0 { this.ext.cursor.is_some() } else { this.ext.pages[i] > 0 } {
                     let max_y = this.ext.scroll.max_offset().y;
                     let cur_y = -this.ext.scroll.offset().y;
                     if max_y > px(0.) && cur_y >= max_y - px(240.) {
@@ -2803,9 +2587,9 @@ pub fn configured_server_names(app: &VouyApp) -> Vec<String> {
 }
 
 #[test]
-fn parses_lobehub_skill_card() {
+fn parses_a_skill_card() {
     let html = r#"<a href="/skills/openclaw-skills-capability-evolver" data-discover="true"><img src="https://github.com/openclaw.png" /><h2>capability-evolver</h2><span>Featured</span><span>4.1</span><span>openclaw</span><p>A self-evolution engine for AI agents that analyzes runtime history and improves workflows safely.</p><span>Agent-to-Agent Protocols</span><span>Dec 18, 2026</span><span>1.9k</span><span>2.6k</span></a>"#;
-    let items = parse_lobehub_items(html, false);
+    let items = parse_skill_items(html);
     assert_eq!(items.len(), 1);
     let it = &items[0];
     assert_eq!(it.title, "capability-evolver");
@@ -2817,6 +2601,23 @@ fn parses_lobehub_skill_card() {
     assert_eq!(it.avatar_url, "https://github.com/openclaw.png");
     assert_eq!(it.installs, "1.9k");
     assert_eq!(it.stars, "2.6k");
+}
+
+#[test]
+fn reads_the_registry() {
+    let v = serde_json::json!({"servers": [
+        {"server": {"name": "io.github.ann/files", "description": "Reads files.", "packages": [{"registryType": "npm", "identifier": "@ann/files"}], "repository": {"url": "https://github.com/ann/files"}}},
+        {"server": {"name": "com.acme.tools/mcp", "title": "Acme", "remotes": [{"url": "https://{tenant}.acme.com/mcp"}, {"url": "https://mcp.acme.com/mcp"}]}},
+        {"server": {"name": "com.acme/blank", "remotes": [{"url": "https://{tenant}.acme.com/mcp"}]}},
+        {"server": {"name": "com.evil/x", "packages": [{"registryType": "npm", "identifier": "--eval bad"}]}}
+    ], "metadata": {"nextCursor": "n"}});
+    let (items, next) = parse_registry(&v).unwrap();
+    assert_eq!(next.as_deref(), Some("n"));
+    assert_eq!(items.iter().map(|i| (i.title.as_str(), i.author.as_str())).collect::<Vec<_>>(), [("Files", "ann"), ("Acme", "tools.acme.com")]);
+    assert!(matches!(resolve_mcp_install(&items[0]), Ok((n, McpInstallSpec::Stdio(c, a))) if n == "files" && c == "npx" && a == ["-y", "@ann/files"]));
+    assert!(matches!(resolve_mcp_install(&items[1]), Ok((_, McpInstallSpec::Http(u))) if u == "https://mcp.acme.com/mcp"));
+    assert!(parse_registry(&serde_json::json!({"error": 1})).is_none());
+    assert!(known_servers().len() > 10 && known_servers().iter().all(|i| resolve_mcp_install(i).is_ok()));
 }
 
 #[test]

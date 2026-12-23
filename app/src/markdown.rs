@@ -1,5 +1,5 @@
 use gpui::{AnyElement, Font, FontStyle, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, StyledText, TextRun, div, font, prelude::*, px};
-use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::theme::Theme;
 
@@ -19,6 +19,8 @@ struct Inline {
     text: String,
     runs: Vec<TextRun>,
     links: Vec<(std::ops::Range<usize>, String)>,
+    /// Where inline code is, for the soft shape behind it.
+    code: Vec<std::ops::Range<usize>>,
 }
 
 pub struct LinkRequest(pub Option<String>, pub u64);
@@ -26,7 +28,7 @@ pub struct LinkRequest(pub Option<String>, pub u64);
 impl gpui::Global for LinkRequest {}
 
 pub(crate) fn link_color(t: &Theme) -> Hsla {
-    gpui::rgb(if t.is_dark() { 0x8cbaff } else { 0x1758b7 }).into()
+    t.link
 }
 
 pub(crate) fn local_file_path(url: &str) -> Option<String> {
@@ -58,8 +60,14 @@ enum Container {
     Footnote { label: String },
     Definition,
     List { ordered: bool, next: u64 },
-    Item { marker: String },
-    Table { rows: Vec<Vec<Inline>>, head: usize },
+    Item { marker: Marker },
+    Table { rows: Vec<Vec<Inline>>, head: usize, align: Vec<Alignment> },
+}
+
+enum Marker {
+    Dot,
+    Number(String),
+    Done(bool),
 }
 
 struct Builder<'a> {
@@ -130,6 +138,10 @@ impl<'a> Builder<'a> {
         self.style.last().copied().unwrap_or_default()
     }
 
+    fn quoted(&self) -> bool {
+        self.stack.iter().any(|c| matches!(c.0, Container::Quote))
+    }
+
     fn target(&mut self) -> &mut Inline {
         if let Some(c) = self.cell.as_mut() { c } else { &mut self.inline }
     }
@@ -145,7 +157,7 @@ impl<'a> Builder<'a> {
         } else {
             FontWeight::NORMAL
         };
-        let color: Hsla = if st.link { link_color(t) } else if st.muted { t.muted } else { t.text };
+        let color: Hsla = if st.link { link_color(t) } else if st.muted { t.muted } else if self.quoted() { t.soft } else { t.text };
         let mapped;
         let s = if st.sup || st.sub {
             mapped = s.chars().map(|c| if st.sup { sup_char(c) } else { sub_char(c) }).collect::<String>();
@@ -156,9 +168,9 @@ impl<'a> Builder<'a> {
         let run = TextRun {
             len: s.len(),
             font: if code { mono() } else { sans(weight, st.italic) },
-            color: if code && !st.link { t.soft } else { color },
-            background_color: code.then_some(t.code_bg),
-            underline: st.link.then(|| gpui::UnderlineStyle { thickness: px(1.), color: Some(color.opacity(0.65)), wavy: false }),
+            color,
+            background_color: None,
+            underline: st.link.then(|| gpui::UnderlineStyle { thickness: px(1.), color: Some(color.opacity(0.35)), wavy: false }),
             strikethrough: st.strike.then(|| gpui::StrikethroughStyle { thickness: px(1.), color: Some(t.muted) }),
         };
         let url = if st.link { self.link_url.clone() } else { None };
@@ -166,6 +178,9 @@ impl<'a> Builder<'a> {
         let start = target.text.len();
         target.text.push_str(s);
         target.runs.push(run);
+        if code {
+            target.code.push(start..start + s.len());
+        }
         if let Some(u) = url.filter(|u| !u.is_empty()) {
             target.links.push((start..start + s.len(), u));
         }
@@ -198,8 +213,10 @@ impl<'a> Builder<'a> {
 
     fn text_element(&self, inline: Inline, size: f32, line: f32) -> AnyElement {
         let styled = StyledText::new(SharedString::from(inline.text.clone())).with_runs(inline.runs);
+        let shapes = (!inline.code.is_empty()).then(|| code_shapes(styled.layout().clone(), inline.code, line, self.t.hover));
+        let place = || div().relative().text_size(px(size)).line_height(px(line)).children(shapes);
         if inline.links.is_empty() {
-            return div().text_size(px(size)).line_height(px(line)).child(styled).into_any_element();
+            return place().child(styled).into_any_element();
         }
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -210,7 +227,7 @@ impl<'a> Builder<'a> {
                 open_link(u.clone(), cx);
             }
         });
-        div().text_size(px(size)).line_height(px(line)).child(text).into_any_element()
+        place().child(text).into_any_element()
     }
 
     fn media(&mut self, url: &str, label: &str, explicit_image: bool) -> Option<AnyElement> {
@@ -236,7 +253,7 @@ impl<'a> Builder<'a> {
             self.stack.last_mut().unwrap().1.push(item);
             return;
         }
-        if self.heading.is_none() && inline.links.is_empty() && inline.runs.len() == 1 && inline.runs[0].background_color.is_some() && looks_like_path(inline.text.trim()) {
+        if self.heading.is_none() && inline.links.is_empty() && inline.runs.len() == 1 && inline.code.len() == 1 && looks_like_path(inline.text.trim()) {
             let path = inline.text.trim();
             let item = self.media(path, "", false).unwrap_or_else(|| file_chip(path, self.t));
             self.stack.last_mut().unwrap().1.push(item);
@@ -249,13 +266,14 @@ impl<'a> Builder<'a> {
             }
         }
         let (size, line) = match self.heading {
-            Some(HeadingLevel::H1) => (self.size + 7., self.size + 15.),
-            Some(HeadingLevel::H2) => (self.size + 4., self.size + 12.),
-            Some(_) => (self.size + 1., self.size + 9.),
-            None => (self.size, self.size * 1.62),
+            Some(HeadingLevel::H1) => (self.size + 6., self.size + 14.),
+            Some(HeadingLevel::H2) => (self.size + 3., self.size + 12.),
+            Some(_) => (self.size + 1., self.size + 10.),
+            None => (self.size, body_line(self.size)),
         };
         let el = self.text_element(inline, size, line);
-        let el = if self.heading.is_some() { div().pt(px(6.)).child(el).into_any_element() } else { el };
+        let first = self.stack.last().is_some_and(|c| c.1.is_empty());
+        let el = if self.heading.is_some() && !first { div().pt(px(if matches!(self.heading, Some(HeadingLevel::H1 | HeadingLevel::H2)) { 12. } else { 8. })).child(el).into_any_element() } else { el };
         self.stack.last_mut().unwrap().1.push(el);
     }
 
@@ -263,12 +281,17 @@ impl<'a> Builder<'a> {
         let (c, children) = self.stack.pop().unwrap();
         let t = self.t;
         let el = match c {
-            Container::Quote => div().pl(px(14.)).border_l_2().border_color(t.selected).text_color(t.muted).flex().flex_col().gap(px(8.)).children(children).into_any_element(),
+            Container::Quote => div()
+                .flex()
+                .gap(px(13.))
+                .child(div().w(px(3.)).flex_none().rounded_full().bg(t.line_strong))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(8.)).children(children))
+                .into_any_element(),
             Container::Callout { label, color } => div()
-                .pl(px(14.))
-                .py(px(2.))
-                .border_l_2()
-                .border_color(color)
+                .px(px(14.))
+                .py(px(11.))
+                .rounded(px(14.))
+                .bg(color.opacity(0.1))
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -284,26 +307,53 @@ impl<'a> Builder<'a> {
                 .child(div().flex_1().min_w_0().flex().flex_col().gap(px(4.)).children(children))
                 .into_any_element(),
             Container::Definition => div().pl(px(18.)).flex().flex_col().gap(px(4.)).children(children).into_any_element(),
-            Container::List { .. } => div().flex().flex_col().gap(px(4.)).children(children).into_any_element(),
-            Container::Item { marker } => div()
-                .flex()
-                .gap(px(8.))
-                .child(div().w(px(18.)).flex_none().text_size(px(self.size)).line_height(px(self.size * 1.62)).text_color(t.muted).child(marker))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(4.)).children(children))
-                .into_any_element(),
-            Container::Table { rows, head } => {
-                let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1);
-                let mut grid = div().w_full().flex().flex_col().gap(px(1.)).rounded(px(12.)).overflow_hidden();
+            Container::List { .. } => div().flex().flex_col().gap(px(6.)).children(children).into_any_element(),
+            Container::Item { marker } => {
+                let line = body_line(self.size);
+                let mark = div().w(px(20.)).h(px(line)).flex_none().flex().items_center();
+                let mark = match marker {
+                    Marker::Dot => mark.pl(px(6.)).child(div().size(px(5.)).rounded_full().bg(t.faint)),
+                    Marker::Number(n) => mark.text_size(px(self.size)).text_color(t.muted).child(n),
+                    Marker::Done(done) => mark.child(crate::ui::icon(if done { "check-circle" } else { "circle" }, 15., if done { t.good } else { t.faint })),
+                };
+                div().flex().gap(px(6.)).child(mark).child(div().flex_1().min_w_0().flex().flex_col().gap(px(6.)).children(children)).into_any_element()
+            }
+            Container::Table { rows, head, align } => {
+                let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+                // A column is as wide as its words need, within reason.
+                let wide: Vec<f32> = (0..cols).map(|c| rows.iter().filter_map(|r| r.get(c)).map(|i| i.text.chars().count()).max().unwrap_or(0).clamp(6, 42) as f32).collect();
+                let sum: f32 = wide.iter().sum();
+                let mut grid = div().w_full().flex().flex_col().rounded(px(14.)).bg(t.code_bg).overflow_hidden().pb(px(4.));
                 for (ri, row) in rows.into_iter().enumerate() {
-                    let mut r = div().flex().w_full().bg(if ri < head { t.field } else { t.code_bg });
-                    let n = row.len();
-                    for (ci, cell) in row.into_iter().enumerate() {
-                        r = r.child(div().flex_1().min_w_0().px(px(10.)).py(px(7.)).when(ci + 1 < cols, |d| d).child(self.text_element(cell, self.size - 1., (self.size - 1.) * 1.5)));
+                    let top = ri < head;
+                    let mut cells: Vec<Option<Inline>> = row.into_iter().map(Some).collect();
+                    cells.resize_with(cols, || None);
+                    if ri > 0 {
+                        grid = grid.child(div().mx(px(14.)).h(px(1.)).bg(t.hover));
                     }
-                    for _ in n..cols {
-                        r = r.child(div().flex_1());
-                    }
-                    grid = grid.child(r);
+                    grid = grid.child(div().flex().w_full().px(px(4.)).children(cells.into_iter().enumerate().map(|(ci, cell)| {
+                        let el = cell.map(|mut cell| {
+                            if top {
+                                for run in &mut cell.runs {
+                                    run.color = t.muted;
+                                    run.font.weight = FontWeight::MEDIUM;
+                                }
+                            }
+                            self.text_element(cell, self.size - 1., (self.size - 1.) * 1.54)
+                        });
+                        div()
+                            .w(gpui::relative(wide[ci] / sum))
+                            .min_w_0()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .flex()
+                            .map(|d| match align.get(ci) {
+                                Some(Alignment::Right) => d.justify_end(),
+                                Some(Alignment::Center) => d.justify_center(),
+                                _ => d,
+                            })
+                            .children(el.map(|e| div().min_w_0().child(e)))
+                    })));
                 }
                 grid.into_any_element()
             }
@@ -315,6 +365,55 @@ impl<'a> Builder<'a> {
 
 pub fn render(src: &str, t: &Theme, size: f32) -> AnyElement {
     render_inner(src, t, size, None)
+}
+
+/// Text that stays in the background, such as a thought.
+pub(crate) fn render_quiet(src: &str, t: &Theme, size: f32) -> AnyElement {
+    render_inner(src, &Theme { text: t.muted, soft: t.muted, ..*t }, size, None)
+}
+
+fn body_line(size: f32) -> f32 {
+    (size * 1.64).round()
+}
+
+/// The rounded shapes behind inline code, one for each line it runs over.
+fn code_shapes(layout: gpui::TextLayout, ranges: Vec<std::ops::Range<usize>>, line: f32, fill: Hsla) -> AnyElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            let text = layout.text();
+            let h = px((line * 0.84).round());
+            for r in &ranges {
+                let Some(part) = text.get(r.clone()) else { continue };
+                let at: Vec<_> = part.char_indices().filter_map(|(i, _)| layout.position_for_index(r.start + i)).collect();
+                let end = layout.position_for_index(r.end);
+                // The letters are all as wide as the first.
+                let step = at.windows(2).find(|w| w[0].y == w[1].y).map(|w| w[1].x - w[0].x).or_else(|| Some(end?.x - at.first()?.x)).unwrap_or_default();
+                // The place before the first letter of a line is the end of the
+                // line above it.
+                let mut at = at;
+                let letters: Vec<char> = part.chars().collect();
+                for i in 1..at.len() {
+                    if at[i - 1].y < at[i].y {
+                        at[i - 1] = gpui::point(at[i].x - step, at[i].y);
+                    }
+                }
+                let mut from = 0;
+                for row in at.chunk_by(|a, b| a.y == b.y) {
+                    // A space at the end of a line gets no shape.
+                    let blank = letters.get(from..from + row.len()).map_or(0, |l| l.iter().rev().take_while(|c| **c == ' ').count());
+                    from += row.len();
+                    let row = &row[..(row.len() - blank).max(1)];
+                    let origin = gpui::point(row[0].x - px(2.), row[0].y + (px(line) - h) / 2.);
+                    let size = gpui::size(row[row.len() - 1].x + step - row[0].x + px(4.), h);
+                    window.paint_quad(gpui::fill(gpui::Bounds { origin, size }, fill).corner_radii(px(5.)));
+                }
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+    .into_any_element()
 }
 
 pub fn render_reply(src: &str, t: &Theme, size: f32, cwd: &std::path::Path) -> AnyElement {
@@ -376,17 +475,17 @@ fn render_inner(src: &str, t: &Theme, size: f32, media_root: Option<&std::path::
                     b.flush();
                     let marker = match b.stack.last_mut() {
                         Some((Container::List { ordered: true, next }, _)) => {
-                            let m = format!("{next}.");
+                            let m = Marker::Number(format!("{next}."));
                             *next += 1;
                             m
                         }
-                        _ => "•".into(),
+                        _ => Marker::Dot,
                     };
                     b.stack.push((Container::Item { marker }, vec![]));
                 }
-                Tag::Table(_) => {
+                Tag::Table(align) => {
                     b.flush();
-                    b.stack.push((Container::Table { rows: vec![], head: 0 }, vec![]));
+                    b.stack.push((Container::Table { rows: vec![], head: 0, align }, vec![]));
                 }
                 Tag::TableHead | Tag::TableRow => b.row.clear(),
                 Tag::TableCell => b.cell = Some(Inline::default()),
@@ -437,7 +536,7 @@ fn render_inner(src: &str, t: &Theme, size: f32, media_root: Option<&std::path::
                 TagEnd::TableHead | TagEnd::TableRow => {
                     let row = std::mem::take(&mut b.row);
                     let is_head = matches!(tag, TagEnd::TableHead);
-                    if let Some((Container::Table { rows, head }, _)) = b.stack.last_mut() {
+                    if let Some((Container::Table { rows, head, .. }, _)) = b.stack.last_mut() {
                         rows.push(row);
                         if is_head {
                             *head = rows.len();
@@ -467,7 +566,7 @@ fn render_inner(src: &str, t: &Theme, size: f32, media_root: Option<&std::path::
             Event::HardBreak => b.push_text("\n", false),
             Event::Rule => {
                 b.flush();
-                b.stack.last_mut().unwrap().1.push(div().h(px(1.)).my(px(6.)).bg(t.hover).into_any_element());
+                b.stack.last_mut().unwrap().1.push(div().h(px(1.)).my(px(6.)).bg(t.line_strong).into_any_element());
             }
             Event::InlineMath(m) => {
                 b.style.push(Style { italic: true, ..b.cur() });
@@ -493,7 +592,11 @@ fn render_inner(src: &str, t: &Theme, size: f32, media_root: Option<&std::path::
                 b.push_text(&label, false);
                 b.style.pop();
             }
-            Event::TaskListMarker(done) => b.push_text(if done { "☑ " } else { "☐ " }, false),
+            Event::TaskListMarker(done) => {
+                if let Some((Container::Item { marker }, _)) = b.stack.last_mut() {
+                    *marker = Marker::Done(done);
+                }
+            }
             _ => {}
         }
     }
@@ -502,7 +605,7 @@ fn render_inner(src: &str, t: &Theme, size: f32, media_root: Option<&std::path::
         b.close();
     }
     let (_, children) = b.stack.pop().unwrap();
-    div().w_full().flex().flex_col().gap(px(9.)).children(children).into_any_element()
+    div().w_full().flex().flex_col().gap(px(size * 0.86)).children(children).into_any_element()
 }
 
 fn code_runs_cache() -> &'static std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<Vec<TextRun>>>> {
@@ -545,56 +648,135 @@ fn highlighted_code_runs(lang: &str, code: &str, t: &Theme) -> std::sync::Arc<Ve
 }
 
 pub fn code_block(lang: &str, code: &str, t: &Theme) -> AnyElement {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    lang.hash(&mut h);
-    code.hash(&mut h);
-    let copy_id = SharedString::from(format!("cp-code-{}", h.finish()));
-    let copy_text = code.to_string();
-    let runs = highlighted_code_runs(lang, code, t);
-    let styled = if runs.is_empty() {
-        div().child(code.to_string()).into_any_element()
-    } else {
-        StyledText::new(SharedString::from(code.to_string())).with_runs((*runs).clone()).into_any_element()
-    };
-    div()
-        .w_full()
-        .rounded(px(14.))
-        .bg(t.code_bg)
-        .overflow_hidden()
-        .child(
-            div()
-                .h(px(30.))
-                .px(px(14.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::NORMAL)
-                .text_color(t.faint)
-                .child(if lang.is_empty() { "text".to_string() } else { lang.to_string() })
-                .child(
+    let copy = SharedString::from(code.to_string());
+    let n = code.lines().count();
+    let cut = (n > CODE_LINES + 8).then(|| code.match_indices('\n').nth(CODE_LINES - 1).map(|(i, _)| i)).flatten();
+    CodeBlock { id: chip_id("code", &format!("{lang}{code}")), lang: lang.to_string(), code: copy, cut, more: n.saturating_sub(CODE_LINES), t: *t }.into_any_element()
+}
+
+/// Longer code is cut here until all of it is asked for.
+const CODE_LINES: usize = 40;
+
+#[derive(IntoElement)]
+struct CodeBlock {
+    id: SharedString,
+    lang: String,
+    code: SharedString,
+    cut: Option<usize>,
+    more: usize,
+    t: Theme,
+}
+
+#[derive(Default)]
+struct CodeView {
+    /// Long lines run on and scroll sideways.
+    straight: bool,
+    all: bool,
+    copied: bool,
+}
+
+fn lang_name(lang: &str) -> String {
+    match lang.to_lowercase().as_str() {
+        "" | "text" | "txt" | "plain" | "plaintext" => crate::i18n::tr("Text"),
+        "ts" | "typescript" => "TypeScript".into(),
+        "tsx" => "TSX".into(),
+        "js" | "javascript" => "JavaScript".into(),
+        "jsx" => "JSX".into(),
+        "rs" | "rust" => "Rust".into(),
+        "py" | "python" => "Python".into(),
+        "sh" | "bash" | "zsh" | "shell" | "console" => crate::i18n::tr("Terminal"),
+        "cpp" | "c++" => "C++".into(),
+        "cs" | "csharp" => "C#".into(),
+        "rb" => "Ruby".into(),
+        "kt" => "Kotlin".into(),
+        "yml" => "YAML".into(),
+        "md" => "Markdown".into(),
+        l @ ("html" | "css" | "json" | "yaml" | "toml" | "xml" | "sql" | "scss" | "svg" | "php") => l.to_uppercase(),
+        l => l.chars().next().map(|c| c.to_uppercase().collect::<String>() + &l[c.len_utf8()..]).unwrap_or_default(),
+    }
+}
+
+impl gpui::RenderOnce for CodeBlock {
+    fn render(self, window: &mut gpui::Window, cx: &mut gpui::App) -> impl IntoElement {
+        let t = self.t;
+        let view = window.use_keyed_state(self.id.clone(), cx, |_, _| CodeView::default());
+        let CodeView { straight, all, copied } = *view.read(cx);
+        let shown: SharedString = match self.cut {
+            Some(at) if !all => self.code[..at].to_string().into(),
+            _ => self.code.clone(),
+        };
+        let runs = highlighted_code_runs(&self.lang, &shown, &t);
+        let styled = if runs.is_empty() { div().child(shown).into_any_element() } else { StyledText::new(shown).with_runs((*runs).clone()).into_any_element() };
+        let ext = match self.lang.to_lowercase().as_str() {
+            "typescript" => "ts".to_string(),
+            "javascript" => "js".into(),
+            "rust" => "rs".into(),
+            "python" => "py".into(),
+            "bash" | "zsh" | "shell" | "console" => "sh".into(),
+            "" | "text" | "plain" | "plaintext" => "txt".into(),
+            l => l.to_string(),
+        };
+        let (wrap, copy, more) = (view.clone(), view.clone(), view);
+        let code = self.code;
+        let body = div().px(px(14.)).pb(px(12.)).font_family("Geist Mono").text_size(px(12.5)).line_height(px(20.)).text_color(t.soft);
+        div()
+            .w_full()
+            .min_w_0()
+            .rounded(px(14.))
+            .bg(t.code_bg)
+            .overflow_hidden()
+            .child(
+                div()
+                    .h(px(38.))
+                    .pl(px(12.))
+                    .pr(px(7.))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(crate::view_steps::file_mark(&format!("x.{ext}"), 16., &t))
+                    .child(div().flex_1().min_w_0().pl(px(6.)).truncate().text_size(px(12.5)).text_color(t.muted).child(lang_name(&self.lang)))
+                    .child(crate::ui::icon_button("wrap", "wrap", 14., cx, move |_, _, cx| wrap.update(cx, |v, cx| { v.straight = !v.straight; cx.notify(); })).size(px(24.)))
+                    .child(
+                        crate::ui::icon_button("copy", if copied { "check" } else { "copy" }, 13., cx, move |_, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.to_string()));
+                            copy.update(cx, |v, cx| {
+                                v.copied = true;
+                                cx.notify();
+                                cx.spawn(async move |this, cx| {
+                                    cx.background_executor().timer(std::time::Duration::from_millis(1400)).await;
+                                    let _ = this.update(cx, |v: &mut CodeView, cx| { v.copied = false; cx.notify(); });
+                                })
+                                .detach();
+                            });
+                        })
+                        .size(px(24.)),
+                    )
+                    .id(self.id.clone()),
+            )
+            .child(if straight {
+                body.id(SharedString::from(format!("{}-x", self.id))).overflow_x_scroll().restrict_scroll_to_axis().whitespace_nowrap().child(styled).into_any_element()
+            } else {
+                body.child(styled).into_any_element()
+            })
+            .when(self.cut.is_some() && !all, |d| {
+                d.child(
                     div()
-                        .id(copy_id)
-                        .h(px(22.))
-                        .px(px(6.))
+                        .id(SharedString::from(format!("{}-m", self.id)))
+                        .h(px(32.))
+                        .px(px(14.))
                         .flex()
                         .items_center()
-                        .gap(px(4.))
-                        .rounded(px(6.))
+                        .gap(px(6.))
                         .cursor_pointer()
-                        .text_size(px(11.))
-                        .text_color(t.faint)
-                        .hover(|s| s.bg(t.hover).text_color(t.text))
-                        .child(crate::ui::icon("copy", 11., t.faint))
-                        .child(crate::i18n::tr("Copy"))
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()));
-                        }),
-                ),
-        )
-        .child(div().px(px(14.)).pb(px(13.)).font_family("Geist Mono").text_size(px(12.5)).line_height(px(20.)).text_color(t.soft).child(styled))
-        .into_any_element()
+                        .text_size(px(12.))
+                        .text_color(t.muted)
+                        .hover(|s| s.text_color(t.text))
+                        .child(crate::tf!("Show {n} more", n = self.more))
+                        .child(crate::ui::icon("chevron-down", 11., t.muted))
+                        .on_click(move |_, _, cx| more.update(cx, |v, cx| { v.all = true; cx.notify(); })),
+                )
+            })
+    }
 }
 
 pub fn short_url(url: &str) -> String {
@@ -808,7 +990,7 @@ fn file_chip_labeled(path: &str, label: Option<&str>, t: &Theme) -> AnyElement {
                 .bg(blue.opacity(0.08))
                 .cursor_pointer()
                 .hover(|s| s.bg(blue.opacity(0.15)))
-                .child(crate::ui::icon("file", 13., blue))
+                .child(crate::view_steps::file_mark(path, 16., t))
                 .child(div().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(blue).child(title))
                 .when(!detail.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.muted).child(detail)))
                 .on_click(move |_, _, cx| open_link(open.clone(), cx)),
@@ -854,7 +1036,7 @@ pub(crate) fn decode_file_uri_path(path: &str) -> Option<String> {
 
 static FETCHING: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
 
-fn favicon(host: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn favicon(host: &str) -> Option<std::path::PathBuf> {
     if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
         return None;
     }

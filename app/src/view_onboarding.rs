@@ -685,6 +685,7 @@ impl VouyApp {
             .font_family("Geist")
             .child(page)
             .child(div().absolute().top_0().left_0().right_0().h(px(44.)).map(crate::ui::window_drag))
+            .when(!cfg!(target_os = "macos"), |d| d.child(div().absolute().top(px(13.)).right(px(12.)).child(self.window_controls(window, cx))))
     }
 }
 

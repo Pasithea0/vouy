@@ -319,6 +319,34 @@ fn carriedNameAt(text: []const u8, name_start: usize) bool {
     return false;
 }
 
+/// Whether `text[at..]` opens or closes a context update. Only this one is
+/// escaped in a user's message: a pasted text must not change the access or
+/// the folder of a CLI behind the desktop app's bridge.
+fn contextUpdateAt(text: []const u8, at: usize) bool {
+    if (text[at] != '<') return false;
+    const start = if (at + 1 < text.len and text[at + 1] == '/') at + 2 else at + 1;
+    return text.len -| start >= context_update_tag.len and std.ascii.eqlIgnoreCase(text[start..][0..context_update_tag.len], context_update_tag);
+}
+
+pub fn hasContextUpdate(text: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.findScalarPos(u8, text, from, '<')) |at| {
+        from = at + 1;
+        if (contextUpdateAt(text, at)) return true;
+    }
+    return false;
+}
+
+/// `text` with every context update tag in it escaped, or `text` itself.
+pub fn escapeContextUpdate(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    if (!hasContextUpdate(text)) return text;
+    var out: std.ArrayList(u8) = .empty;
+    for (text, 0..) |byte, at| {
+        if (contextUpdateAt(text, at)) try out.appendSlice(arena, escaped_open) else try out.append(arena, byte);
+    }
+    return out.items;
+}
+
 pub fn hasCarriedTag(text: []const u8) bool {
     var from: usize = 0;
     while (std.mem.findScalarPos(u8, text, from, '<')) |at| {

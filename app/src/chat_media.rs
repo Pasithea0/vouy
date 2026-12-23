@@ -128,7 +128,6 @@ impl RenderOnce for MediaCard {
         let error = current.error;
         let local_image = match &source { Source::Local(p) if kind == Kind::Image => Some(p.clone()), _ => None };
         let inline_video = cfg!(all(target_os = "linux", not(vouy_preview)));
-        let border = theme.line_strong.opacity(0.45);
         let current_key = key.clone();
 
         let container = div()
@@ -137,8 +136,6 @@ impl RenderOnce for MediaCard {
             .max_w(px(520.))
             .rounded(px(12.))
             .overflow_hidden()
-            .border_1()
-            .border_color(border)
             .bg(theme.code_bg);
 
         if let Some(path) = local_image {
@@ -215,8 +212,6 @@ impl RenderOnce for MediaCard {
                             .size(px(44.))
                             .rounded_full()
                             .bg(theme.canvas.opacity(0.85))
-                            .border_1()
-                            .border_color(theme.line_strong)
                             .flex()
                             .items_center()
                             .justify_center()

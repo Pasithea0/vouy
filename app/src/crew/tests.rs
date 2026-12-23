@@ -662,3 +662,79 @@ fn uncommitted_work_is_counted_from_git() {
     assert!(w.newest_ms > now_ms() - 60_000);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_ready_teammate_can_be_removed_renamed_and_brought_back() {
+    let root = temp_root("away");
+    let path = root.join("relay.json");
+    let edit = |f: &dyn Fn(&mut Settings)| Settings::edit_at(&path, f).unwrap();
+    edit(&|s| {
+        s.set("crew:scout", "name", "Sam");
+        s.set_lineup(&["crew:scout".into(), "crew:maker".into()]);
+        s.hide(Kind::Scout, true);
+        s.hide(Kind::Scout, true);
+    });
+    let s = Settings::load_from(&path);
+    let cast = cast_from(&s, vec![]);
+    assert_eq!((cast.len(), s.hidden()), (5, vec![Kind::Scout]));
+    assert_eq!(s.lineup(&cast), ["crew:maker"]);
+    // Old messages keep the name.
+    assert_eq!(s.known_name("crew:scout").as_deref(), Some("Sam"));
+    assert_eq!((s.known_name("crew:critic").as_deref(), s.known_name("mate-9")), (Some("Critic"), None));
+    // A line-up of people who are all gone falls to those who are here.
+    edit(&|s| s.set_lineup(&["crew:scout".into()]));
+    let s = Settings::load_from(&path);
+    assert_eq!(s.lineup(&cast_from(&s, vec![]))[0], "crew:maker");
+    edit(&|s| s.hide(Kind::Scout, false));
+    let s = Settings::load_from(&path);
+    let back = cast_from(&s, vec![]);
+    assert_eq!((back.len(), back[0].name.as_str()), (6, "Sam"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_made_teammate_can_be_renamed_and_deleted() {
+    let root = temp_root("own");
+    let file = root.join("crew.json");
+    std::fs::write(&file, r#"[{"id":"mate-1","name":"Old","extra_key":7},{"id":"mate-2","name":"Two"}]"#).unwrap();
+    let bots = patch_bot_at(&file, "mate-1", &json!({"name": "New"})).unwrap();
+    assert_eq!(bots[0].name, "New");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("extra_key"));
+    let left = delete_bot_at(&file, "mate-1").unwrap();
+    assert_eq!(left.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), ["mate-2"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_team_task_keeps_its_title() {
+    let mut r = relay_of(&[Kind::Maker]);
+    r.goal = "Fix the upload\nwith details".into();
+    assert_eq!(r.heading(), "Fix the upload");
+    let mut r = r.titled("  Uploads \n again ");
+    assert_eq!(r.heading(), "Uploads again");
+    let back = Relay::from_value(&r.to_value()).unwrap();
+    assert_eq!((back.heading(), back.goal.as_str()), ("Uploads again".into(), "Fix the upload\nwith details"));
+    // Files from before titles have none.
+    let mut old = r.to_value();
+    old.as_object_mut().unwrap().remove("title");
+    assert_eq!(Relay::from_value(&old).unwrap().heading(), "Fix the upload");
+    r = r.titled(&"x".repeat(500));
+    assert_eq!(r.heading().chars().count(), relay::TITLE_CAP);
+}
+
+#[test]
+fn reactions_stay_rare_and_typing_takes_its_time() {
+    let mut talk = talk::Talk::default();
+    for i in 0..5u64 {
+        let id = format!("u{i}");
+        talk.push(said(&id, None, "hi", i));
+        if i < 2 {
+            talk.react(&id, "crew:maker", Some(talk::Feel::Like), i);
+        }
+    }
+    assert!(talk.reacted_enough());
+    talk.push(said("u5", None, "hi", 9));
+    assert!(!talk.reacted_enough());
+    let (short, long) = (talk::typing_ms("ok", "a"), talk::typing_ms(&"word ".repeat(60), "a"));
+    assert!(short < long && long < 3000 && talk::typing_ms("ok", "a") != talk::typing_ms("ok", "b"));
+}

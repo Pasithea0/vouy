@@ -3,13 +3,26 @@ use gpui::{Focusable, Anchor, AnimationExt, AnyElement, ClipboardItem, Context, 
 use crate::app::VouyApp;
 use crate::i18n::tr;
 use crate::markdown;
-use crate::session::{Item, PlanEntry, ToolCall, diff_lines};
+use crate::session::{Item, ToolCall};
+use crate::view_steps::Act;
 use crate::theme::Theme;
-use crate::ui::{chip, icon, icon_button, menu_item, menu_title, shimmer, spacer, spinner};
+use crate::ui::{icon, icon_chip, icon_button, menu_item, menu_title, spacer, spinner};
 use crate::view_settings::Section;
 use crate::{FocusComposer, GoBack, GoForward, NewThread, OpenFolder, OpenSettings, SearchThreads, ShowShortcuts, StopTask, ToggleRightPanel, ToggleSidebar};
 
-const WIDTH: f32 = 720.;
+pub(crate) const WIDTH: f32 = 720.;
+
+/// How much Vouy may do without asking, as a picture. Full access stands out.
+fn mode_look(cat: &str, mode: &str) -> Option<(&'static str, Option<gpui::Hsla>)> {
+    if cat != "mode" {
+        return None;
+    }
+    Some(match mode {
+        "ask" => ("hand", None),
+        "full-access" => ("alert", Some(gpui::rgb(0xe58a3c).into())),
+        _ => ("shield", None),
+    })
+}
 
 pub(crate) fn greeting_type(line: String, color: gpui::Hsla) -> gpui::StyledText {
     let mut runs = Vec::new();
@@ -52,7 +65,7 @@ pub(crate) fn greeting_type(line: String, color: gpui::Hsla) -> gpui::StyledText
     gpui::StyledText::new(line).with_runs(runs)
 }
 
-fn desktop_title(c: &ToolCall) -> Option<String> {
+pub(crate) fn desktop_title(c: &ToolCall) -> Option<String> {
     if c.name != "computer_use" {
         return None;
     }
@@ -77,176 +90,30 @@ fn desktop_title(c: &ToolCall) -> Option<String> {
     })
 }
 
-fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
-    let mut chars = s.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{}...", head.trim_end())
-    } else {
-        head
-    }
-}
-
-fn tool_icon(c: &ToolCall) -> &'static str {
-    if c.name == "computer_use" {
-        return "desktop-action";
-    }
-    if c.kind == "execute" {
-        return "terminal";
-    }
-    if is_agent(c) {
-        return "agent";
-    }
-    if c.running() && c.status != "failed" && !matches!(c.kind.as_str(), "read" | "search" | "edit" | "think") {
-        return "task-run";
-    }
-    match c.kind.as_str() {
-        "edit" => "file-edit",
-        "read" => "read",
-        "search" => "search",
-        "fetch" => "globe",
-        "delete" => "trash",
-        "think" => "thought",
-        "move" => "file",
-        _ => "task-run",
-    }
-}
-
-fn is_agent(c: &ToolCall) -> bool {
+/// A call that hands work to another agent.
+pub(crate) fn is_agent(c: &ToolCall) -> bool {
     let t = c.title.to_lowercase();
     c.name == "team_ask"
         || c.name == "crew_delegate"
+        || matches!(c.name.as_str(), "Agent" | "Task")
         || c.input["request"]["agent"].is_string()
         || c.input["agent"].is_string()
-        || t.contains("subagent")
-        || t.starts_with("agent")
-        || t.starts_with("task")
+        || c.input["subagent_type"].is_string()
+        || (!matches!(c.kind.as_str(), "execute" | "read" | "edit" | "search" | "fetch") && (t.contains("subagent") || t.starts_with("agent") || t.starts_with("task")))
 }
 
-fn is_subagent_dispatched(c: &ToolCall) -> bool {
-    is_agent(c)
-        && c.status != "failed"
-        && (c.output.contains("works on it now") || c.output.contains("Sent to "))
-}
-
-fn clean_agent_output(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        if let Some(res) = val.get("result").and_then(|v| v.as_str()) {
-            return res.to_string();
-        }
-        if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
-            return err.to_string();
-        }
-    }
-    trimmed.to_string()
-}
-
-fn agent_name_and_model(c: &ToolCall) -> (Option<String>, Option<String>, Option<String>) {
-    let name = c.input["agent"]
-        .as_str()
-        .or_else(|| c.input["request"]["agent"].as_str())
-        .map(str::to_string);
-    let model = c.input["model"]
-        .as_str()
-        .or_else(|| c.input["request"]["model"].as_str())
-        .map(str::to_string);
-    let prompt = c.input["message"]
-        .as_str()
-        .or_else(|| c.input["request"]["message"].as_str())
-        .or_else(|| c.input["prompt"].as_str())
-        .or_else(|| c.input["task"].as_str())
-        .map(str::to_string);
-    (name, model, prompt)
-}
-
-fn is_explore(c: &ToolCall) -> bool {
-    matches!(c.kind.as_str(), "read" | "search")
-}
-
-fn verb(c: &ToolCall) -> String {
-    if let Some(title) = desktop_title(c) {
-        return title;
-    }
-    let live = (c.running() && c.status != "failed") || is_subagent_dispatched(c);
-    if is_agent(c) {
-        if c.name == "team_ask" {
-            return tr(if live { "Consulting team" } else { "Team responded" });
-        }
-        return tr(if live { "Running agent" } else { "Agent finished" });
-    }
-    let v = match c.kind.as_str() {
-        "execute" if c.status == "failed" => "Command failed",
-        "execute" if c.subject().is_empty() => if live { "Running command" } else { "Command finished" },
-        "execute" => if live { "Running" } else { "Ran" },
-        "edit" => if live { "Editing" } else { "Edited" },
-        "read" => if live { "Reading" } else { "Read" },
-        "search" => if live { "Searching" } else { "Searched" },
-        "fetch" => if live { "Fetching" } else { "Fetched" },
-        "delete" => if live { "Deleting" } else { "Deleted" },
-        "move" => if live { "Moving" } else { "Moved" },
-        _ => {
-            if !live {
-                if c.title == "Running" {
-                    return tr("Tool finished");
-                }
-                if let Some(rest) = c.title.strip_prefix("Running ") {
-                    return format!("{} {rest}", tr("Ran"));
-                }
-            }
-            return c.title.clone();
-        }
-    };
-    tr(v)
-}
-
-fn base(path: &str) -> String {
-    let seps: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
-    let p = path.trim_end_matches(seps);
-    if p.contains(' ') || p.contains('*') {
-        return p.to_string();
-    }
-    p.rsplit(seps).next().filter(|s| !s.is_empty()).unwrap_or(p).to_string()
-}
-
-fn fmt_secs(s: u64) -> String {
-    if s >= 60 {
-        let m = s / 60;
-        let rem = s % 60;
-        if rem == 0 { format!("{m}m") } else { format!("{m}m {rem}s") }
-    } else {
-        format!("{s}s")
-    }
-}
-
+/// What the chat draws as one piece.
 enum Block {
     One(usize),
-    Explore(Vec<usize>),
-    Runs(Vec<usize>),
+    /// Calls of one kind in a row.
+    Steps(Vec<usize>),
+    /// Subagents started or written to in a row.
+    Agents(Vec<usize>),
 }
 
 fn is_empty_run(c: &ToolCall) -> bool {
-    c.name != "computer_use" && !c.running() && c.status != "failed" && c.subject().trim().is_empty() && c.output.trim().is_empty() && c.diffs.is_empty()
+    c.name != "computer_use" && !c.running() && c.status != "failed" && crate::view_steps::subject_of(c).trim().is_empty() && c.output.trim().is_empty() && c.diffs.is_empty()
 }
-
-fn is_groupable_run(c: &ToolCall) -> bool {
-    !is_explore(c) && !is_agent(c) && matches!(c.kind.as_str(), "execute" | "other") && c.diffs.is_empty()
-}
-
-const ARG_COMMANDS: [&str; 1] = ["rename"];
-const APP_COMMANDS: [(&str, &str, bool); 11] = [
-    ("sites", "Describe the site; Vouy builds, previews, and publishes it", false),
-    ("plan", "Plan the work, then work the plan", false),
-    ("goal", "Keep working until the goal is met", false),
-    ("forge", "Full SDLC, delivered on verified results", true),
-    ("tide", "Create or run a scheduled Tide automation", false),
-    ("attention", "Plan tasks or notes in My Attention", false),
-    ("new", "Start a new task", false),
-    ("settings", "Open settings", false),
-    ("skills", "Manage skills", false),
-    ("providers", "Connect a provider", false),
-    ("shortcuts", "Keyboard shortcuts", false),
-];
 
 const SHOWN_TURNS: usize = 12;
 
@@ -263,18 +130,6 @@ fn transcript_window(items: &[Item], keep: usize) -> (usize, usize) {
 
 
 impl VouyApp {
-    fn toggle_open(&mut self, key: &str, cx: &mut Context<Self>) {
-        if !self.open_tools.remove(key) {
-            self.open_tools.insert(key.to_string());
-        }
-        cx.notify();
-    }
-
-    fn rule(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let t = *Theme::get(cx);
-        div().ml(px(6.)).pl(px(16.)).border_l_1().border_color(t.selected)
-    }
-
     fn render_user(&self, idx: usize, text: &str, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let (body, media) = crate::media_viewer::split_message(text);
@@ -287,7 +142,7 @@ impl VouyApp {
             .items_end()
             .gap(px(6.))
             .when(!media.is_empty(), |d| d.child(self.render_message_media(idx, &media, cx)))
-            .when(!body.is_empty(), |d| d.child(div().max_w(px(520.)).px(px(14.)).py(px(8.)).rounded(px(20.)).bg(t.bubble).text_size(px(14.)).line_height(px(21.)).font_weight(gpui::FontWeight::NORMAL).text_color(t.text).child(markdown::render(&body, &t, 14.))))
+            .when(!body.is_empty(), |d| d.child(div().max_w(px(520.)).px(px(14.)).py(px(8.)).rounded(px(20.)).bg(t.bubble).text_size(px(14.)).line_height(px(21.)).font_weight(gpui::FontWeight::NORMAL).text_color(t.text).child(crate::view_commands::sent_text(&body, &t, 14.).unwrap_or_else(|| markdown::render(&body, &t, 14.)))))
             .child(
                 div()
                     .flex()
@@ -295,14 +150,21 @@ impl VouyApp {
                     .pt(px(2.))
                     .invisible()
                     .group_hover(group, |s| s.visible())
-                    .child(icon_button(SharedString::from(format!("ue-{idx}")), "edit-msg", 14., cx, cx.listener(move |this, _, window, cx| this.edit_message(edit.clone(), window, cx))).size(px(24.)))
+                    .when(!self.sub.is_open(), |d| d.child(icon_button(SharedString::from(format!("ue-{idx}")), "edit-msg", 14., cx, cx.listener(move |this, _, window, cx| this.edit_message(edit.clone(), window, cx))).size(px(24.))))
                     .child(icon_button(SharedString::from(format!("uc-{idx}")), "copy", 14., cx, move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))).size(px(24.))),
             )
             .into_any_element()
     }
 
-    fn render_agent(&self, idx: usize, text: &str, end: bool, retry: Option<String>, cx: &mut Context<Self>) -> AnyElement {
+    /// The answer. Its last part ends the turn: `card` with what changed, then
+    /// what can be done with the answer and how long it took.
+    #[allow(clippy::too_many_arguments)]
+    fn render_agent(&self, idx: usize, text: &str, end: bool, retry: Option<String>, card: Option<AnyElement>, took: Option<u64>, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
+        // The newest answer shows what can be done with it. Older ones show it
+        // under the pointer.
+        let last = retry.is_some();
+        let retry = retry.filter(|_| !self.sub.is_open());
         let (text, followups) = split_followups(text);
         let text = text.as_str();
         let copy = text.to_string();
@@ -314,307 +176,42 @@ impl VouyApp {
             .flex_col()
             .id(group.clone())
             .child(markdown::render_reply(text, &t, 14., std::path::Path::new(&self.active_cwd())))
+            .children(card.map(|c| div().pt(px(14.)).child(c)))
+            .when(end, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .ml(px(-5.))
+                        .pt(px(8.))
+                        .when(!last, |d| d.invisible().group_hover(group, |s| s.visible()))
+                        .child(icon_button(SharedString::from(format!("ac-{idx}")), "copy", 14., cx, move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))).size(px(24.)))
+                        .children(retry.map(|r| icon_button(SharedString::from(format!("ar-{idx}")), "retry", 14., cx, cx.listener(move |this, _, _, cx| this.send(r.clone(), cx))).size(px(24.))))
+                        .children(took.map(|n| div().pl(px(6.)).child(crate::view_steps::detail_text(crate::view_steps::whole_span(n), &t)))),
+                )
+            })
             .when(show_followups, |d| {
                 d.child(div().pt(px(10.)).flex().flex_wrap().gap(px(6.)).children(followups.into_iter().enumerate().map(|(i, f)| {
                     let send = f.clone();
                     div()
                         .id(SharedString::from(format!("fu-{idx}-{i}")))
-                        .px(px(10.))
-                        .py(px(5.))
-                        .rounded(px(9.))
+                        .h(px(30.))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .rounded_full()
                         .bg(t.hover)
                         .cursor_pointer()
-                        .text_size(px(12.5))
+                        .text_size(px(13.))
                         .text_color(t.soft)
                         .hover(|s| s.bg(t.selected).text_color(t.text))
+                        .child(icon("reply", 13., t.muted))
                         .child(f)
                         .on_click(cx.listener(move |this, _, _, cx| this.send(send.clone(), cx)))
                 })))
             })
-            .when(end, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .gap(px(2.))
-                        .ml(px(-5.))
-                        .pt(px(4.))
-                        .invisible()
-                        .group_hover(group, |s| s.visible())
-                        .child(icon_button(SharedString::from(format!("ac-{idx}")), "copy", 14., cx, move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))).size(px(24.)))
-                        .children(retry.map(|r| icon_button(SharedString::from(format!("ar-{idx}")), "retry", 14., cx, cx.listener(move |this, _, _, cx| this.send(r.clone(), cx))).size(px(24.)))),
-                )
-            })
-            .into_any_element()
-    }
-
-    fn render_thought(&self, session_id: &str, idx: usize, text: &str, done: bool, secs: u64, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
-        let key = format!("th-{session_id}-{idx}");
-        let open = self.open_tools.contains(&key);
-        let k2 = key.clone();
-        let group = SharedString::from(format!("thg-{idx}"));
-        let body = text.trim();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .id(SharedString::from(key))
-                    .group(group.clone())
-                    .min_w_0().overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .min_w_0()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .child(if done {
-                        icon("thought", 14., t.faint).into_any_element()
-                    } else {
-                        icon("thought", 14., t.muted)
-                            .with_animation(
-                                SharedString::from(format!("thic-{idx}")),
-                                gpui::Animation::new(std::time::Duration::from_millis(1400))
-                                    .repeat()
-                                    .with_easing(gpui::ease_in_out),
-                                |el, p| el.opacity(0.45 + ((p * std::f32::consts::TAU).sin() * 0.5 + 0.5) * 0.55),
-                            )
-                            .into_any_element()
-                    })
-                    .child(if done {
-                        div().text_size(px(13.)).line_height(px(21.)).text_color(t.muted).group_hover(group.clone(), |s| s.text_color(t.soft)).child(if secs > 0 { crate::tf!("Thought for {n}", n = fmt_secs(secs)) } else { tr("Thought for a moment") }).into_any_element()
-                    } else {
-                        shimmer(SharedString::from(format!("shm-{idx}")), tr("Thinking"), 13., cx).into_any_element()
-                    })
-                    .child(div().flex_none().child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(&k2, cx))),
-            )
-            .when(open && !body.is_empty(), |d| {
-                d.child(self.rule(cx).min_w_0().text_size(px(13.)).line_height(px(21.))
-                    .text_color(t.soft).whitespace_normal().child(body.to_owned()))
-            })
-            .into_any_element()
-    }
-
-    fn render_explore(&self, calls: Vec<&ToolCall>, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
-        let key = format!("ex-{}", calls[0].id);
-        let open = self.open_tools.contains(&key);
-        let live = calls.iter().rev().find(|c| c.running() && c.status != "failed");
-        let reads = calls.iter().filter(|c| c.kind == "read").count();
-        let searches = calls.len() - reads;
-        let summary = match (reads, searches) {
-            (1, 0) => tr("Read 1 file"),
-            (r, 0) => crate::tf!("Read {n} files", n = r),
-            (0, 1) => tr("Searched 1 time"),
-            (0, s) => crate::tf!("Searched {n} times", n = s),
-            (r, s) => crate::tf!(
-                "Explored {files} and {searches}",
-                files = if r == 1 { tr("1 file") } else { crate::tf!("{n} files", n = r) },
-                searches = if s == 1 { tr("1 search") } else { crate::tf!("{n} searches", n = s) }
-            ),
-        };
-        let k2 = key.clone();
-        let group = SharedString::from(format!("exg-{key}"));
-        let header = div()
-            .id(SharedString::from(key.clone()))
-            .group(group.clone())
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .cursor_pointer()
-            .child(if live.is_some() {
-                icon("explore", 14., t.text)
-                    .with_animation(
-                        SharedString::from(format!("exic-{key}")),
-                        gpui::Animation::new(std::time::Duration::from_millis(1050)).repeat().with_easing(gpui::ease_in_out),
-                        |el, p| el.opacity(0.38 + ((p * std::f32::consts::TAU).sin() * 0.5 + 0.5) * 0.62),
-                    )
-                    .into_any_element()
-            } else {
-                icon("explore", 14., t.faint).into_any_element()
-            })
-            .child(match live {
-                Some(c) => div().flex().min_w_0().overflow_hidden().items_center().gap(px(5.))
-                    .child(shimmer(SharedString::from(format!("exs-{key}")), verb(c), 13., cx))
-                    .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.soft)
-                        .child(base(&c.subject()).split_whitespace().take(14).collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>()))
-                    .into_any_element(),
-                None => div().text_size(px(13.)).line_height(px(21.)).text_color(t.muted).group_hover(group.clone(), |s| s.text_color(t.soft)).child(summary).into_any_element(),
-            })
-            .child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(&k2, cx)));
-        let mut list = self.rule(cx).flex().flex_col().gap(px(2.));
-        for c in &calls {
-            let failed = c.status == "failed";
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(22.))
-                    .child(icon(tool_icon(c), 13., if failed { t.danger } else { t.faint }))
-                    .child(div().flex_none().text_size(px(12.5)).text_color(if failed { t.danger } else { t.muted }).child(verb(c)))
-                    .child(div().min_w_0().truncate().font_family("Geist Mono").text_size(px(12.)).text_color(t.soft).child(c.subject())),
-            );
-        }
-        div().flex().flex_col().gap(px(4.)).child(header).when(open, |d| d.child(list)).into_any_element()
-    }
-
-    fn render_tool(&self, call: &ToolCall, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
-        let open = self.open_tools.contains(&call.id);
-        let id = call.id.clone();
-        let subject = if call.name == "computer_use" { String::new() } else { call.subject() };
-        let has_body = !call.output.trim().is_empty() || !call.diffs.is_empty();
-        let lines: Vec<(char, String)> = call.diffs.iter().flat_map(diff_lines).collect();
-        let adds = lines.iter().filter(|l| l.0 == '+').count();
-        let dels = lines.len() - adds;
-        let failed = call.status == "failed";
-        let dispatched = is_subagent_dispatched(call);
-        let live = (call.running() && !failed) || dispatched;
-        let group = SharedString::from(format!("tool-{}", call.id));
-        let (agent_name, agent_model, agent_prompt) = if is_agent(call) { agent_name_and_model(call) } else { (None, None, None) };
-        let label = if let Some(aname) = &agent_name {
-            aname.clone()
-        } else if call.kind == "edit" && !subject.is_empty() {
-            base(&subject)
-        } else if subject.is_empty() {
-            call.diffs.first().map(|d| base(&d.path)).unwrap_or_default()
-        } else {
-            subject.clone()
-        };
-        let has_body = has_body || agent_prompt.is_some();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .id(SharedString::from(format!("tr-{}", call.id)))
-                    .group(group.clone())
-                    .min_w_0().overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .when(has_body, |d| d.cursor_pointer())
-                    .child(if live {
-                        icon(tool_icon(call), 14., t.text)
-                            .with_animation(
-                                SharedString::from(format!("tic-{}", call.id)),
-                                gpui::Animation::new(std::time::Duration::from_millis(950)).repeat().with_easing(gpui::ease_in_out),
-                                |el, p| el.opacity(0.38 + ((p * std::f32::consts::TAU).sin() * 0.5 + 0.5) * 0.62),
-                            )
-                            .into_any_element()
-                    } else {
-                        icon(tool_icon(call), 14., if failed { t.danger } else { t.faint }).into_any_element()
-                    })
-                    .child(if live {
-                        shimmer(SharedString::from(format!("tsh-{}", call.id)), verb(call), 13., cx).into_any_element()
-                    } else {
-                        div().flex_none().text_size(px(13.)).line_height(px(21.)).text_color(if failed { t.danger } else { t.muted }).child(verb(call)).into_any_element()
-                    })
-                    .when(!label.is_empty(), |d| {
-                        let first_line = label.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-                        let one_line = truncate_ellipsis(first_line, 68);
-                        d.child(div().min_w_0().truncate().font_family("Geist Mono").text_size(px(12.)).text_color(t.soft).child(one_line))
-                    })
-                    .when_some(agent_model.clone(), |d, m| {
-                        d.child(div().flex_none().px(px(6.)).py(px(1.)).rounded(px(6.)).bg(t.hover).text_size(px(11.)).text_color(t.muted).child(crate::brand::model_name(&m)))
-                    })
-                    .when(!live && !failed && call.kind != "edit" && call.diffs.is_empty(), |d| {
-                        let line = call.output.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('{') && !l.starts_with('['));
-                        match line {
-                            Some(l) => {
-                                let joined = l.split_whitespace().take(12).collect::<Vec<_>>().join(" ");
-                                let short = truncate_ellipsis(&joined, 48);
-                                d.child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.faint).child(short))
-                            }
-                            None => d,
-                        }
-                    })
-                    .when(adds + dels > 0, |d| d.child(div().flex().gap(px(5.)).font_family("Geist").text_size(px(12.)).child(div().text_color(t.good).child(format!("+{adds}"))).child(div().text_color(t.danger).child(format!("-{dels}")))))
-                    .when(has_body, |d| d.child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(&id, cx))),
-            )
-            .when(open && has_body, |d| {
-                if is_agent(call) {
-                    let clean_out = clean_agent_output(&call.output);
-                    let mut body = self.rule(cx).flex().flex_col().gap(px(8.)).py(px(4.));
-                    if let Some(prompt) = agent_prompt.as_ref().filter(|p| !p.trim().is_empty()) {
-                        body = body.child(
-                            div()
-                                .px(px(10.))
-                                .py(px(7.))
-                                .rounded(px(10.))
-                                .bg(t.hover)
-                                .text_size(px(12.5))
-                                .line_height(px(19.))
-                                .text_color(t.text)
-                                .whitespace_normal()
-                                .child(prompt.clone()),
-                        );
-                    }
-                    if !clean_out.is_empty() {
-                        body = body.child(
-                            div()
-                                .text_size(px(12.5))
-                                .line_height(px(19.))
-                                .text_color(t.soft)
-                                .whitespace_normal()
-                                .child(clean_out),
-                        );
-                    }
-                    d.child(body)
-                } else if !lines.is_empty() {
-                    let total = lines.len();
-                    let mut body = self.rule(cx).flex().flex_col().font_family("Geist Mono").text_size(px(12.)).line_height(px(19.));
-                    for (sign, l) in lines.into_iter().take(60) {
-                        body = body.child(div().flex().gap(px(8.)).text_color(if sign == '+' { t.good } else { t.danger }).child(div().w(px(8.)).flex_none().child(sign.to_string())).child(div().min_w_0().truncate().child(l)));
-                    }
-                    if total > 60 {
-                        body = body.child(div().text_color(t.faint).child(crate::tf!("{n} more lines", n = total - 60)));
-                    }
-                    d.child(body)
-                } else {
-                    let all: Vec<&str> = call.output.trim_end().lines().collect();
-                    let n = all.len();
-                    let mut text = all.into_iter().take(40).collect::<Vec<_>>().join("\n");
-                    if n > 40 {
-                        text.push_str(&format!("\n{}", crate::tf!("{n} more lines", n = n - 40)));
-                    }
-                    d.child(self.rule(cx).font_family("Geist Mono").text_size(px(12.)).line_height(px(19.)).text_color(t.muted).child(text))
-                }
-            })
-            .into_any_element()
-    }
-
-    fn render_plan(&self, entries: &[PlanEntry], cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
-        let done = entries.iter().filter(|e| e.status == "completed").count();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(div().flex().items_center().gap(px(6.)).child(icon("todo", 14., t.faint)).child(div().text_size(px(13.)).line_height(px(21.)).text_color(t.muted).child(format!("{}  {}", tr("To-dos"), crate::tf!("{done} of {total}", done = done, total = entries.len())))))
-            .child(self.rule(cx).flex().flex_col().gap(px(3.)).children(entries.iter().map(|e| {
-                let fin = e.status == "completed";
-                let live = e.status == "in_progress";
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(9.))
-                    .child(div().size(px(14.)).flex().items_center().justify_center().child(
-                        if fin {
-                            div().size(px(6.)).rounded_full().bg(t.faint).into_any_element()
-                        } else if live {
-                            div().size(px(6.)).rounded_full().bg(t.text).into_any_element()
-                        } else {
-                            icon("circle", 12., t.faint).into_any_element()
-                        }
-                    ))
-                    .child(div().text_size(px(13.5)).line_height(px(21.)).text_color(if fin { t.faint } else if live { t.text } else { t.soft }).when(fin, |d| d.line_through()).child(e.content.clone()))
-            })))
             .into_any_element()
     }
 
@@ -636,229 +233,210 @@ impl VouyApp {
                         .rounded(px(9.))
                         .cursor_pointer()
                         .hover(|s| s.bg(t.hover))
-                        .child(div().w(px(16.)).flex_none().text_size(px(12.)).text_color(t.faint).child(format!("{}", i + 1)))
+                        .child(div().size(px(20.)).flex_none().flex().items_center().justify_center().rounded(px(6.)).bg(t.hover).text_size(px(12.)).text_color(t.muted).child(format!("{}", i + 1)))
                         .child(div().flex_1().text_size(px(13.5)).text_color(t.text).child(name.clone()))
                         .on_click(cx.listener(move |this, _, _, cx| this.answer(Some(id2.clone()), cx))),
                 );
             }
             return Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(crate::markdown::render(&p.title, &t, 14.))
+                crate::view_steps::card(&t)
+                    .rounded(px(18.))
+                    .p(px(8.))
+                    .gap(px(8.))
+                    .child(div().px(px(10.)).pt(px(8.)).child(crate::markdown::render(&p.title, &t, 14.)))
                     .child(rows)
-                    .child(div().px(px(10.)).py(px(4.)).rounded(px(10.)).bg(t.field).child(self.answer_input.clone()))
+                    .child(div().px(px(12.)).py(px(6.)).rounded(px(10.)).bg(t.field).child(self.answer_input.clone()))
                     .into_any_element(),
             );
         }
+        let options = p.options.iter().map(|(id, name, _)| (id.clone(), name.clone())).collect();
+        Some(self.permission_card(&p.kind, if p.subject.is_empty() { &p.title } else { &p.subject }, options, |this, id, cx| this.answer(Some(id), cx), cx))
+    }
+
+    /// Asks whether to run something, naming exactly what. Every chat asks
+    /// with this card.
+    pub(crate) fn permission_card(&self, kind: &str, subject: &str, options: Vec<(String, String)>, answer: fn(&mut Self, String, &mut Context<Self>), cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
         let mut buttons = div().flex().gap(px(6.)).flex_wrap();
-        for (i, (id, name, _)) in p.options.iter().enumerate() {
-            let id2 = id.clone();
-            buttons = buttons.child(crate::ui::button(SharedString::from(format!("perm-{id}")), name.clone(), i == 0, cx).on_click(cx.listener(move |this, _, _, cx| this.answer(Some(id2.clone()), cx))));
+        for (i, (id, name)) in options.into_iter().enumerate() {
+            buttons = buttons.child(crate::ui::button(SharedString::from(format!("perm-{id}")), name, i == 0, cx).on_click(cx.listener(move |this, _, _, cx| answer(this, id.clone(), cx))));
         }
-        let what = match p.kind.as_str() {
-            "execute" => tr("Allow Vouy to run this command?"),
-            "edit" => tr("Allow Vouy to edit this file?"),
-            "delete" => tr("Allow Vouy to delete this?"),
-            "fetch" => tr("Allow Vouy to open this link?"),
-            _ => tr("Allow Vouy to use this tool?"),
+        let (what, act) = match kind {
+            "execute" => (tr("Allow Vouy to run this command?"), Act::Run),
+            "edit" => (tr("Allow Vouy to edit this file?"), Act::Edit),
+            "delete" => (tr("Allow Vouy to delete this?"), Act::Delete),
+            "fetch" => (tr("Allow Vouy to open this link?"), Act::Page),
+            _ => (tr("Allow Vouy to use this tool?"), Act::Other),
         };
-        Some(
-            div()
+        let tint = act.tint(&t);
+        crate::view_steps::card(&t)
+            .rounded(px(18.))
+            .p(px(14.))
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().size(px(28.)).flex_none().flex().items_center().justify_center().rounded(px(9.)).bg(tint.opacity(0.15)).child(icon(act.icon(), 16., tint)))
+                    .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(what)),
+            )
+            .child(
+                div()
+                    .id("perm-what")
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(10.))
+                    .bg(t.code_bg)
+                    .font_family("Geist Mono")
+                    .text_size(px(12.))
+                    .line_height(px(19.))
+                    .text_color(t.text)
+                    .child(subject.to_string()),
+            )
+            .child(buttons)
+            .into_any_element()
+    }
+
+    /// One block, with what it is: "user", "agent", "step" or "note".
+    #[allow(clippy::too_many_arguments)]
+    fn render_block(&self, s: &crate::session::Session, blocks: &[Block], bi: usize, rail: bool, card: Option<AnyElement>, took: Option<u64>, last_user: &mut Option<String>, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let calls = |v: &[usize]| -> Vec<&ToolCall> { v.iter().filter_map(|i| if let Item::Tool(c) = &s.items[*i] { Some(c) } else { None }).collect() };
+        let i = match &blocks[bi] {
+            Block::Steps(v) => return self.render_steps(s, &calls(v), rail, cx),
+            Block::Agents(v) => return self.render_agents(s, &calls(v), rail, cx),
+            Block::One(i) => *i,
+        };
+        match &s.items[i] {
+            Item::User { text, .. } => {
+                *last_user = Some(text.clone());
+                self.find_mark(i, self.render_user(i, text, cx), cx)
+            }
+            Item::Agent { text, .. } => {
+                let newest = bi + 1 == blocks.len();
+                let next_user = blocks.get(bi + 1).is_none_or(|nb| matches!(nb, Block::One(j) if matches!(s.items[*j], Item::User { .. })));
+                let end = next_user && !(s.running && newest);
+                self.find_mark(i, self.render_agent(i, text, end, last_user.clone().filter(|_| newest), card, took, cx), cx)
+            }
+            Item::Thought { text, done, secs, started } => self.render_thought(s, i, text, *done, *secs, *started, rail, cx),
+            Item::Tool(c) => self.render_steps(s, &[c], rail, cx),
+            Item::Plan(e) => self.render_plan(s, i, e, rail, cx),
+            Item::Notice { severity, title, detail } => div()
                 .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(div().flex().items_center().gap(px(6.)).child(icon("shield", 14., t.text)).child(div().text_size(px(13.5)).text_color(t.text).child(what)))
-                .child(self.rule(cx).font_family("Geist Mono").text_size(px(12.)).line_height(px(19.)).text_color(t.soft).child(if p.subject.is_empty() { p.title.clone() } else { p.subject.clone() }))
-                .child(buttons)
+                .items_start()
+                .gap(px(11.))
+                .text_size(px(13.))
+                .line_height(px(20.))
+                .text_color(t.muted)
+                .child(div().h(px(20.)).flex().items_center().child(icon(if severity == "warning" || severity == "error" { "alert" } else { "info" }, 16., t.muted)))
+                .child(div().flex_1().min_w_0().child(match detail {
+                    Some(d) => format!("{title}  {d}"),
+                    None => title.clone(),
+                }))
                 .into_any_element(),
-        )
-    }
-
-    fn render_runs(&self, calls: Vec<&ToolCall>, cx: &mut Context<Self>) -> AnyElement {
-        if calls.len() == 1 {
-            return self.render_tool(calls[0], cx);
+            Item::Error(e) => div()
+                .flex()
+                .items_start()
+                .gap(px(10.))
+                .px(px(14.))
+                .py(px(11.))
+                .rounded(px(14.))
+                .bg(t.danger.opacity(0.1))
+                .text_size(px(13.5))
+                .line_height(px(20.))
+                .text_color(t.text)
+                .child(div().h(px(20.)).flex().items_center().child(icon("alert", 16., t.danger)))
+                .child(div().flex_1().min_w_0().child(tr(e)))
+                .into_any_element(),
         }
-        let t = *Theme::get(cx);
-        let key = format!("rn-{}", calls[0].id);
-        let open = self.open_tools.contains(&key);
-        let live = calls.iter().rev().find(|c| c.running() && c.status != "failed");
-        let n = calls.len();
-        let desktop = calls.iter().all(|c| c.name == "computer_use");
-        let summary = if desktop {
-            crate::tf!("Desktop activity · {n} actions", n = n)
-        } else if calls.iter().all(|c| c.kind == "execute" && c.name != "computer_use") {
-            crate::tf!("Command activity · {n} commands", n = n)
-        } else {
-            crate::tf!("Tool activity · {n} actions", n = n)
-        };
-        let failed = calls.iter().any(|c| c.status == "failed");
-        let k2 = key.clone();
-        let group = SharedString::from(format!("rng-{key}"));
-        let header = div()
-            .id(SharedString::from(key.clone()))
-            .group(group.clone())
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .cursor_pointer()
-            .child(if live.is_some() {
-                icon(if desktop { "desktop-action" } else { "terminal" }, 14., t.text)
-                    .with_animation(
-                        SharedString::from(format!("rnic-{key}")),
-                        gpui::Animation::new(std::time::Duration::from_millis(950)).repeat().with_easing(gpui::ease_in_out),
-                        |el, p| el.opacity(0.38 + ((p * std::f32::consts::TAU).sin() * 0.5 + 0.5) * 0.62),
-                    )
-                    .into_any_element()
-            } else {
-                icon(if desktop { "desktop-action" } else { "terminal" }, 14., if failed { t.danger } else { t.faint }).into_any_element()
-            })
-            .child(match live {
-                Some(c) => div().flex().min_w_0().overflow_hidden().items_center().gap(px(5.))
-                    .child(shimmer(SharedString::from(format!("rns-{key}")), verb(c), 13., cx))
-                    .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.soft)
-                        .child(truncate_ellipsis(&c.subject().split_whitespace().take(14).collect::<Vec<_>>().join(" "), 68)))
-                    .into_any_element(),
-                None => div().text_size(px(13.)).line_height(px(21.)).text_color(t.muted).group_hover(group.clone(), |s| s.text_color(t.soft)).child(summary).into_any_element(),
-            })
-            .child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(&k2, cx)));
-        div().flex().flex_col().gap(px(4.)).child(header).when(open, |d| {
-            let list = self.rule(cx).flex().flex_col().gap(px(4.));
-            d.child(list.children(calls.iter().map(|c| self.render_tool(c, cx))))
-        }).into_any_element()
-    }
-
-    fn render_block(&self, s: &crate::session::Session, blocks: &[Block], bi: usize, running: bool, last_user: &mut Option<String>, cx: &mut Context<Self>) -> (&'static str, AnyElement) {
-        let t = *Theme::get(cx);
-        let b = &blocks[bi];
-        let r = match b {
-                Block::Explore(v) => ("tool", self.render_explore(v.iter().filter_map(|i| if let Item::Tool(c) = &s.items[*i] { Some(c) } else { None }).collect(), cx)),
-                Block::Runs(v) => ("tool", self.render_runs(v.iter().filter_map(|i| if let Item::Tool(c) = &s.items[*i] { Some(c) } else { None }).collect(), cx)),
-                Block::One(i) => {
-                    let i = *i;
-                    match &s.items[i] {
-                        Item::User { text, .. } => {
-                            *last_user = Some(text.clone());
-                            ("user", self.find_mark(i, self.render_user(i, text, cx), cx))
-                        }
-                        Item::Agent { text, .. } => {
-                            let next_user = blocks.get(bi + 1).is_none_or(|nb| matches!(nb, Block::One(j) if matches!(s.items[*j], Item::User { .. })));
-                            let end = next_user && !(running && bi + 1 == blocks.len());
-                            ("agent", self.find_mark(i, self.render_agent(i, text, end, last_user.clone().filter(|_| bi + 1 == blocks.len()), cx), cx))
-                        }
-                        Item::Thought { text, done, secs, .. } => ("tool", self.render_thought(&s.id, i, text, *done, *secs, cx)),
-                        Item::Tool(c) => ("tool", self.render_tool(c, cx)),
-                        Item::Plan(e) => ("plan", self.render_plan(e, cx)),
-                        Item::Notice { severity, title, detail } => (
-                            "tool",
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .text_size(px(12.5))
-                                .text_color(t.faint)
-                                .child(icon(if severity == "warning" || severity == "error" { "alert" } else { "info" }, 13., t.faint))
-                                .child(div().truncate().child(match detail {
-                                    Some(d) => format!("{title}  {d}"),
-                                    None => title.clone(),
-                                }))
-                                .into_any_element(),
-                        ),
-                        Item::Error(e) => ("agent", div().flex().items_start().gap(px(8.)).text_size(px(13.)).line_height(px(20.)).text_color(t.danger).child(div().pt(px(2.)).child(icon("alert", 14., t.danger))).child(div().flex_1().child(tr(e))).into_any_element()),
-                    }
-                }
-            };
-        r
     }
 
     fn render_transcript(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
-        let Some(s) = self.session() else { return div().flex_1().into_any_element() };
+        let Some(s) = self.sub_session().or_else(|| self.session()) else { return div().flex_1().into_any_element() };
         let running = s.running;
+        if running {
+            self.keep_ticking(cx);
+        }
         let keep = self.shown_turns.get(&s.id).copied().unwrap_or(SHOWN_TURNS);
         let (start, hidden) = transcript_window(&s.items, keep);
         let mut blocks: Vec<Block> = vec![];
+        let mut family = String::new();
         for (i, it) in s.items.iter().enumerate().skip(start) {
-            if let Item::Tool(c) = it {
-                if is_empty_run(c) {
-                    continue;
-                }
-                if is_explore(c) {
-                    if let Some(Block::Explore(v)) = blocks.last_mut() {
-                        v.push(i);
+            match it {
+                Item::Tool(c) => {
+                    // A subagent's own steps are shown with it.
+                    if is_empty_run(c) || s.details.get(&c.id).is_some_and(|d| d.parent.is_some()) {
                         continue;
                     }
-                    blocks.push(Block::Explore(vec![i]));
-                    continue;
-                }
-                if is_groupable_run(c) {
-                    if let Some(Block::Runs(v)) = blocks.last_mut() {
-                        v.push(i);
-                        continue;
+                    let this = crate::view_steps::family(c, s.details.get(&c.id));
+                    let same = !this.is_empty() && this == family;
+                    match blocks.last_mut() {
+                        Some(Block::Steps(v) | Block::Agents(v)) if same => v.push(i),
+                        _ if this == "agent" => blocks.push(Block::Agents(vec![i])),
+                        _ => blocks.push(Block::Steps(vec![i])),
                     }
-                    blocks.push(Block::Runs(vec![i]));
+                    family = this;
                     continue;
                 }
+                // A thought without a word says nothing.
+                Item::Thought { text, done, .. } if text.trim().is_empty() && (*done || !running) => continue,
+                _ => {}
             }
+            family.clear();
             blocks.push(Block::One(i));
         }
-        let mut durations = std::collections::HashMap::new();
-        // Turns by the block that follows them, for the undo row.
-        let mut turn_ends: std::collections::HashMap<usize, usize> = Default::default();
-        let mut groups: std::collections::HashMap<usize, (usize, usize, u64, usize)> = Default::default();
-        {
-            let mut seg_start: Option<usize> = None;
-            let mut user_idx = 0usize;
-            let mut next_ord = hidden;
-            let mut ord = hidden;
-            let mut saved_turns = None;
-            let n = blocks.len();
-            let mut bi = 0;
-            while bi <= n {
-                let is_user = bi < n && matches!(&blocks[bi], Block::One(j) if matches!(s.items[*j], Item::User { .. }));
-                if bi == n || is_user {
-                    if let Some(st) = seg_start {
-                        let live = running && bi == n;
-                        if !live { turn_ends.insert(bi, ord); }
-                        let last_agent = (st..bi).rev().find(|k| matches!(&blocks[*k], Block::One(j) if matches!(s.items[*j], Item::Agent { .. })));
-                        if !live && let Some(last) = last_agent {
-                            let duration = s.turn_secs.get(&user_idx).copied().or_else(|| {
-                                saved_turns.get_or_insert_with(|| crate::session::saved_turns(&s.id)).get(ord.to_string()).and_then(|v| v.as_u64())
-                            });
-                            if let Some(secs) = duration { durations.insert(last, secs.max(1)); }
-                        }
-                        let end = if live { None } else { last_agent.or(Some(bi)) };
-                        if let Some(end) = end
-                            && end > st
-                            && (st..end).any(|k| !matches!(&blocks[k], Block::One(j) if matches!(s.items[*j], Item::Agent { .. } | Item::Error(_))))
-                        {
-                            let secs = s.turn_secs.get(&user_idx).copied().or_else(|| {
-                                saved_turns.get_or_insert_with(|| crate::session::saved_turns(&s.id)).get(ord.to_string()).and_then(|v| v.as_u64())
-                            }).unwrap_or_else(|| {
-                                (st..end).filter_map(|k| if let Block::One(j) = &blocks[k] { if let Item::Thought { secs, .. } = &s.items[*j] { Some(*secs) } else { None } } else { None }).sum()
-                            });
-                            durations.remove(&end);
-                            groups.insert(st, (st, end, secs, user_idx));
-                        }
-                    }
-                    if bi < n {
-                        if let Block::One(j) = &blocks[bi] {
-                            user_idx = *j;
-                            ord = next_ord;
-                            next_ord += 1;
-                        }
-                        seg_start = Some(bi + 1);
-                    }
-                }
-                bi += 1;
-            }
+        let is_user = |b: &Block| matches!(b, Block::One(j) if matches!(s.items[*j], Item::User { .. }));
+        let is_agent = |b: &Block| matches!(b, Block::One(j) if matches!(s.items[*j], Item::Agent { .. }));
+        let is_step = |b: &Block| match b {
+            Block::One(j) => matches!(s.items[*j], Item::Thought { .. } | Item::Plan(_)),
+            _ => true,
+        };
+        let kind_of = |b: &Block| if is_user(b) { "user" } else if is_step(b) { "step" } else if is_agent(b) { "agent" } else { "note" };
+        let first_item = |b: &Block| match b {
+            Block::One(i) => *i,
+            Block::Steps(v) | Block::Agents(v) => v[0],
+        };
+
+        // Each finished turn: where it ends, how long it took, and its work,
+        // which folds away once the answer is there.
+        struct Turn {
+            ord: usize,
+            items: std::ops::Range<usize>,
+            secs: u64,
         }
+        let mut ends: std::collections::HashMap<usize, Turn> = Default::default();
+        let mut groups: std::collections::HashMap<usize, (usize, usize)> = Default::default();
+        let mut saved = None;
+        let users: Vec<usize> = (0..blocks.len()).filter(|b| is_user(&blocks[*b])).collect();
+        for (k, &ub) in users.iter().enumerate() {
+            let bi_end = users.get(k + 1).copied().unwrap_or(blocks.len());
+            if running && bi_end == blocks.len() {
+                break;
+            }
+            let user = first_item(&blocks[ub]);
+            let ord = hidden + k;
+            let secs = s.turn_secs.get(&user).copied().or_else(|| saved.get_or_insert_with(|| crate::session::saved_turns(&s.id)).get(ord.to_string()).and_then(|v| v.as_u64()));
+            let thought = || s.items[user..].iter().skip(1).take_while(|i| !matches!(i, Item::User { .. })).map(|i| if let Item::Thought { secs, .. } = i { *secs } else { 0 }).sum();
+            let secs = secs.unwrap_or_else(thought);
+            let answer = (ub + 1..bi_end).rev().find(|b| is_agent(&blocks[*b]));
+            let until = answer.unwrap_or(bi_end);
+            if (ub + 1..until).any(|b| is_step(&blocks[b])) {
+                groups.insert(ub + 1, (until, user));
+            }
+            let items = user..blocks.get(bi_end).map_or(s.items.len(), first_item);
+            ends.insert(bi_end, Turn { ord, items, secs });
+        }
+
         let mut out: Vec<AnyElement> = vec![];
         let mut last_user: Option<String> = None;
-        let mut prev_kind = "";
-        let mut bi = 0;
+        let mut prev = "";
+        if hidden == 0 && self.sub_earlier() {
+            out.push(div().pb(px(14.)).flex().justify_center().text_size(px(12.5)).text_color(t.faint).child(tr("Older messages are not shown")).into_any_element());
+        }
         if hidden > 0 {
             let sid = s.id.clone();
             out.push(
@@ -888,111 +466,71 @@ impl VouyApp {
                     .into_any_element(),
             );
         }
-        let block_anchor = |b: &Block| -> usize {
-            match b {
-                Block::One(i) => *i,
-                Block::Explore(v) | Block::Runs(v) => v.first().copied().unwrap_or(0),
-            }
+        let gap = |prev: &str, kind: &str| match (prev, kind) {
+            ("", _) | ("step", "step") => 0.,
+            (_, "user") => 14.,
+            // The message keeps room for its buttons.
+            ("user", _) => 2.,
+            _ => 12.,
         };
-        while bi <= blocks.len() {
-            if let Some(row) = turn_ends.remove(&bi).and_then(|ord| self.render_undo(&s.id, ord, cx)) {
-                out.push(div().pt(px(6.)).child(row).into_any_element());
+        let mut bi = 0;
+        let mut worked = false;
+        loop {
+            // A turn that ended without an answer still shows what it changed.
+            if let Some(turn) = ends.remove(&bi)
+                && let Some(card) = self.render_undo(s, &s.items[turn.items], turn.ord, bi == blocks.len(), cx)
+            {
+                out.push(div().pt(px(12.)).child(card).into_any_element());
+                prev = "note";
             }
-            if bi == blocks.len() {
+            if bi >= blocks.len() {
                 break;
             }
-            if let Some(&(st, end, secs, turn_user_idx)) = groups.get(&bi) {
-                let key = format!("wk-{}-{turn_user_idx}", s.id);
+            if let Some(&(until, user)) = groups.get(&bi) {
+                let key = format!("wk-{}-{user}", s.id);
                 let open = self.open_tools.contains(&key);
-                let k2 = key.clone();
-                let label = if secs > 0 {
-                    crate::tf!("Worked for {n}", n = fmt_secs(secs))
-                } else {
-                    tr("Worked")
-                };
-                let mut inner: Vec<AnyElement> = vec![];
-                if open {
-                    let mut pk = "";
-                    for k in st..end {
-                        let (kind, el) = self.render_block(s, &blocks, k, running, &mut last_user, cx);
-                        let g = if pk.is_empty() { 0. } else if pk == "tool" && kind == "tool" { 6. } else { 12. };
-                        inner.push(div().pt(px(g)).child(el).into_any_element());
-                        pk = kind;
+                let secs = (bi..=blocks.len()).find_map(|b| ends.get(&b)).map_or(0, |turn| turn.secs);
+                let calls: Vec<&ToolCall> = blocks[bi..until].iter().flat_map(|b| match b {
+                    Block::Steps(v) | Block::Agents(v) => v.as_slice(),
+                    _ => &[],
+                }).filter_map(|i| if let Item::Tool(c) = &s.items[*i] { Some(c) } else { None }).collect();
+                out.push(div().pt(px(gap(prev, "agent"))).child(self.render_worked(s, key, open, secs, &calls, cx)).into_any_element());
+                prev = "worked";
+                // Folded, the work leaves only its subagents on show.
+                for b in bi..until {
+                    if !open && !matches!(blocks[b], Block::Agents(_)) {
+                        continue;
                     }
+                    let kind = kind_of(&blocks[b]);
+                    let rail = open && b + 1 < until && is_step(&blocks[b]) && is_step(&blocks[b + 1]);
+                    let el = self.render_block(s, &blocks, b, rail, None, None, &mut last_user, cx);
+                    let space = if prev == "worked" { 8. } else { gap(prev, kind) };
+                    out.push(div().pt(px(space)).child(el).into_any_element());
+                    prev = kind;
                 }
-                let hdr = div()
-                    .id(SharedString::from(key))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .text_size(px(13.))
-                    .text_color(t.muted)
-                    .hover(|d| d.text_color(t.soft))
-                    .child(label)
-                    .child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(&k2, cx)));
-                let el = div().flex().flex_col().child(hdr).when(open, |d| d.child(div().pt(px(8.)).child(self.rule(cx).flex().flex_col().children(inner)))).into_any_element();
-                let gap = match prev_kind { "" => 0., "user" => 14., _ => 12. };
-                out.push(div().pt(px(gap)).child(crate::ui::appear(SharedString::from(format!("ap-{}-g{turn_user_idx}", s.id)), div().child(el), 6.)).into_any_element());
-                prev_kind = "tool";
-                bi = end;
+                worked = true;
+                bi = until;
                 continue;
             }
-            if let Some(&secs) = durations.get(&bi) {
-                let key = format!("wk-empty-{}-{bi}", s.id);
-                let open = self.open_tools.contains(&key);
-                let k2 = key.clone();
-                let hdr = div()
-                    .id(SharedString::from(key))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .text_size(px(12.5))
-                    .text_color(t.muted)
-                    .hover(|d| d.text_color(t.soft))
-                    .child(crate::tf!("Worked for {n}", n = fmt_secs(secs)))
-                    .child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., t.faint))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(&k2, cx)));
-                out.push(
-                    div()
-                        .pt(px(12.))
-                        .flex()
-                        .flex_col()
-                        .child(hdr)
-                        .when(open, |d| {
-                            d.child(
-                                div()
-                                    .pt(px(6.))
-                                    .child(self.rule(cx).text_size(px(12.5)).text_color(t.faint).child(tr("No tool calls or thinking recorded for this reply"))),
-                            )
-                        })
-                        .into_any_element(),
-                );
+            let kind = kind_of(&blocks[bi]);
+            let rail = kind == "step" && blocks.get(bi + 1).is_some_and(&is_step);
+            // The answer carries what the turn changed.
+            let (mut card, mut took) = (None, None);
+            if kind == "agent" && let Some(turn) = ends.remove(&(bi + 1)) {
+                card = self.render_undo(s, &s.items[turn.items], turn.ord, bi + 1 == blocks.len(), cx);
+                took = Some(turn.secs).filter(|n| *n > 0 && !worked);
             }
-            let anchor_idx = block_anchor(&blocks[bi]);
-            let (kind, el) = self.render_block(s, &blocks, bi, running, &mut last_user, cx);
-            let gap = match (prev_kind, kind) {
-                ("", _) => 0.,
-                (_, "user") => 20.,
-                ("user", _) => 14.,
-                ("tool", "tool") => 3.,
-                ("agent", "tool") | ("tool", "agent") => 8.,
-                _ => 10.,
-            };
-            out.push(div().pt(px(gap)).child(crate::ui::appear(SharedString::from(format!("ap-{}-{anchor_idx}", s.id)), div().child(el), 6.)).into_any_element());
-            prev_kind = kind;
+            if kind == "user" {
+                worked = false;
+            }
+            let anchor = first_item(&blocks[bi]);
+            let el = self.render_block(s, &blocks, bi, rail, card, took, &mut last_user, cx);
+            out.push(div().pt(px(gap(prev, kind))).child(crate::ui::appear(SharedString::from(format!("ap-{}-{anchor}", s.id)), div().child(el), 6.)).into_any_element());
+            prev = kind;
             bi += 1;
         }
-        let perm = self.render_permission(cx);
-        let active_tool_hint: Option<(String, String)> = s.items.iter().rev().find_map(|it| {
-            if let Item::Tool(c) = it && c.running() && c.status != "failed" {
-                Some((c.kind.clone(), c.subject()))
-            } else {
-                None
-            }
-        });
+        let perm = if self.sub.is_open() { self.render_sub_permission(cx) } else { self.render_permission(cx) };
+        let empty = s.loaded && !running && s.items.is_empty() && self.sub.is_open();
         self.smooth_scroll.attach(
             div()
                 .id("transcript")
@@ -1009,15 +547,10 @@ impl VouyApp {
                         .flex()
                         .flex_col()
                         .children(out)
+                        .when(empty, |d| d.children(self.render_sub_empty(cx)))
                         .when(!s.loaded, |d| d.child(crate::ui::working_indicator("load-task", tr("Opening task"), cx)))
-                        .when(running && perm.is_none(), |d| {
-                            let status = if let Some((k, subj)) = active_tool_hint.as_ref() {
-                                crate::ui::creative_status("Vouy", Some((k.as_str(), subj.as_str())), None, s.items.len())
-                            } else {
-                                tr("Vouy is cooking...")
-                            };
-                            d.child(div().pt(px(12.)).child(crate::ui::working_indicator("work-live", status, cx)))
-                        })
+                        .when(running && perm.is_none(), |d| d.child(div().pt(px(12.)).child(self.render_status(s, cx))))
+                        .when(!running && perm.is_none(), |d| d.children(self.render_continue(s, cx)))
                         .when_some(s.recovery.clone().filter(|_| running), |d, msg| d.child(crate::ui::appear("recovery", div().pt(px(8.)).flex().items_center().gap(px(8.)).child(icon("alert", 13., t.danger)).child(div().text_size(px(12.5)).text_color(t.danger).child(msg)).child(div().text_size(px(12.5)).text_color(t.faint).child(tr("Press stop to cancel"))), 4.)))
                         .children(perm.map(|p| div().pt(px(16.)).child(p))),
                 ),
@@ -1292,7 +825,7 @@ impl VouyApp {
         Some(
             div()
                 .relative()
-                .child(chip(SharedString::from(format!("chip-{cat}")), opt.current_name(), open, cx).on_click(cx.listener(move |this, _, _, cx| {
+                .child(icon_chip(SharedString::from(format!("chip-{cat}")), mode_look(cat, &opt.current), if cat == "mode" && opt.current == "ask" { tr("Ask first") } else { opt.current_name() }, open, cx).on_click(cx.listener(move |this, _, _, cx| {
                     this.menu = if this.menu.as_deref() == Some(cat) { None } else { Some(cat.to_string()) };
                     cx.notify();
                 })))
@@ -1302,14 +835,12 @@ impl VouyApp {
     }
 
     fn project_chip(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
         let open = self.menu.as_deref() == Some("project");
         let home_str = dirs::home_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
         let at_home = !home_str.is_empty() && crate::threads::norm_path(&self.cwd) == crate::threads::norm_path(&home_str);
         let display_name = if at_home { tr("Dynamic") } else { self.project_name() };
-        if !self.is_empty_thread() {
-            return div().h(px(28.)).px(px(9.)).flex().items_center().text_size(px(12.5)).text_color(t.faint).child(display_name).into_any_element();
-        }
+        let (own, color) = crate::config::project_style(&self.cwd);
+        let picture = if at_home { "globe".to_string() } else { own.unwrap_or_else(|| "cube".into()) };
         let menu = if open {
             let mut items: Vec<AnyElement> = vec![];
             if !home_str.is_empty() {
@@ -1327,515 +858,12 @@ impl VouyApp {
         };
         div()
             .relative()
-            .child(chip("chip-project", display_name, open, cx).on_click(cx.listener(|this, _, _, cx| {
+            .child(icon_chip("chip-project", Some((picture.as_str(), (color != 0).then(|| gpui::rgb(color).into()))), display_name, open, cx).on_click(cx.listener(|this, _, _, cx| {
                 this.menu = if this.menu.as_deref() == Some("project") { None } else { Some("project".into()) };
                 cx.notify();
             })))
             .children(menu)
             .into_any_element()
-    }
-
-    fn run_command(&mut self, name: &str, engine: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if engine {
-            if ARG_COMMANDS.contains(&name) {
-                let text = format!("/{name} ");
-                self.input.update(cx, |i, cx| i.set_text(text, cx));
-                window.focus(&gpui::Focusable::focus_handle(self.input.read(cx), cx), cx);
-            } else {
-                self.send(format!("/{name}"), cx);
-            }
-            return;
-        }
-        self.input.update(cx, |i, cx| i.clear(cx));
-        self.popup_index = 0;
-        match name {
-            "sites" | "plan" | "goal" | "forge" | "tide" | "attention" => {
-                let tag = format!("/{name}");
-                if !self.composer_tags.contains(&tag) {
-                    self.composer_tags.push(tag);
-                }
-                window.focus(&gpui::Focusable::focus_handle(self.input.read(cx), cx), cx);
-                cx.notify();
-            }
-            "new" => self.new_thread(cx),
-            "settings" => self.show_settings(Section::General, cx),
-            "skills" => self.show_settings(Section::Skills, cx),
-            "providers" => self.show_settings(Section::Providers, cx),
-            "shortcuts" => self.show_settings(Section::Shortcuts, cx),
-            _ => {}
-        }
-    }
-
-    fn pick_dollar(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).text().to_string();
-        if let Some(idx) = text.rfind('$') {
-            let trimmed = text[..idx].trim_end().to_string();
-            let next = if trimmed.is_empty() { String::new() } else { format!("{trimmed} ") };
-            self.input.update(cx, |i, cx| i.set_text(next, cx));
-        }
-        let tag = format!("${name}");
-        if !self.composer_tags.contains(&tag) {
-            self.composer_tags.push(tag);
-        }
-        self.popup_index = 0;
-        window.focus(&gpui::Focusable::focus_handle(self.input.read(cx), cx), cx);
-        cx.notify();
-    }
-
-    fn slash_entries(&self, q: &str) -> Vec<(String, String, bool, bool)> {
-        let engine: Vec<(String, String)> = self.session().map(|s| s.commands.clone()).unwrap_or_default();
-        let mut out: Vec<(String, String, bool, bool)> = vec![];
-        for (n, d, beta) in APP_COMMANDS {
-            if n.to_lowercase().contains(q) || d.to_lowercase().contains(q) {
-                out.push((n.to_string(), tr(d), false, beta));
-            }
-        }
-        for (n, d) in engine {
-            if APP_COMMANDS.iter().any(|(a, _, _)| *a == n) {
-                continue;
-            }
-            if n.to_lowercase().contains(q) || d.to_lowercase().contains(q) {
-                out.push((n, d, true, false));
-            }
-        }
-        out
-    }
-
-    fn mention_entries(&mut self, q: &str) -> Vec<(String, bool)> {
-        let mut picks: Vec<(String, bool)> = crate::view_extensions::configured_server_names(self)
-            .into_iter()
-            .filter(|n| n.to_lowercase().contains(q))
-            .map(|n| (n, true))
-            .take(4)
-            .collect();
-        let list = self.mention_list();
-        let mut scored: Vec<(usize, &String)> = list
-            .iter()
-            .filter_map(|f| {
-                let lf = f.to_lowercase();
-                let name = lf.trim_end_matches('/').rsplit('/').next().unwrap_or(&lf).to_string();
-                if q.is_empty() {
-                    Some((f.matches('/').count() * 10 + f.len(), f))
-                } else if name.starts_with(q) {
-                    Some((f.len(), f))
-                } else if lf.contains(q) {
-                    Some((1000 + f.len(), f))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        scored.sort();
-        picks.extend(scored.into_iter().take(10).map(|(_, f)| (f.clone(), false)));
-        picks
-    }
-
-    fn dollar_entries(&self, q: &str) -> Vec<(String, String, &'static str)> {
-        let mut out: Vec<(String, String, &'static str)> = vec![];
-        let mut seen = std::collections::HashSet::new();
-        let show_skills = self.popup_category == 0 || self.popup_category == 1;
-        let show_mcp = self.popup_category == 0 || self.popup_category == 2;
-        if show_skills {
-            for s in crate::bundled_skills::catalog() {
-                if seen.insert(s.slug.to_string())
-                    && (q.is_empty()
-                        || s.slug.to_lowercase().contains(q)
-                        || s.description.to_lowercase().contains(q)
-                        || s.category.to_lowercase().contains(q))
-                {
-                    out.push((s.slug.to_string(), s.description.to_string(), "Skill"));
-                }
-            }
-            for s in crate::config::skills() {
-                if seen.insert(s.name.clone())
-                    && (q.is_empty()
-                        || s.name.to_lowercase().contains(q)
-                        || s.description.to_lowercase().contains(q))
-                {
-                    out.push((s.name, s.description, "Skill"));
-                }
-            }
-        }
-        if show_mcp {
-            for m in crate::view_extensions::configured_server_names(self) {
-                if seen.insert(m.clone()) && (q.is_empty() || m.to_lowercase().contains(q)) {
-                    out.push((m, tr("Connected MCP server"), "MCP"));
-                }
-            }
-        }
-        out
-    }
-
-    fn popup_footer(&self, with_categories: bool, t: Theme) -> gpui::Div {
-        let hint = if with_categories {
-            "↑↓ Select   ←→ Categories   Enter / Tab Add   Esc Close"
-        } else {
-            "↑↓ Select   Enter / Tab Add   Esc Close"
-        };
-        div()
-            .mt(px(4.))
-            .pt(px(6.))
-            .pb(px(2.))
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .text_size(px(11.))
-            .text_color(t.faint)
-            .child(hint)
-    }
-
-    fn handle_composer_popup_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !matches!(key, "up" | "down" | "left" | "right" | "enter" | "tab" | "escape") {
-            return false;
-        }
-        let text = self.input.read(cx).text().to_string();
-        let mode = if let Some(q) = text.strip_prefix('/').filter(|q| !q.contains(' ')) {
-            Some(('s', q.to_lowercase()))
-        } else if let Some((before, q)) = text.rsplit_once('@')
-            && (before.is_empty() || before.ends_with(' ') || before.ends_with('\n'))
-            && !q.contains(' ')
-        {
-            Some(('m', q.to_lowercase()))
-        } else if let Some((before, q)) = text.rsplit_once('$')
-            && (before.is_empty() || before.ends_with(' ') || before.ends_with('\n'))
-            && !q.contains(' ')
-        {
-            Some(('d', q.to_lowercase()))
-        } else {
-            None
-        };
-        let Some((kind, q)) = mode else {
-            return false;
-        };
-
-        let count = match kind {
-            's' => self.slash_entries(&q).len(),
-            'm' => self.mention_entries(&q).len(),
-            'd' => self.dollar_entries(&q).len(),
-            _ => 0,
-        };
-        if count == 0 && !(kind == 'd' && matches!(key, "left" | "right" | "escape")) {
-            return false;
-        }
-
-        match key {
-            "escape" => {
-                let trigger = match kind {
-                    's' => '/',
-                    'm' => '@',
-                    _ => '$',
-                };
-                if let Some(idx) = text.rfind(trigger) {
-                    let next = text[..idx].to_string();
-                    self.input.update(cx, |i, cx| i.set_text(next, cx));
-                }
-                self.popup_index = 0;
-                cx.notify();
-                true
-            }
-            "up" if count > 0 => {
-                self.popup_index = if self.popup_index == 0 { count - 1 } else { self.popup_index - 1 };
-                cx.notify();
-                true
-            }
-            "down" if count > 0 => {
-                self.popup_index = (self.popup_index + 1) % count;
-                cx.notify();
-                true
-            }
-            "left" if kind == 'd' => {
-                self.popup_category = if self.popup_category == 0 { 2 } else { self.popup_category - 1 };
-                self.popup_index = 0;
-                cx.notify();
-                true
-            }
-            "right" if kind == 'd' => {
-                self.popup_category = (self.popup_category + 1) % 3;
-                self.popup_index = 0;
-                cx.notify();
-                true
-            }
-            "tab" | "enter" if count > 0 => {
-                let idx = self.popup_index.min(count - 1);
-                match kind {
-                    's' => {
-                        let list = self.slash_entries(&q);
-                        if let Some((name, _, is_engine, _)) = list.get(idx) {
-                            self.run_command(name, *is_engine, window, cx);
-                        }
-                    }
-                    'm' => {
-                        let list = self.mention_entries(&q);
-                        if let Some((pick, _)) = list.get(idx) {
-                            self.pick_mention(pick.clone(), window, cx);
-                        }
-                    }
-                    'd' => {
-                        let list = self.dollar_entries(&q);
-                        if let Some((name, _, _)) = list.get(idx) {
-                            self.pick_dollar(name.clone(), window, cx);
-                        }
-                    }
-                    _ => {}
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn mention_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let t = *Theme::get(cx);
-        let text = self.input.read(cx).text().to_string();
-        let at = text.rfind('@')?;
-        if at > 0 && !text[..at].ends_with(' ') && !text[..at].ends_with('\n') {
-            return None;
-        }
-        let q = text[at + 1..].to_lowercase();
-        if q.contains(' ') {
-            return None;
-        }
-        let picks = self.mention_entries(&q);
-        if picks.is_empty() {
-            return None;
-        }
-        let sel_idx = self.popup_index.min(picks.len() - 1);
-        let rows = picks.into_iter().enumerate().map(|(i, (name, server))| {
-            let pick = name.clone();
-            let active = i == sel_idx;
-            let (ic, label, dim) = if server {
-                ("plug", name.clone(), String::new())
-            } else {
-                let trimmed = name.trim_end_matches('/');
-                let (dir, base) = match trimmed.rsplit_once('/') {
-                    Some((d, b)) => (format!("{d}/"), b.to_string()),
-                    None => (String::new(), trimmed.to_string()),
-                };
-                (if name.ends_with('/') { "folder" } else { "file" }, base, dir)
-            };
-            div()
-                .id(SharedString::from(format!("mention-{i}")))
-                .h(px(32.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(9.))
-                .rounded(px(8.))
-                .cursor_pointer()
-                .when(active, |d| d.bg(t.selected))
-                .hover(|s| s.bg(t.hover))
-                .child(icon(ic, 13., if active { t.text } else { t.muted }))
-                .child(div().flex_none().text_size(px(12.5)).text_color(t.text).child(label))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.faint).child(dim))
-                .on_click(cx.listener(move |this, _, window, cx| this.pick_mention(pick.clone(), window, cx)))
-                .into_any_element()
-        });
-        Some(
-            deferred(anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(crate::ui::appear(
-                "mention-in",
-                div()
-                    .id("mention")
-                    .mb(px(8.))
-                    .w(px(440.))
-                    .p(px(5.))
-                    .rounded(px(14.))
-                    .bg(t.menu)
-                    .occlude()
-                    .child(div().id("mention-list").max_h(px(280.)).overflow_y_scroll().children(rows))
-                    .child(self.popup_footer(false, t)),
-                8.,
-            )))
-            .priority(1)
-            .into_any_element(),
-        )
-    }
-
-    fn dollar_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let t = *Theme::get(cx);
-        let text = self.input.read(cx).text().to_string();
-        let pos = text.rfind('$')?;
-        if pos > 0 && !text[..pos].ends_with(' ') && !text[..pos].ends_with('\n') {
-            return None;
-        }
-        let q = text[pos + 1..].to_lowercase();
-        if q.contains(' ') {
-            return None;
-        }
-        let entries = self.dollar_entries(&q);
-        let sel_idx = self.popup_index.min(entries.len().saturating_sub(1));
-        let tabs = [("All", 0usize), ("Skills", 1), ("MCP", 2)];
-        let header = div()
-            .px(px(6.))
-            .pt(px(2.))
-            .pb(px(6.))
-            .mb(px(2.))
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .children(tabs.into_iter().map(|(label, idx)| {
-                let on = self.popup_category == idx;
-                div()
-                    .id(("dollar-cat", idx))
-                    .h(px(24.))
-                    .px(px(9.))
-                    .rounded(px(7.))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .when(on, |d| d.bg(t.selected).text_color(t.text).font_weight(gpui::FontWeight::MEDIUM))
-                    .when(!on, |d| d.text_color(t.muted).hover(|s| s.bg(t.hover).text_color(t.text)))
-                    .child(tr(label))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.popup_category = idx;
-                        this.popup_index = 0;
-                        cx.notify();
-                    }))
-            }));
-
-        let list_el: AnyElement = if entries.is_empty() {
-            div()
-                .px(px(12.))
-                .py(px(14.))
-                .text_size(px(12.5))
-                .text_color(t.faint)
-                .child(tr("No matching skills or MCP servers"))
-                .into_any_element()
-        } else {
-            let rows = entries.into_iter().enumerate().map(|(i, (name, desc, kind))| {
-                let active = i == sel_idx;
-                let pick = name.clone();
-                let ic = if kind == "MCP" { "plug" } else { "ext-skills" };
-                div()
-                    .id(SharedString::from(format!("dollar-{i}")))
-                    .h(px(34.))
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .gap(px(9.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(t.selected))
-                    .hover(|s| s.bg(t.hover))
-                    .child(icon(ic, 13.5, if active { t.accent } else { t.muted }))
-                    .child(div().flex_none().max_w(px(155.)).truncate().font_family("Geist").text_size(px(12.5)).text_color(t.text).child(format!("${name}")))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.muted).child(desc))
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(5.))
-                            .bg(t.hover)
-                            .text_size(px(10.5))
-                            .text_color(t.faint)
-                            .child(kind),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| this.pick_dollar(pick.clone(), window, cx)))
-                    .into_any_element()
-            });
-            div().id("dollar-list").max_h(px(260.)).overflow_y_scroll().children(rows).into_any_element()
-        };
-
-        Some(
-            deferred(anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(crate::ui::appear(
-                "dollar-in",
-                div()
-                    .id("dollar")
-                    .mb(px(8.))
-                    .w(px(460.))
-                    .p(px(5.))
-                    .rounded(px(14.))
-                    .bg(t.menu)
-                    .occlude()
-                    .child(header)
-                    .child(list_el)
-                    .child(self.popup_footer(true, t)),
-                8.,
-            )))
-            .priority(1)
-            .into_any_element(),
-        )
-    }
-
-    fn slash_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let t = *Theme::get(cx);
-        let text = self.input.read(cx).text().to_string();
-        let q = text.strip_prefix('/')?;
-        if q.contains(' ') {
-            return None;
-        }
-        let q = q.to_lowercase();
-        let entries = self.slash_entries(&q);
-        if entries.is_empty() {
-            return None;
-        }
-        let sel_idx = self.popup_index.min(entries.len() - 1);
-        let rows: Vec<AnyElement> = entries
-            .into_iter()
-            .enumerate()
-            .map(|(i, (name, desc, is_engine, beta))| {
-                let n = name.clone();
-                let active = i == sel_idx;
-                div()
-                    .id(SharedString::from(format!("slash-{name}-{is_engine}")))
-                    .h(px(34.))
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(t.selected))
-                    .hover(|s| s.bg(t.hover))
-                    .child(
-                        div()
-                            .w(px(116.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(div().truncate().font_family("Geist").text_size(px(12.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(format!("/{name}")))
-                            .when(beta, |d| {
-                                d.child(
-                                    div()
-                                        .flex_none()
-                                        .px(px(5.))
-                                        .py(px(1.))
-                                        .rounded(px(5.))
-                                        .bg(t.accent.opacity(0.14))
-                                        .text_size(px(10.))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(t.accent)
-                                        .child("Beta"),
-                                )
-                            }),
-                    )
-                    .child(div().flex_1().truncate().text_size(px(12.5)).text_color(t.muted).child(desc))
-                    .on_click(cx.listener(move |this, _, window, cx| this.run_command(&n, is_engine, window, cx)))
-                    .into_any_element()
-            })
-            .collect();
-        Some(
-            deferred(
-                anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(crate::ui::appear(
-                    "slash-in",
-                    div()
-                        .id("slash")
-                        .mb(px(8.))
-                        .w(px(460.))
-                        .p(px(5.))
-                        .rounded(px(14.))
-                        .bg(t.menu)
-                        .occlude()
-                        .child(div().id("slash-list").max_h(px(280.)).overflow_y_scroll().children(rows))
-                        .child(self.popup_footer(false, t)),
-                    8.,
-                )),
-            )
-            .priority(1)
-            .into_any_element(),
-        )
     }
 
     fn render_progress(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1889,102 +917,6 @@ impl VouyApp {
                 )
                 .into_any_element(),
         )
-    }
-
-    fn project_suggestions(&self) -> Vec<(String,String)> {
-        let cwd=self.active_cwd();
-        let project=self.projects.iter().find(|p|p.path==cwd);
-        let name=project.map(|p|p.name.clone()).unwrap_or_else(||self.project_name());
-        let mut ideas=Vec::new();
-        let changes = self.git_changes.iter().filter(|_| self.git_cwd == cwd);
-        let ios = changes.clone().any(|f| f.path.starts_with("ios/") || f.path.ends_with(".swift"));
-        let mut files = changes.filter(|f| {
-            let path=f.path.as_str();
-            !f.status.contains('D') && !path.contains(['\n','\r','`']) &&
-            !path.split('/').any(|part|part.starts_with('.') || matches!(part,"xcuserdata"|"node_modules"|"dist"|"target"|"vendor"|"Pods"|"build"|"DerivedData")) &&
-            matches!(path.rsplit('.').next(),Some("swift"|"kt"|"tsx"|"ts"|"jsx"|"js"|"rs"|"zig"|"py"|"css"|"vue"|"dart"|"go"|"html"|"rb"|"java"|"svelte")) &&
-            !path.contains(".generated.") && !path.contains(".min.") && !crate::memory::contains_secret(path)
-        }).collect::<Vec<_>>();
-        files.sort_by_key(|f|std::cmp::Reverse(f.adds+f.dels));
-        for f in files.into_iter().take(2) {
-            let file=f.path.rsplit('/').next().unwrap_or_default();
-            let stem=file.split('.').next().unwrap_or_default();
-            if stem.chars().count()>36 {continue;}
-            let topic=stem.to_lowercase();
-            let (title,check)=if topic.contains("login") || topic.contains("auth") {
-                ("Try signing in with an expired session","Check what happens after a session expires mid-request. Verify that retrying does not loop or lose the current screen.")
-            } else if topic.contains("cart") || topic.contains("checkout") {
-                ("Try a double tap at checkout","Test rapid repeated taps and a slow response locally. Check for duplicate submissions without placing real orders.")
-            } else if topic.contains("search") {
-                ("Check what happens when you clear a search","Simulate a slow query followed by clearing the field. Check that stale results cannot reappear.")
-            } else if topic.contains("test") {
-                ("Run the changed tests in","Run only the affected tests. Explain any failure and give me the smallest reproducible case.")
-            } else if file.ends_with(".css") || file.ends_with(".tsx") || topic.contains("view") || topic.contains("screen") {
-                ("Try a narrow screen with","Check the updated UI with long labels and larger text. Show the first clipped or overlapping control and a minimal fix.")
-            } else {
-                ("Find a regression in","Read the diff and its closest caller. Check a boundary case affected by the change and report only reproducible problems.")
-            };
-            let label=if title.ends_with(" in") || title.ends_with(" with") {format!("{title} {file}")} else {title.to_string()};
-            if !ideas.iter().any(|(l,_)|l==&label) {
-                ideas.push((label,format!("Review the local changes in `{}`. {check}",f.path)));
-            }
-        }
-        if self.git_cwd == cwd {
-            for (label, prompt) in &self.project_hints {
-                if !ideas.iter().any(|(l, _)| l == label) {
-                    ideas.push((label.clone(), prompt.clone()));
-                }
-            }
-        }
-        if let Some(project)=project {
-            let recent=project.threads.iter().filter(|th|!self.archived.contains(&th.id))
-                .take(10).map(|th|th.title.to_lowercase()).collect::<Vec<_>>();
-            let mobile=ios || recent.iter().any(|t| t.split(|c:char| !c.is_alphanumeric()).any(|w| matches!(w,"ios"|"iphone"|"xcode")));
-            if mobile {
-                for (label,task) in [
-                    ("Try the first launch on a small iPhone","Use a local simulator to check the first screen with large text and the keyboard open. Report clipped actions and include a screenshot if available."),
-                    ("See what happens when the app goes offline","Trace the first network request on iOS. Simulate a timeout in a local test and check that retry restores the screen without duplicate data."),
-                    ("Check the iOS build before opening Xcode","Identify the shared scheme and run a local simulator build without signing. Explain the first actionable error with its file and line."),
-                ] { ideas.push((label.to_string(),format!("In {name}, {task}"))); }
-            }
-            let themes=[
-                (["token","cost","budget","usage"],"Measure the cost of a small task","Use a mock provider to count calls, input size and retries on a small edit. Show where we send redundant context."),
-                (["animat","motion","shimmer","scroll"],"Check animation smoothness","Trace the busiest animation in this project. Look for a redraw that continues after the view closes and verify a fix."),
-                (["queue","crew","agent","thread"],"Test a handoff between tasks","Trace what happens when a follow-up arrives during a run. Check for duplicate execution or messages lost on cancellation."),
-                (["deploy","release","build","install"],"Rehearse a release locally","Use the existing packaging scripts to check versioning and required files. Stop before publishing or installing."),
-                (["sidebar","composer","layout","settings"],"Check layout at small widths","Review the main navigation and input at the smallest supported size. Find a clipped control and verify a fix."),
-                (["memory","lag","slow","performance"],"Check idle resource use","Identify recurring work after a task finishes and measure its impact before suggesting changes."),
-            ];
-            let mut matches=themes.into_iter().map(|(terms,label,task)|{
-                let score=recent.iter().enumerate().filter(|(_,t)|terms.iter().any(|w|t.contains(w))).map(|(i,_)|10-i).sum::<usize>();
-                (score,label,task)
-            }).filter(|(score,_,_)|*score>0).collect::<Vec<_>>();
-            matches.sort_by_key(|(score,_,_)|std::cmp::Reverse(*score));
-            for (_,label,task) in matches.into_iter().take(2){
-                ideas.push((label.to_string(),format!("In {name}: {task}")));
-            }
-        }
-        let role=crate::db::pref("profile_role").filter(|_|crate::memory::enabled()).unwrap_or_default();
-        let tasks=match role.as_str(){
-            Some("designer")=>[("Polish the first screen","Review spacing, typography and keyboard focus in the first screen. Propose one specific improvement."),("Check small windows","Find where controls clip in a narrow window and fix the highest-impact issue.")],
-            Some("researcher")=>[("Check the evidence","Compare the main claims in the docs to the implementation and cite the relevant files."),("Trace a result","Explain how an input becomes an output, with links to the relevant code.")],
-            Some("founder")=>[("Improve the first run","Identify a barrier to completing the first task and suggest a concrete change."),("Prepare a release note","Summarize the latest user-visible changes from the commit history in plain language.")],
-            _=>[("Find what delays the first screen","Trace startup from the entry point. Identify one avoidable file read or slow operation."),("Turn a recent bug fix into a regression test","Inspect a recently changed function and add one focused regression test for an uncovered edge case.")],
-        };
-        for (label,detail) in tasks {ideas.push((format!("{label} in {name}"),format!("In {name}: {detail}")));}
-        ideas.push((format!("Try setting up {name} from the README"),"Compare the README setup steps to the build files. Flag stale commands with replacements.".into()));
-        for (label,detail) in [
-            ("Map a typical user journey","Follow the most common task from entry point to saved result. Note the files involved and one likely failure point."),
-            ("Find expensive background work","Locate polling, uncached reads or repeated network requests. Quantify the most likely source of idle overhead."),
-            ("Plan a safe release","List the shortest build and smoke checks for this project based on the existing scripts."),
-            ("Improve error recovery","Trace the most common failing action and suggest a recovery message that tells the user what to do."),
-            ("Explain the last three commits","Summarize the three most recent commits and identify which user flows they affected."),
-            ("Find a quick accessibility fix","Check visible labels, keyboard focus and contrast on the main screen. Fix one issue and verify it."),
-        ] {ideas.push((format!("{label} · {name}"),format!("In {name}: {detail}")));}
-        let start=self.idea_offset%ideas.len();
-        ideas.rotate_left(start);
-        ideas.truncate(3);
-        ideas
     }
 
     fn branch_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2205,16 +1137,73 @@ impl VouyApp {
         )
     }
 
-    fn render_composer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The message box of the chat on screen: the main one's, or an open
+    /// subagent's, which takes text only and keeps the model it started with.
+    /// An attached file: its kind in color, its name, and what it is.
+    fn file_card(&self, i: usize, path: &str, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
-        let empty = self.input.read(cx).is_empty();
-        let has_attachments = !self.attachments.is_empty();
-        let running = self.session().is_some_and(|s| s.running);
+        let file = std::path::Path::new(path);
+        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
+        let folder = ext.is_empty() && file.is_dir();
+        let glyph = match ext.as_str() {
+            _ if folder => "folder",
+            "pdf" | "doc" | "docx" | "md" | "txt" | "rtf" => "st-doc",
+            "csv" | "xls" | "xlsx" => "st-sheet",
+            "zip" | "gz" | "tar" | "7z" => "archive",
+            _ => "code",
+        };
+        let kind = if folder { tr("Folder") } else if ext.is_empty() { tr("File") } else { ext.to_uppercase() };
+        let (group, gone) = (SharedString::from(format!("att-f-{i}")), path.to_string());
+        div()
+            .group(group.clone())
+            .h(px(48.))
+            .max_w(px(230.))
+            .pl(px(7.))
+            .pr(px(6.))
+            .rounded(px(12.))
+            .bg(t.hover)
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .child(div().size(px(34.)).flex_none().rounded(px(8.)).bg(t.selected).flex().items_center().justify_center().child(icon(glyph, 17., t.soft)))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().text_size(px(13.)).text_color(t.text).child(crate::view_steps::base(path)))
+                    .child(div().truncate().text_size(px(11.5)).text_color(t.muted).child(kind)),
+            )
+            .child(
+                icon_button(("rm-att", i), "close", 12., cx, cx.listener(move |this, _, _, cx| {
+                    this.attachments.retain(|a| a != &gone);
+                    cx.notify();
+                }))
+                .size(px(20.))
+                .rounded_full()
+                .invisible()
+                .group_hover(group, |s| s.visible()),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn render_composer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = *Theme::get(cx);
+        let sub = self.sub.is_open();
+        if let Some(why) = self.sub_read_only() {
+            return div().px(px(15.)).py(px(13.)).text_size(px(12.5)).text_color(t.muted).child(tr(why));
+        }
+        let input = if sub { self.sub.input.clone() } else { self.input.clone() };
+        let focus = input.focus_handle(cx);
+        let empty = input.read(cx).is_empty();
+        let has_attachments = !sub && !self.attachments.is_empty();
+        let running = if sub { self.sub_running() } else { self.session().is_some_and(|s| s.running) };
         let send_on = !empty || has_attachments || running;
-        let has_tags = !self.composer_tags.is_empty();
-        let compact = crate::config::compact_composer()
-            && !has_attachments && !has_tags && self.input.read(cx).fits_compact_row();
-        let slash = self.slash_menu(cx).or_else(|| self.mention_menu(cx)).or_else(|| self.dollar_menu(cx));
+        let has_tags = !sub && !self.composer_tags.is_empty();
+        // The first screen always shows the project and what Vouy may do.
+        let compact = crate::config::compact_composer() && (sub || !self.is_empty_thread())
+            && !has_attachments && !has_tags && input.read(cx).fits_compact_row();
+        let slash = if sub { None } else { self.composer_menu(cx) };
         let tag_pills: Vec<AnyElement> = self
             .composer_tags
             .iter()
@@ -2256,7 +1245,8 @@ impl VouyApp {
                     .into_any_element()
             })
             .collect();
-        let progress = self.render_progress(cx);
+        let progress = if sub { None } else { self.render_progress(cx) };
+        let queued = if sub { self.sub_queued() } else { self.session().and_then(|s| Some((s.queue.front()?.0.clone(), s.queue.len()))) };
         let is_img = |p: &str| {
             std::path::Path::new(p)
                 .extension()
@@ -2281,8 +1271,8 @@ impl VouyApp {
                         .id(("att-img", i))
                         .group(SharedString::from(format!("att-g-{i}")))
                         .relative()
-                        .size(px(44.))
-                        .rounded(px(10.))
+                        .size(px(64.))
+                        .rounded(px(12.))
                         .overflow_hidden()
                         .bg(if video { gpui::hsla(0., 0., 0.1, 1.) } else { t.hover })
                         .cursor_pointer()
@@ -2293,9 +1283,9 @@ impl VouyApp {
                             div()
                                 .id(("rm-att", i))
                                 .absolute()
-                                .top(px(2.))
-                                .right(px(2.))
-                                .size(px(16.))
+                                .top(px(4.))
+                                .right(px(4.))
+                                .size(px(20.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2304,7 +1294,7 @@ impl VouyApp {
                                 .cursor_pointer()
                                 .invisible()
                                 .group_hover(SharedString::from(format!("att-g-{i}")), |s| s.visible())
-                                .child(icon("close", 9., gpui::white()))
+                                .child(icon("close", 11., gpui::white()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.attachments.retain(|a| a != &path);
                                     cx.notify();
@@ -2312,48 +1302,36 @@ impl VouyApp {
                         )
                         .into_any_element()
                 } else {
-                    div()
-                        .h(px(28.))
-                        .px(px(8.))
-                        .rounded(px(8.))
-                        .bg(t.hover)
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .text_size(px(12.))
-                        .text_color(t.soft)
-                        .child(icon("paperclip", 12., t.faint))
-                        .child(base(p))
-                        .child(icon_button(("rm-att", i), "close", 10., cx, cx.listener(move |this, _, _, cx| {
-                            this.attachments.retain(|a| a != &path);
-                            cx.notify();
-                        })).size(px(16.)).rounded(px(5.)))
-                        .into_any_element()
+                    self.file_card(i, p, cx)
                 }
             })
             .collect();
         if extra_att > 0 {
             files.push(
                 div()
-                    .h(px(28.))
-                    .px(px(9.))
-                    .rounded(px(8.))
-                    .bg(t.selected)
+                    .h(px(48.))
+                    .px(px(14.))
+                    .rounded(px(12.))
+                    .bg(t.hover)
                     .flex()
                     .items_center()
-                    .font_family("Geist Mono")
-                    .text_size(px(12.))
+                    .text_size(px(13.))
                     .text_color(t.soft)
-                    .child(format!("+{extra_att}"))
+                    .child(crate::tf!("{n} more", n = extra_att))
                     .into_any_element(),
             );
         }
+        let typed = input.read(cx).text().to_string();
+        let tide = self.composing_tide(&typed).then(|| self.render_tide_sentence(cx));
+        let quick = if sub { None } else { self.quick_card(cx) };
+        let below = self.is_empty_thread();
         div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(6.))
             .children(progress)
+            .children(quick)
             .when_some(self.dictation.error.clone(), |d, message| d.child(
                 div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.muted)
                     .when(message.starts_with("On-device speech recognition unavailable") && crate::i18n::code() != "en", |row| {
@@ -2365,16 +1343,16 @@ impl VouyApp {
                         app.dictation.error = None;
                         cx.notify();
                     })))))
-            .children(self.session().and_then(|s| s.queue.front().map(|(text, _)| {
+            .children(queued.map(|(text, count)| {
                 div().flex().items_center().gap(px(8.)).px(px(10.)).text_size(px(12.)).text_color(t.muted)
                     .child(icon("clock", 12., t.muted))
-                    .child(div().flex_1().truncate().child(text.clone()))
-                    .child(pending_count(s.queue.len()))
-                    .child(icon_button("clear-queue", "close", 14., cx, cx.listener(|this, _, _, cx| {
+                    .child(div().flex_1().truncate().child(text))
+                    .child(pending_count(count))
+                    .when(!sub, |d| d.child(icon_button("clear-queue", "close", 14., cx, cx.listener(|this, _, _, cx| {
                         if let Some(s) = this.active.as_ref().and_then(|id| this.sessions.get_mut(id)) { s.queue.pop_front(); }
                         cx.notify();
-                    })))
-            })))
+                    }))))
+            }))
             .when(self.dictation.active, |d| {
                 let levels = self.dictation.levels.clone();
                 d.child(div().id("voice-composer").track_focus(&self.input.focus_handle(cx))
@@ -2409,17 +1387,13 @@ impl VouyApp {
             .when(!self.dictation.active, |d| d.child(
                 div()
                     .id("composer")
-                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
-                        window.focus(&this.input.focus_handle(cx), cx);
-                    }))
+                    .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| window.focus(&focus, cx))
                     .key_context("Picker")
                     .on_action(cx.listener(|this, _: &crate::ui::text_input::PickUp, window, cx| if !this.handle_composer_popup_key("up", window, cx) { cx.propagate() }))
                     .on_action(cx.listener(|this, _: &crate::ui::text_input::PickDown, window, cx| if !this.handle_composer_popup_key("down", window, cx) { cx.propagate() }))
-                    .on_action(cx.listener(|this, _: &crate::ui::text_input::PickLeft, window, cx| if !this.handle_composer_popup_key("left", window, cx) { cx.propagate() }))
-                    .on_action(cx.listener(|this, _: &crate::ui::text_input::PickRight, window, cx| if !this.handle_composer_popup_key("right", window, cx) { cx.propagate() }))
                     .on_action(cx.listener(|this, _: &crate::ui::text_input::PickEnter, window, cx| if !this.handle_composer_popup_key("enter", window, cx) { cx.propagate() }))
                     .capture_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
-                        if this.handle_composer_popup_key(&ev.keystroke.key, window, cx) || this.focus_undo(ev, window, cx) {
+                        if (!ev.keystroke.modifiers.modified() && this.handle_composer_popup_key(&ev.keystroke.key, window, cx)) || (!this.sub.is_open() && this.focus_undo(ev, window, cx)) {
                             cx.stop_propagation();
                         }
                     }))
@@ -2434,20 +1408,24 @@ impl VouyApp {
                     .pb(px(if compact { 8. } else { 7. }))
                     .rounded(px(24.))
                     .bg(t.composer)
-                    .children(slash)
-                    .when(!tag_pills.is_empty(), |d| d.child(div().flex().items_center().flex_wrap().gap(px(6.)).children(tag_pills)))
-                    .when(!files.is_empty(), |d| d.child(div().flex().items_center().flex_wrap().gap(px(8.)).children(files)))
-                    .when(!compact, |d| d.child(div().w_full().min_w_0().pr(px(6.)).min_h(px(22.)).child(self.input.clone())))
+                    // Out of the flow, so nothing moves when the menu opens.
+                    .children(slash.map(|menu| div().absolute().left_0().map(|d| if below { d.top(gpui::relative(1.)) } else { d.top_0() }).child(menu)))
+                    .children(tide)
+                    .when(has_tags, |d| d.child(div().flex().items_center().flex_wrap().gap(px(6.)).children(tag_pills)))
+                    .when(has_attachments, |d| d.child(div().flex().items_center().flex_wrap().gap(px(8.)).children(files)))
+                    .when(!compact, |d| d.child(div().w_full().min_w_0().pr(px(6.)).min_h(px(22.)).child(input.clone())))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(2.))
-                            .ml(px(-8.))
-                            .child(icon_button("attach", "plus", 17., cx, cx.listener(|this, _, _, cx| this.pick_files(cx))))
-                            .when(compact, |d| d.child(div().flex_1().min_w_0().child(self.input.clone())))
-                            .when(!compact, |d| d.children(self.config_chip("mode", cx)).child(spacer()))
-                            .children(self.model_selector(cx).or_else(|| {
+                            .when(!sub, |d| d.ml(px(-8.)).child(icon_button("attach", "plus", 17., cx, cx.listener(|this, _, _, cx| this.pick_files(cx)))))
+                            .when(compact, |d| d.child(div().flex_1().min_w_0().child(input.clone())))
+                            .when(!compact, |d| d.child(div().flex_1().min_w_0().overflow_hidden().flex().items_center().gap(px(2.)).when(!sub, |d| {
+                                // The project can only change before the first message.
+                                d.when(self.is_empty_thread(), |d| d.child(self.project_chip(cx))).children(self.config_chip("mode", cx))
+                            })))
+                            .when(!sub, |d| d.children(self.model_selector(cx).or_else(|| {
                                 (self.needs_provider || !crate::config::has_connected_provider()).then(|| {
                                     div()
                                         .id("connect-provider-pill")
@@ -2467,9 +1445,8 @@ impl VouyApp {
                                         .on_click(cx.listener(|this, _, _, cx| this.show_settings(Section::Providers, cx)))
                                         .into_any_element()
                                 })
-                            }))
-                            .children(self.context_usage(cx))
-                            .when(cfg!(any(windows, target_os = "linux")) || crate::preview::supported(), |d| {
+                            })).children(self.context_usage(cx)))
+                            .when(!sub && (cfg!(any(windows, target_os = "linux")) || crate::preview::supported()), |d| {
                                 d.child(icon_button("dictate", "mic", 17., cx, cx.listener(|app, _, window, cx| {
                                     window.focus(&app.input.focus_handle(cx), cx);
                                     app.toggle_dictation(crate::i18n::code(), cx);
@@ -2492,14 +1469,17 @@ impl VouyApp {
                                     } else {
                                         icon("send", 16., if send_on { t.on_accent } else { t.faint }).into_any_element()
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.sub.is_open() {
+                                            return this.sub_submit(cx);
+                                        }
                                         let text = this.input.read(cx).text().to_string();
                                         if text.trim().is_empty() && this.attachments.is_empty() {
                                             if this.session().is_some_and(|s| s.running) {
                                                 this.cancel(cx);
                                             }
                                         } else {
-                                            this.send(text, cx);
+                                            this.submit_typed(text, window, cx);
                                         }
                                     })),
                             ),
@@ -2557,11 +1537,10 @@ impl VouyApp {
                             div()
                                 .flex()
                                 .items_center()
-                                .child(self.project_chip(cx))
                                 .child(
                                     div()
                                         .relative()
-                                        .child(chip("chip-instance", inst_label, open_inst, cx).on_click(cx.listener(|this, _, _, cx| {
+                                        .child(icon_chip("chip-instance", Some((if active_inst.is_some() { "network" } else if in_worktree { "st-model" } else { "laptop" }, None)), inst_label, open_inst, cx).on_click(cx.listener(|this, _, _, cx| {
                                             this.menu = if this.menu.as_deref() == Some("instance") { None } else { Some("instance".into()) };
                                             cx.notify();
                                         })))
@@ -2575,140 +1554,40 @@ impl VouyApp {
             })
     }
 
-    fn render_welcome(&mut self, available: f32, height:f32, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Click it to dress it up. The wardrobe opens beside it, so each change shows on Vouy.
+    pub(crate) fn home_wardrobe(&self, anchor: Anchor, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.menu.as_deref() != Some("home-look") {
+            return None;
+        }
         let t = *Theme::get(cx);
-        let short=height<620.;
-        div()
-            .id("welcome-scroll")
+        let app = cx.entity().downgrade();
+        let change = std::rc::Rc::new(move |look: String, _: &mut Window, cx: &mut gpui::App| {
+            let _ = crate::db::set_pref("home_look", serde_json::json!(look));
+            let _ = app.update(cx, |_, cx| cx.notify());
+        });
+        let panel = div()
+            .id("home-look")
+            .w(px(368.))
+            .max_h(px(460.))
             .overflow_y_scroll()
-            .min_h_0()
-            .relative()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .items_center()
-            .px(px(28.))
-            .when(!short && !self.projects.is_empty(), |d| d.pt(px(66.)))
-            .when(self.projects.is_empty(), |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .max_w(px(460.)).my_auto().flex_none()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(10.))
-                        .when(!short, |d| d.child(crate::sprite::sprite("home-vouy", "vouy-wave", 250.).once_then("vouy-idle")))
-                        .child(div().text_center().text_size(px(44.)).line_height(px(56.)).child(greeting_type(tr("What shall we make?"), t.text)))
-                        .child(
-                            div().pt(px(18.)).w_full().flex().gap(px(10.)).children([
-                                ("np-open", "folder-open", "Open project", "Work on code you have"),
-                                ("np-new", "folder-add", "New project", "Start from an empty folder"),
-                            ].map(|(id, glyph, title, sub)| {
-                                div()
-                                    .id(id)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .p(px(16.))
-                                    .flex()
-                                    .flex_col()
-                                    .rounded(px(20.))
-                                    .bg(t.composer)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.menu))
-                                    .child(icon(glyph, 24., t.text))
-                                    .child(div().pt(px(14.)).truncate().text_size(px(14.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text).child(tr(title)))
-                                    .child(div().pt(px(2.)).truncate().text_size(px(12.5)).text_color(t.muted).child(tr(sub)))
-                                    .on_click(cx.listener(move |this, _, _, cx| if id == "np-open" { this.pick_folder(cx) } else { this.create_project(cx) }))
-                            })),
-                        ),
-                )
-            })
-            .when(!self.projects.is_empty(), |d| d.child({
-                let title = tr("What shall we work on?");
-                let show_title=crate::theme::show_task_title();
-                let role=crate::db::pref("profile_role").filter(|_|crate::memory::enabled()).unwrap_or_default();
-                let role_line=match role.as_str() {
-                    Some("designer")=>"What should we design today?",
-                    Some("founder")=>"What should we ship today?",
-                    Some("researcher")=>"What should we explore today?",
-                    _=>"What should we build today?",
-                };
-                let personal = if self.backdrop_idx % 4 == 0 && crate::theme::use_account_name() && crate::memory::enabled() {
-                    std::env::var("USER").or_else(|_| std::env::var("USERNAME")).ok()
-                        .filter(|n| (2..=16).contains(&n.chars().count()) && n.chars().all(char::is_alphabetic)
-                            && !matches!(n.as_str(),"root"|"admin"|"user"|"test"))
-                        .map(|n| { let mut c=n.chars(); format!("What’s next, {}{}?",c.next().unwrap().to_uppercase(),c.as_str()) })
-                } else { None };
-                let line=if crate::i18n::code()=="en" {
-                    personal.unwrap_or_else(|| {
-                        let project=self.projects.iter().find(|p|p.path==self.cwd).map(|p|p.name.clone()).unwrap_or_default();
-                        let named=crate::memory::enabled() && !project.is_empty() && project.chars().count()<=22
-                            && !matches!(project.to_lowercase().as_str(),"project"|"untitled"|"dynamic") && !project.contains(['/', '\\', '\n']) && !crate::memory::contains_secret(&project)
-                            && dirs::home_dir().is_none_or(|home|home!=std::path::Path::new(&self.cwd));
-                        match self.backdrop_idx % 10 {
-                            0 | 5 => role_line.into(),
-                            1 | 6 if named => format!("What’s next for {project}?"),
-                            1 | 6 => "Where should we start?".into(),
-                            2 | 7 => "What needs a closer look?".into(),
-                            3 | 8 if named => format!("Back to {project}?"),
-                            3 | 8 => "What’s on your mind?".into(),
-                            _ => "What can we make better?".into(),
-                        }
-                    })
-                } else { title.clone() };
-                let suggestions = self.project_suggestions();
-                let hero_color = if t.canvas.l < 0.5 { gpui::white() } else { gpui::black() };
-                let size: f32 = if short || available < 500. { 29. } else { 38. };
-                // One line whenever it fits. Vouy's picture is clear at its edges, so the text may use some of it.
-                let room = (WIDTH - 56.).min(available) - if short { 24. } else { 24. + 104. };
-                let size = size.min(room / (line.chars().count().max(1) as f32 * 0.54)).max(if short { 24. } else { 26. });
-                let hero = div().flex_1().min_w_0().pb(px(if short {0.} else {10.})).when(short, |d| d.text_center()).text_size(px(size)).line_height(px(size + 12.))
-                    .child(greeting_type(line.clone(), hero_color));
-                div()
-                    .w_full()
-                    .max_w(px(WIDTH - 56.)).my_auto()
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap(px(if short {7.} else {13.}))
-                    // Vouy sits on the edge of the message box, beside the question.
-                    .child(div().flex().items_end().px(px(if short {0.} else {12.})).gap(px(12.))
-                        .when(show_title, |d| d.child(hero))
-                        .when(!show_title, |d| d.child(spacer()))
-                        .when(!short, |d| d.child(crate::sprite::sprite("home-vouy", "vouy-wave", 150.).once_then("vouy-idle").flex_none().ml(px(-40.)).mr(px(-14.)).mb(px(-38.)))))
-                    .child(self.render_composer(cx))
-                    .when(!suggestions.is_empty(), |d| {
-                        d.child(div().flex().flex_col().gap(px(2.)).px(px(4.))
-                            .children(suggestions.into_iter().enumerate().map(|(i, (s,text))| {
-                            div()
-                                .id(("greet-sugg", i))
-                                .px(px(12.))
-                                .py(px(6.))
-                                .rounded(px(10.))
-                                .cursor_pointer()
-                                .text_size(px(13.5))
-                                .text_color(t.muted)
-                                .hover(|st| st.bg(t.hover).text_color(t.text))
-                                .flex().items_center().gap(px(12.))
-                                .child(div().flex_1().min_w_0().truncate().child(s))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let text = text.clone();
-                                    this.input.update(cx, |i, cx| i.set_text(text, cx));
-                                    window.focus(&gpui::Focusable::focus_handle(this.input.read(cx),cx),cx);
-                                    cx.notify();
-                                }))
-                            }))
-                            .child(div().id("more-ideas").self_start().px(px(12.)).py(px(6.)).rounded(px(10.)).cursor_pointer().text_size(px(13.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.soft)
-                                .hover(|s| s.bg(t.hover).text_color(t.text)).child(tr("More ideas"))
-                                .on_click(cx.listener(move |app,_,_,cx|{app.idea_offset=app.idea_offset.wrapping_add(3);cx.notify();}))))
-                    })
+            .p(px(16.))
+            .rounded(px(20.))
+            .bg(t.menu)
+            .cursor_default()
+            .occlude()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                cx.notify();
             }))
+            .child(crate::wardrobe::picker("home-look", &crate::wardrobe::home_look(), change, cx));
+        Some(deferred(anchored().anchor(anchor).snap_to_window_with_margin(px(8.)).child(crate::ui::appear("pop-home-look", panel, 4.))).priority(1).into_any_element())
     }
 }
 
 impl Render for VouyApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sub_prune();
         let t = *Theme::get(cx);
         if self.dictation.active && (self.settings_open || self.attention_open || self.crew.open || self.tides.open || self.glide.open || self.onboarding.is_some()) {
             self.finish_dictation(false, cx);
@@ -2718,6 +1597,10 @@ impl Render for VouyApp {
                 || (!self.settings_open && !self.attention_open && !self.tides.open && !self.crew.open && !self.glide.open
                     && self.menu.is_none() && self.media_viewer.is_none() && crate::theme::dither_backdrop() && crate::theme::idle_pixel()
                     && self.is_empty_thread()));
+        if self.sky_ahead.is_some() && self.onboarding.is_none() && !self.is_empty_thread() {
+            self.sky_ahead = None;
+            crate::backdrop::release_sky(cx);
+        }
         if !self.pixel_active {
             self.sky_tick = None;
         } else if self.sky_tick.is_none() {
@@ -2778,13 +1661,16 @@ impl Render for VouyApp {
             && !secondary_input_active
         {
             self.pending_composer_focus = false;
-            window.focus(&self.input.focus_handle(cx), cx);
+            let input = if self.sub.is_open() { &self.sub.input } else { &self.input };
+            window.focus(&input.focus_handle(cx), cx);
         }
         let width = self.sidebar_width();
         let right_width = self.right_panel_width();
         if self.sidebar_anim.is_some() || self.right_anim.is_some() {
             window.request_animation_frame();
         }
+        let gap = crate::theme::measure_gap(window);
+        crate::theme::sync_glass(window, t.is_dark());
         let empty = self.is_empty_thread();
         let err = self.engine_error.clone();
         let main: AnyElement = if self.settings_open {
@@ -2809,13 +1695,23 @@ impl Render for VouyApp {
         } else {
             let mut clear = t.canvas;
             clear.a = 0.;
-            let fade = |angle| gpui::linear_gradient(angle, gpui::linear_color_stop(t.canvas, 0.), gpui::linear_color_stop(clear, 1.));
+            // Two stops alone leave a visible edge, so a solid band runs into a
+            // steep part and then a long, faint tail.
+            let mut mid = t.canvas;
+            mid.a = 0.72;
+            let band = |angle, from, to| gpui::linear_gradient(angle, gpui::linear_color_stop(from, 0.), gpui::linear_color_stop(to, 1.));
             div().relative().flex_1().min_h_0().flex().flex_col()
                 .child(self.render_transcript(cx))
-                .when(!crate::theme::dither_backdrop(), |d| d.child(div().absolute().top_0().left_0().right_0().h(px(22.)).bg(fade(180.))))
-                .child(div().absolute().bottom_0().left_0().right_0().h(px(32.)).bg(fade(0.)))
+                // Nothing is above the first message, so it stays clear there.
+                .when(self.scroll.offset().y < px(-2.), |d| d.child(div().absolute().top_0().left_0().right(px(10.)).flex().flex_col()
+                    .opacity((-f32::from(self.scroll.offset().y) / 40.).clamp(0., 1.))
+                    .child(div().h(px(18.)).bg(band(180., t.canvas, mid)))
+                    .child(div().h(px(38.)).bg(band(180., mid, clear)))))
+                .child(div().absolute().bottom_0().left_0().right(px(10.)).flex().flex_col()
+                    .child(div().h(px(52.)).bg(band(0., mid, clear)))
+                    .child(div().h(px(28.)).bg(band(0., t.canvas, mid))))
                 .when(above_latest(self.scroll.max_offset().y, self.scroll.offset().y), |d| {
-                    d.child(div().absolute().bottom(px(2.)).left_0().right_0().flex().justify_center()
+                    d.child(div().absolute().bottom(px(10.)).left_0().right_0().flex().justify_center()
                         .child(div().id("jump-to-latest").group("jump-to-latest").size(px(32.))
                             .flex().items_center().justify_center().cursor_pointer().block_mouse_except_scroll()
                             .child(icon("arrow-down", 19., t.soft).group_hover("jump-to-latest", |s| s.text_color(t.text)))
@@ -2861,10 +1757,14 @@ impl Render for VouyApp {
         let round_window = (linux || windows) && !window.is_maximized() && !window.is_fullscreen();
         let outer = if round_window { if windows { px(8.) } else { px(14.) } } else { px(0.) };
         let framed = rounded || see_through || round_window;
-        let radius = if !rounded && !see_through { px(0.) } else if windows { px(16.) } else if linux { px(24.) } else { px(18.) };
+        // A shape inside another uses the outer radius minus the gap between them.
+        let nested = px(if cfg!(target_os = "macos") { 16. } else if linux { 14. } else { 12. } - gap);
+        let radius = if gap > 0. { if rounded || see_through { nested } else { px(4.) } } else if !rounded && !see_through { px(0.) } else if windows { px(16.) } else if linux { px(24.) } else { px(18.) };
         let native = cfg!(windows) || (cfg!(target_os = "macos") && !window.is_fullscreen());
-        let left = if (linux || native) && sidebar.is_none() { outer } else { radius };
-        let right = if (linux || native) && right_sidebar.is_none() { outer } else { radius };
+        let framed = framed || gap > 0.;
+        let left = if gap == 0. && (linux || native) && sidebar.is_none() { outer } else { radius };
+        let right = if gap == 0. && (linux || native) && right_sidebar.is_none() { outer } else { radius };
+        let (has_left, has_right) = (sidebar.is_some(), right_sidebar.is_some());
         if linux {
             window.set_client_corner_radii(gpui::Corners::all(outer));
         }
@@ -2874,9 +1774,7 @@ impl Render for VouyApp {
             .flex()
             .when(round_window, |d| d.rounded(outer).overflow_hidden())
             .when(!see_through, |d|d.bg(t.sidebar))
-            .when(see_through, |d| d.bg(gpui::linear_gradient(180.,
-                gpui::linear_color_stop(t.sidebar.opacity(0.92),0.),
-                gpui::linear_color_stop(t.sidebar,1.))))
+            .when(see_through, |d| d.bg(t.sidebar))
             .text_color(t.text)
             .font(gpui::Font {
                 fallbacks: Some(crate::assets::emoji_fallbacks()),
@@ -2901,10 +1799,10 @@ impl Render for VouyApp {
             .on_action(cx.listener(|this, _: &NewThread, _, cx| this.new_thread(cx)))
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go_back(cx)))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_forward(cx)))
-            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.show_settings(this.prefs.section, cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
             .on_action(cx.listener(|this, _: &SearchThreads, window, cx| this.start_search(window, cx)))
             .on_action(cx.listener(|this, _: &OpenFolder, _, cx| this.pick_folder(cx)))
-            .on_action(cx.listener(|this, _: &StopTask, _, cx| this.cancel(cx)))
+            .on_action(cx.listener(|this, _: &StopTask, _, cx| if this.sub.is_open() { this.sub_stop(cx) } else { this.cancel(cx) }))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
                 this.settings_open = false;
                 window.focus(&gpui::Focusable::focus_handle(this.input.read(cx), cx), cx);
@@ -2923,6 +1821,7 @@ impl Render for VouyApp {
                     .flex_1()
                     .min_w_0()
                     .when(!framed, |d| d.h_full())
+                    .when(gap > 0., |d| d.my(px(gap)).when(!has_left, |d| d.ml(px(gap))).when(!has_right, |d| d.mr(px(gap))))
                     .when(framed, |d| d.rounded_l(left).rounded_r(right).overflow_hidden())
                     .flex()
                     .flex_col()
@@ -3005,6 +1904,7 @@ impl Render for VouyApp {
             .children(self.shortcuts_open.then(|| self.render_shortcuts(cx)))
             .when(!cfg!(target_os = "macos") && self.media_viewer.is_none(), |d| d.child(div().absolute().top(px(13.)).right(px(12.)).child(self.window_controls(window, cx))))
             .children(self.render_extras(cx))
+            .children(self.render_side_dialog(cx))
             .children(media_viewer)
             .into_any_element()
     }
@@ -3217,8 +2117,8 @@ mod activity_tests {
             status: "completed".into(), input: serde_json::json!({"action": "key", "combo": "ctrl+h"}),
             output: String::new(), diffs: vec![], locations: vec![],
         };
-        assert_eq!(super::verb(&call), "Press shortcut · ctrl+h");
-        assert_eq!(super::tool_icon(&call), "desktop-action");
+        assert_eq!(super::desktop_title(&call).as_deref(), Some("Press shortcut · ctrl+h"));
+        assert_eq!(crate::view_steps::act_of(&call, None), super::Act::Computer);
         assert!(!super::is_empty_run(&call));
     }
 }

@@ -295,10 +295,12 @@ fn read_zip_entry(path: &Path, zip_bytes: &[u8], entries: &[ZipEntryMeta], entry
     }
     #[cfg(windows)]
     {
-        let p = path.to_string_lossy().replace('\'', "''");
-        let e = entry_name.replace('\'', "''");
+        let p = crate::config::ps_quoted(&path.to_string_lossy());
+        let e = crate::config::ps_quoted(entry_name);
         let script = format!(
-            "Add-Type -AssemblyName System.IO.Compression.FileSystem;\
+            // Without this the text comes back in the console's old code page.
+            "[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding $false;\
+             Add-Type -AssemblyName System.IO.Compression.FileSystem;\
              $z=[System.IO.Compression.ZipFile]::OpenRead('{p}');\
              try{{$en=$z.GetEntry('{e}');if($en){{$sr=New-Object System.IO.StreamReader($en.Open());$sr.ReadToEnd();$sr.Close()}}}}finally{{$z.Dispose()}}"
         );

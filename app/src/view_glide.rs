@@ -263,11 +263,7 @@ fn capture_desktop_frame() -> Option<(Arc<gpui::Image>, String)> {
     let _ = std::fs::create_dir_all(&dir);
     let raw = dir.join("live-raw.png");
     let scaled = dir.join("live-frame.jpg");
-    let cap = std::process::Command::new("screencapture")
-        .args(["-x", "-C", "-t", "png"])
-        .arg(&raw)
-        .status()
-        .ok()?;
+    let cap = crate::computer::without_overlay(|| std::process::Command::new("screencapture").args(["-x", "-C", "-t", "png"]).arg(&raw).status()).ok()?;
     if !cap.success() {
         return None;
     }
@@ -299,7 +295,7 @@ fn capture_desktop_frame() -> Option<(Arc<gpui::Image>, String)> {
     let _ = std::fs::create_dir_all(&dir);
     let raw = dir.join("live-raw.png");
     let scaled = dir.join("live-frame.jpg");
-    crate::computer::take_linux_screenshot(&raw).ok()?;
+    crate::computer::without_overlay(|| crate::computer::take_linux_screenshot(&raw)).ok()?;
     let resized = crate::engine::silent_cmd("ffmpeg")
         .args(["-y", "-loglevel", "quiet", "-i"])
         .arg(&raw)
@@ -1163,8 +1159,6 @@ impl VouyApp {
                     .rounded(px(14.))
                     .overflow_hidden()
                     .bg(t.field)
-                    .border_1()
-                    .border_color(t.line_strong)
                     .child(gpui::img(frame).w_full().max_h(px(220.)).object_fit(gpui::ObjectFit::Contain)),
             );
         }

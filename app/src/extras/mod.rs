@@ -16,7 +16,7 @@ use gpui::{AnyElement, Context, Focusable, IntoElement, KeyBinding, ParentElemen
 use crate::app::VouyApp;
 use crate::i18n::tr;
 use crate::theme::Theme;
-use crate::ui::{button, icon_button, menu_item, toggle};
+use crate::ui::{button, menu_item, toggle};
 
 actions!(vouy_extras, [CommandPalette, FindInTask, SavedPrompts]);
 
@@ -66,6 +66,9 @@ pub struct Extras {
     pub(crate) palette: palette::Palette,
     pub(crate) find: find::Find,
     notice: Option<String>,
+    /// The answer to a `$` command, above the message box.
+    pub(crate) quick: Option<crate::commands::Quick>,
+    pub(crate) menu_scroll: gpui::ScrollHandle,
 }
 
 impl Extras {
@@ -73,7 +76,7 @@ impl Extras {
         let (palette, mut subs) = palette::Palette::new(cx);
         let (find, more) = find::Find::new(cx);
         subs.extend(more);
-        (Self { palette, find, notice: None }, subs)
+        (Self { palette, find, notice: None, quick: None, menu_scroll: Default::default() }, subs)
     }
 
     /// Whether the palette covers the window, so nothing native draws over it.
@@ -166,7 +169,7 @@ impl VouyApp {
         Some(
             div()
                 .relative()
-                .child(icon_button("tb-more", "more", 16.5, cx, cx.listener(|this, _, _, cx| {
+                .child(crate::ui::title_button("tb-more", "more", 16.5, cx, cx.listener(|this, _, _, cx| {
                     this.menu = if this.menu.as_deref() == Some("extras") { None } else { Some("extras".into()) };
                     cx.notify();
                 })))

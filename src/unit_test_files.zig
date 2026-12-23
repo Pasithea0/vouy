@@ -6,6 +6,7 @@ test {
     _ = @import("acp/client_instructions.zig");
     _ = @import("acp/command_output_text.zig");
     _ = @import("acp/history_pages.zig");
+    _ = @import("acp/subagent_method.zig");
     _ = @import("acp/tides_method.zig");
     _ = @import("acp/input_watch.zig");
     _ = @import("acp/jsonrpc.zig");

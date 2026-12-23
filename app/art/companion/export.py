@@ -4,7 +4,7 @@ from pathlib import Path
 
 output = Path(sys.argv[1])
 output.mkdir(exist_ok=True, parents=True)
-for path in Path("app/assets/companion").glob("pal*.mesh"):
+for path in Path("app/art/companion/frames").glob("pal*.mesh"):
     data = path.read_bytes()
     count = struct.unpack_from("<I", data)[0]
     end = 4 + count * 6

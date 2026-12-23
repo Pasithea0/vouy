@@ -33,7 +33,6 @@ pub struct GitChange {
     pub status: String,
     pub adds: usize,
     pub dels: usize,
-    pub diff: String,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -107,7 +106,7 @@ pub struct VouyApp {
     pub right_resizing: bool,
     pub git_changes: Vec<GitChange>,
     pub git_cwd: String,
-    git_revision: u64,
+    pub(crate) git_revision: u64,
     pub(crate) git_branch: Option<String>,
     pub(crate) git_branches: Vec<String>,
     pub(crate) branch_input: Entity<TextInput>,
@@ -157,9 +156,10 @@ pub struct VouyApp {
     pub nav_fwd: Vec<Place>,
     pub nav_lock: bool,
     pub err_timer: Option<String>,
-    pub awake: Option<std::process::Child>,
+    pub awake: Option<crate::config::Awake>,
     pub scroll: ScrollHandle,
     pub(crate) smooth_scroll: crate::ui::smooth_scroll::SmoothScroll,
+    pub(crate) sub: crate::view_subchat::SubChats,
     pub(crate) sidebar_scroll: crate::ui::smooth_scroll::SmoothScroll,
     pub last_config: Vec<ConfigOption>,
     pub search: Entity<TextInput>,
@@ -178,7 +178,6 @@ pub struct VouyApp {
     pub dictation: crate::dictation::Dictation,
     pub composer_tags: Vec<String>,
     pub popup_index: usize,
-    pub popup_category: usize,
     pub attachments: Vec<String>,
     pub media_viewer: Option<crate::media_viewer::MediaViewer>,
     pub media_focus: gpui::FocusHandle,
@@ -188,7 +187,7 @@ pub struct VouyApp {
     pub sidebar_anim: Option<(Instant, bool)>,
     pub hover_model: Option<String>,
     pub effort_dragging: bool,
-    pub hover_thread: Option<String>,
+    pub(crate) side: crate::view_profile::Side,
     pub context_pinned: bool,
     pub plan_open: bool,
     pub link_seq: u64,
@@ -197,7 +196,6 @@ pub struct VouyApp {
     pub archived: std::collections::HashSet<String>,
     pub pinned_threads: std::collections::HashSet<String>,
     pub content_hits: (String, std::collections::HashSet<String>),
-    pub show_archived: bool,
     pub shortcuts_open: bool,
     pub unseen: std::collections::HashSet<String>,
     pub mention_files: Option<(String, std::sync::Arc<Vec<String>>)>,
@@ -205,6 +203,7 @@ pub struct VouyApp {
     pub onboarding_at: Instant,
     /// Next redraw of the moving sky.
     pub sky_tick: Option<gpui::Task<()>>,
+    pub(crate) sky_ahead: Option<(bool, usize)>,
     pub(crate) restoring: bool,
     composer_chrome: ComposerChrome,
     pub(crate) drafts: HashMap<String, String>,
@@ -288,6 +287,7 @@ impl VouyApp {
         cx.set_global(crate::markdown::LinkRequest(None, 0));
         cx.defer_in(window, |app, window, cx| {
             app.start_tray(cx);
+            app.start_notices(cx);
             crate::view_pet::attach(window.window_handle(), cx);
             if crate::update::auto() {
                 app.check_update(true, cx);
@@ -303,7 +303,7 @@ impl VouyApp {
             }
         })
         .detach();
-        let input = cx.new(|cx| TextInput::new("Ask anything, / for commands", cx).translated().multiline());
+        let input = cx.new(|cx| TextInput::new("Ask anything, / for commands", cx).translated().multiline().colored(crate::commands::ranges));
         let sub = cx.subscribe(&input, |this, _, ev: &InputEvent, cx| match ev {
             InputEvent::Submit(text) => this.send(text.clone(), cx),
             InputEvent::PastedImage(path) => {
@@ -381,9 +381,10 @@ impl VouyApp {
             InputEvent::Submit(text) if !text.trim().is_empty() => this.create_vouy_branch(text.clone(), cx),
             _ => cx.notify(),
         });
-        let commit_input = cx.new(|cx| TextInput::new("Commit message...", cx).translated());
+        let (side, side_subs) = crate::view_profile::Side::new(cx);
+        let commit_input = cx.new(|cx| TextInput::new("Describe your changes", cx).translated().multiline());
         let commit_input_sub = cx.subscribe(&commit_input, |this, _, ev: &InputEvent, cx| match ev {
-            InputEvent::Submit(_) => this.commit_workspace_changes(cx),
+            InputEvent::Submit(_) => this.review_commit(cx),
             _ => {
                 if this.commit_status.is_some() {
                     this.commit_status = None;
@@ -543,6 +544,7 @@ impl VouyApp {
             awake: None,
             scroll,
             smooth_scroll,
+            sub: crate::view_subchat::SubChats::new(cx),
             sidebar_scroll,
             last_config: vec![],
             search,
@@ -558,13 +560,12 @@ impl VouyApp {
             dictation: Default::default(),
             composer_tags: vec![],
             popup_index: 0,
-            popup_category: 0,
             attachments: vec![],
             recent: vec![],
             sidebar_anim: None,
             hover_model: None,
             effort_dragging: false,
-            hover_thread: None,
+            side,
             context_pinned: false,
             plan_open: false,
             link_seq: 0,
@@ -575,12 +576,12 @@ impl VouyApp {
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default(),
             content_hits: (String::new(), Default::default()),
-            show_archived: false,
             shortcuts_open: false,
             unseen: Default::default(),
             mention_files: None,
             onboarding_at: Instant::now(),
             sky_tick: None,
+            sky_ahead: None,
             restoring: false,
             composer_chrome: ComposerChrome::default(),
             drafts: HashMap::new(),
@@ -607,6 +608,7 @@ impl VouyApp {
                 prefs_subs.push(folio_edit_sub);
                 prefs_subs.push(branch_input_sub);
                 prefs_subs.push(commit_input_sub);
+                prefs_subs.extend(side_subs);
                 prefs_subs
             },
         };
@@ -920,6 +922,9 @@ impl VouyApp {
     }
 
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
+        if !self.settings_open && !self.attention_open && self.sub_back(cx) {
+            return;
+        }
         let cur = self.place();
         while let Some(p) = self.nav_back.pop() {
             if p != cur {
@@ -1004,6 +1009,7 @@ impl VouyApp {
 
     pub fn open(&mut self, t: &Thread, cx: &mut Context<Self>) {
         self.remember_place();
+        self.sub_forget_open();
         self.unseen.remove(&t.id);
         self.stash_input(cx);
         let text = self.inputs.get(&t.id).cloned().unwrap_or_default();
@@ -1080,6 +1086,7 @@ impl VouyApp {
                     }
                 }
                 app.checkpoint_load(&id, cx);
+                app.sub_watch(&id, cx);
                 if app.active.as_ref() == Some(&id) {
                     app.scroll.scroll_to_bottom();
                 }
@@ -1160,6 +1167,7 @@ impl VouyApp {
                 prompt.push(json!({"type": "text", "text": format!("Apply skill `{skill_name}` (from ~/.vouy/skills/{skill_name}/SKILL.md if present) to this request.")}));
             }
         }
+        prompt.extend(crate::commands::directives(&text).into_iter().map(|d| json!({"type": "text", "text": d})));
         if text.to_lowercase().contains("tide") && ["schedule", "create", "set up", "every"].iter().any(|w|text.to_lowercase().contains(w)) {
             prompt.push(json!({"type":"text","text":"Use the native `tides` tool (actions: list, create, run, pause, resume, delete, set_access) to manage recurring Vouy Tides."}));
         }
@@ -1278,6 +1286,7 @@ impl VouyApp {
 
     fn start_turn(&mut self, sid: String, prompt: serde_json::Value, cx: &mut Context<Self>) {
         let Some(engine) = self.sessions.get(&sid).map(|s| s.engine.clone()) else { return };
+        self.sub_watch(&sid, cx);
         let saved = self.checkpoint_begin(&sid, &prompt, cx);
         cx.spawn(async move |this, cx| {
             saved.await;
@@ -1341,12 +1350,14 @@ impl VouyApp {
                         app.unseen.insert(sid.clone());
                     }
                     let ok = res.is_ok() && !refused;
+                    let stopped = res.as_ref().is_ok_and(|r| r["stopReason"] == "cancelled");
                     if let Err(e) = res {
                         s.items.push(Item::Error(e));
                     }
-                    let long = s.started.is_some_and(|st| st.elapsed().as_secs() >= 120);
-                    if (cx.active_window().is_none() || long) && crate::config::notifications() {
-                        crate::config::notify(&crate::i18n::tr(if ok { "Task finished" } else { "Task stopped" }), &title);
+                    if cx.active_window().is_none() && !stopped {
+                        use crate::notices::Kind;
+                        let (kind, says) = if ok { (Kind::Finished, "Task finished") } else { (Kind::Failed, "Task failed") };
+                        crate::notices::tell(kind, &title, &crate::i18n::tr(says), &sid);
                     }
                     if ok && crate::db::pref("sound").and_then(|v| v.as_bool()).unwrap_or(true) {
                         std::thread::spawn(crate::config::play_done_sound);
@@ -2260,86 +2271,8 @@ impl VouyApp {
         let _ = crate::db::set_pref("collapsed_projects", json!(list));
     }
 
-    pub fn commit_workspace_changes(&mut self, cx: &mut Context<Self>) {
-        let cwd = self.active_cwd();
-        let msg = self.commit_input.read(cx).text().trim().to_string();
-        if cwd.is_empty() {
-            return;
-        }
-        if msg.is_empty() {
-            self.commit_status = Some(crate::i18n::tr("Enter a commit message."));
-            cx.notify();
-            return;
-        }
-        self.commit_status = Some(crate::i18n::tr("Committing…"));
-        cx.notify();
-        let target_cwd = cwd.clone();
-        let full_msg = format!("{msg}\n\nCo-authored-by: Vouy <hello@vo.uy>");
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let add = crate::engine::silent_cmd("git")
-                        .args(["-C", &target_cwd, "add", "-A"])
-                        .output()
-                        .map_err(|e| format!("Git error: {e}"))?;
-                    if !add.status.success() {
-                        let err = String::from_utf8_lossy(&add.stderr);
-                        let line = err
-                            .lines()
-                            .map(str::trim)
-                            .find(|l| !l.is_empty())
-                            .unwrap_or("Could not stage changes.");
-                        return Err(line.to_string());
-                    }
-                    let commit = crate::engine::silent_cmd("git")
-                        .args(["-C", &target_cwd, "commit", "-m", &full_msg])
-                        .output()
-                        .map_err(|e| format!("Git error: {e}"))?;
-                    if !commit.status.success() {
-                        let stderr = String::from_utf8_lossy(&commit.stderr);
-                        let stdout = String::from_utf8_lossy(&commit.stdout);
-                        let line = stderr
-                            .lines()
-                            .chain(stdout.lines())
-                            .map(str::trim)
-                            .find(|l| !l.is_empty())
-                            .unwrap_or("Could not commit changes.");
-                        return Err(line.to_string());
-                    }
-                    let stdout = String::from_utf8_lossy(&commit.stdout);
-                    let summary = stdout
-                        .lines()
-                        .map(str::trim)
-                        .find(|l| !l.is_empty())
-                        .unwrap_or("Committed.")
-                        .to_string();
-                    Ok::<String, String>(summary)
-                })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if app.active_cwd() != cwd {
-                    return;
-                }
-                match res {
-                    Ok(summary) => {
-                        app.commit_input.update(cx, |i, cx| i.clear(cx));
-                        app.commit_status = Some(summary);
-                        app.refresh_git(cx);
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        app.commit_status = Some(err);
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
     pub fn sidebar_width(&mut self) -> Option<f32> {
-        let full = 260.;
+        let full = self.side.width;
         match self.sidebar_anim {
             Some((start, opening)) => {
                 let t = (start.elapsed().as_secs_f32() / 0.22).min(1.);
@@ -2429,16 +2362,8 @@ impl VouyApp {
     }
 
     pub fn toggle_archive(&mut self, id: String, cx: &mut Context<Self>) {
-        self.menu = None;
-        self.menu_pos = None;
         let archive = !self.archived.contains(&id);
-        crate::threads::set_archived(&id, archive);
-        if archive {
-            self.archived.insert(id);
-        } else {
-            self.archived.remove(&id);
-        }
-        cx.notify();
+        self.archive_chats(vec![id], archive, cx);
     }
 
     pub fn toggle_pin_thread(&mut self, id: String, cx: &mut Context<Self>) {
@@ -2449,47 +2374,6 @@ impl VouyApp {
         }
         if let Err(e) = crate::db::set_pref("pinned_threads", json!(self.pinned_threads)) {
             self.engine_error = Some(e);
-        }
-        cx.notify();
-    }
-
-    pub fn delete_thread(&mut self, id: String, cx: &mut Context<Self>) {
-        self.menu = None;
-        self.menu_pos = None;
-        if self.hover_thread.as_deref() == Some(id.as_str()) {
-            self.hover_thread = None;
-        }
-        if self.worktree_blocks_delete(&id, cx) {
-            return;
-        }
-        crate::threads::delete_thread_row(&id);
-        crate::db::delete_thread(&id);
-        self.checkpoint_forget(&id);
-        if let Err(e) = crate::threads::delete(&id) {
-            self.engine_error = Some(e);
-        }
-        if let Some(s) = self.sessions.remove(&id) {
-            self.owners.remove(&s.engine.key);
-            s.engine.notify("session/cancel", json!({"sessionId": s.id}));
-        }
-        self.archived.remove(&id);
-        if self.pinned_threads.remove(&id) {
-            let _ = crate::db::set_pref("pinned_threads", json!(self.pinned_threads));
-        }
-        if self.show_archived && self.archived.is_empty() {
-            self.show_archived = false;
-        }
-        self.unseen.remove(&id);
-        self.inputs.remove(&id);
-        self.shown_turns.remove(&id);
-        self.nav_back.retain(|p| *p != Place::Thread(id.clone()));
-        self.nav_fwd.retain(|p| *p != Place::Thread(id.clone()));
-        for p in &mut self.projects {
-            p.threads.retain(|t| t.id != id);
-        }
-        if self.active.as_deref() == Some(id.as_str()) {
-            self.active = None;
-            self.new_thread(cx);
         }
         cx.notify();
     }
@@ -2514,9 +2398,6 @@ impl VouyApp {
         self.persist_collapsed_projects();
         self.expanded.retain(|p| crate::threads::norm_path(p) != key);
         if !removed_ids.is_empty() {
-            if self.hover_thread.as_ref().is_some_and(|id| removed_ids.contains(id)) {
-                self.hover_thread = None;
-            }
             for id in &removed_ids {
                 self.unseen.remove(id);
             }
@@ -2555,7 +2436,7 @@ impl VouyApp {
             self.undo.cancel(&s.id);
             s.engine.notify("session/cancel", json!({"sessionId": s.id}));
             if let Some(p) = s.permission.take() {
-                p.engine.respond(p.rpc_id, json!({"outcome": {"outcome": "cancelled"}}));
+                p.respond(json!({"outcome": {"outcome": "cancelled"}}));
             }
         }
         cx.notify();
@@ -2740,23 +2621,47 @@ impl VouyApp {
                 Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
                 None => json!({"outcome": {"outcome": "cancelled"}}),
             };
-            p.engine.respond(p.rpc_id, outcome);
+            p.respond(outcome);
         }
         self.pending_composer_focus = true;
         cx.notify();
+    }
+
+    /// Something waits for an answer: says so, wherever the user is.
+    fn asked(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let Some(s) = self.sessions.get(sid) else { return };
+        let question = s.permission.as_ref().is_some_and(|p| p.question);
+        if cx.active_window().is_none() {
+            let title = s.title.clone().unwrap_or_else(|| crate::i18n::tr("Task"));
+            crate::notices::tell(crate::notices::Kind::Answer, &title, &crate::i18n::tr(if question { "Vouy has a question" } else { "Vouy needs your OK" }), sid);
+        }
+        if self.active.as_deref() == Some(sid) {
+            self.answer_input.update(cx, |i, cx| i.clear(cx));
+            if !crate::view_chat::above_latest(self.scroll.max_offset().y, self.scroll.offset().y) {
+                self.scroll.scroll_to_bottom();
+            }
+        }
+        if crate::db::pref("sound").and_then(|v| v.as_bool()).unwrap_or(true) {
+            crate::config::play_attention_sound();
+        }
     }
 
     fn incoming(&mut self, key: u64, msg: Incoming, cx: &mut Context<Self>) {
         let owner = self.owners.get(&key).cloned();
         match msg {
             Incoming::Notification { method, params } => {
+                if self.sub_incoming(key, &method, &params, cx) {
+                    return;
+                }
                 if method == "session/update" {
                     let sid = params["sessionId"].as_str().map(str::to_string).or(owner);
                     if let Some(s) = sid.and_then(|id| self.sessions.get_mut(&id)).filter(|s| s.engine.key == key) {
                         let before = s.title.clone();
                         let update_kind = params["update"]["sessionUpdate"].as_str().unwrap_or_default();
                         let update_status = params["update"]["status"].as_str().unwrap_or_default();
+                        let waited = s.permission.as_ref().map(|p| p.rpc_id.clone());
                         s.apply(&params["update"]);
+                        let asks = s.permission.as_ref().filter(|p| Some(&p.rpc_id) != waited.as_ref()).map(|_| s.id.clone());
                         if s.title.as_deref().is_some_and(threads::placeholder) { s.title = before.clone(); }
                         if s.title != before {
                             let (id, title, cwd) = (s.id.clone(), s.title.clone().unwrap_or_default(), s.cwd.clone());
@@ -2782,14 +2687,22 @@ impl VouyApp {
                                 }
                             }
                         }
+                        if let Some(sid) = asks {
+                            self.asked(&sid, cx);
+                        }
                     }
                 }
             }
-            Incoming::Request { id, method, params } => {
+            Incoming::Request { id, method, mut params } => {
+                let inner = (method == "libvouy/tool_call").then(|| crate::toolkit::unwrap(params["name"].as_str().unwrap_or(""), &params["input"])).flatten();
                 let Some(s) = owner.and_then(|sid| self.sessions.get_mut(&sid)).filter(|s| s.engine.key == key) else { return };
                 if params["sessionId"].as_str().is_some_and(|sid| sid != s.id) {
                     s.engine.respond_error(id);
                     return;
+                }
+                if let Some((name, input)) = inner.as_ref().filter(|i| crate::toolkit::listed(&i.0)) {
+                    params["name"] = json!(name);
+                    params["input"] = input.clone();
                 }
                 if method == "session/request_permission" {
                     if s.permission.is_some() {
@@ -2797,46 +2710,12 @@ impl VouyApp {
                         s.engine.respond(id, json!({"outcome": {"outcome": "cancelled"}}));
                         return;
                     }
-                    let tc = &params["toolCall"];
-                    let call = crate::session::ToolCall {
-                        id: String::new(),
-                        name: tc["name"].as_str().unwrap_or_default().into(),
-                        title: tc["title"].as_str().unwrap_or("Tool").into(),
-                        kind: tc["kind"].as_str().unwrap_or("other").into(),
-                        status: String::new(),
-                        input: tc["rawInput"].clone(),
-                        output: String::new(),
-                        diffs: vec![],
-                        locations: vec![],
-                    };
-                    s.permission = Some(Permission {
-                        rpc_id: id,
-                        engine: s.engine.clone(),
-                        title: call.title.clone(),
-                        kind: call.kind.clone(),
-                        subject: call.subject(),
-                        options: params["options"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|o| (o["optionId"].as_str().unwrap_or_default().into(), o["name"].as_str().unwrap_or_default().into(), o["kind"].as_str().unwrap_or_default().into()))
-                            .collect(),
-                        question: tc["_meta"]["vouy"]["question"].as_bool().unwrap_or(false),
-                    });
-                    let question = tc["_meta"]["vouy"]["question"].as_bool().unwrap_or(false);
-                    let title = s.title.clone();
-                    if cx.active_window().is_none() && crate::config::notifications() {
-                        crate::config::notify(&crate::i18n::tr(if question { "Vouy has a question" } else { "Vouy needs your OK" }), &title.unwrap_or_else(|| crate::i18n::tr("Task")));
-                    }
-                    if self.active.as_ref() == Some(&s.id) {
-                        self.answer_input.update(cx, |i, cx| i.clear(cx));
-                        if !crate::view_chat::above_latest(self.scroll.max_offset().y, self.scroll.offset().y) {
-                            self.scroll.scroll_to_bottom();
-                        }
-                    }
-                    if crate::db::pref("sound").and_then(|v| v.as_bool()).unwrap_or(true) {
-                        crate::config::play_attention_sound();
-                    }
+                    s.permission = Some(Permission::new(id, s.engine.clone(), &params["toolCall"], &params["options"]));
+                    let sid = s.id.clone();
+                    self.asked(&sid, cx);
+                } else if inner.as_ref().is_some_and(|i| !crate::toolkit::listed(&i.0)) {
+                    let name = inner.map(|i| i.0).unwrap_or_default();
+                    s.engine.respond(id, json!({"content": crate::toolkit::unknown(&name), "isError": true}));
                 } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("todo") {
                     let entries: Vec<crate::session::PlanEntry> = params["input"]["items"].as_array().into_iter().flatten().map(|e| crate::session::PlanEntry { content: e["content"].as_str().unwrap_or_default().to_string(), status: e["status"].as_str().unwrap_or("pending").to_string() }).filter(|e| !e.content.is_empty()).collect();
                     s.set_plan(entries);
@@ -3192,6 +3071,15 @@ impl VouyApp {
                         engine.respond(id, json!({"content": reply}));
                     })
                     .detach();
+                } else if let Some((name, input)) = inner {
+                    let engine = s.engine.clone();
+                    let cwd = s.cwd.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let (text, failed) = crate::toolkit::run(&name, &input, &cwd).map_or_else(|e| (e, true), |t| (t, false));
+                            engine.respond(id, json!({"content": text, "isError": failed}));
+                        })
+                        .detach();
                 } else {
                     s.engine.respond_error(id);
                 }
@@ -3304,26 +3192,6 @@ fn collect_git_changes(cwd: &str) -> Vec<GitChange> {
             }
         }
     }
-    let mut diffs_by_path: std::collections::HashMap<String, Vec<String>> = Default::default();
-    if let Ok(d_out) = crate::engine::silent_cmd("git").args(["-C", cwd, "-c", "core.quotepath=false", "diff", "--relative", "HEAD", "--", "."]).output()
-        && d_out.status.success()
-    {
-        let mut current_path: Option<String> = None;
-        for line in String::from_utf8_lossy(&d_out.stdout).lines() {
-            if let Some(rest) = line.strip_prefix("diff --git ") {
-                current_path = rest.split(" b/").nth(1).map(str::to_string);
-            } else if let Some(ref p) = current_path
-                && ((line.starts_with('+') && !line.starts_with("+++"))
-                    || (line.starts_with('-') && !line.starts_with("---"))
-                    || line.starts_with("@@"))
-            {
-                let slot = diffs_by_path.entry(p.clone()).or_default();
-                if slot.len() < 120 {
-                    slot.push(line.to_string());
-                }
-            }
-        }
-    }
     let mut out = vec![];
     for line in String::from_utf8_lossy(&st.stdout).lines().take(120) {
         if line.len() < 4 {
@@ -3333,19 +3201,15 @@ fn collect_git_changes(cwd: &str) -> Vec<GitChange> {
         let raw_path = line[3..].trim();
         let path = raw_path.rsplit(" -> ").next().unwrap_or(raw_path).trim_matches('"').to_string();
         let (mut adds, dels) = numstat.get(&path).copied().unwrap_or((0, 0));
-        let mut diff = String::new();
         if code == "??" {
             let full = std::path::Path::new(cwd).join(&path);
             if full.symlink_metadata().is_ok_and(|m|m.is_file() && m.len()<64_000)
                 && let Ok(text) = std::fs::read_to_string(&full)
             {
                 adds = text.lines().count();
-                diff = text.lines().take(120).map(|l| format!("+{l}")).collect::<Vec<_>>().join("\n");
             }
-        } else if let Some(lines) = diffs_by_path.remove(&path) {
-            diff = lines.join("\n");
         }
-        out.push(GitChange { path, status: code, adds, dels, diff });
+        out.push(GitChange { path, status: code, adds, dels });
     }
     out
 }

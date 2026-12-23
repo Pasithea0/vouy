@@ -4,6 +4,34 @@ All notable changes to Vouy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+## [0.1.39] - 2026-12-22
+
+### Added
+- **Talk to Subagents:** Click a subagent to open its chat. Watch it work, send it a message while it is busy, answer its questions or stop it, all in the same view as the main chat.
+- **24 New Tools:** Vouy can now read Word, Excel, PowerPoint and PDF files, look into CSV and SQLite files, find leaked keys and broken links, check a live site and its domain, convert images, make favicons, check colors, write release notes and more.
+- **Dress Up Vouy:** Change the fur and clothes of Vouy on the home screen, pick a ready character, or hide it, in Settings > Appearance.
+- **Slash & `$` Commands:** Over 30 `/` and `$` commands with inline highlighting in the message box, plus `/tide` to schedule recurring tasks directly from chat.
+- **Profile, More Menu & Archive:** A compact profile menu with usage ring at the bottom of the sidebar, a customizable More menu with "Edit sidebar", custom project icons/images, and an Archive view to browse, restore, or delete archived tasks.
+- **Redesigned Review, Crew & Tides:** Faster Review panel built for large repos, cleaner Crew chat with iMessage-style reactions, replies, headshots, task titles, and teammate rename/delete, plus a simpler Tides list.
+
+### Changed
+- **Faster, Lighter Agent:** Vouy takes a shorter path to the result and sends less with each step. It looks at a project once instead of file by file, and stops guessing when something hangs.
+- **Better Bridges:** Claude Code and Antigravity bridges now stream text, thinking, tools, diffs, plans, and errors cleanly.
+- **iCloud Folders:** Vouy notices when a project's files are only in iCloud, which used to make commands hang, and can download them.
+- **Sharper Characters:** All furs, clothes and Crew members are drawn at a much higher resolution.
+- **Less Memory:** The app and each running task use less memory.
+- **Chat Edges & Window Frame:** Messages fade out softly under the title and above the message box, with a clean floating gap and concentric corners.
+- **Checklists:** The plan Vouy makes for a task now shows as a checklist.
+
+### Fixed
+- **Windows:** Buttons that appear when you point at a message, a project or a task no longer vanish when you try to click them.
+- **Windows and Linux:** The first setup now has window buttons.
+- **Windows:** "Keep computer awake" and the attention sound now work. Notifications with an apostrophe show up, "Show in folder" opens the right place, and background commands with quotes run.
+- **Windows:** Tides can run while Vouy is closed without administrator rights. If an update fails, Vouy opens again. Office previews show accents and other alphabets correctly, and Cursor projects can be imported.
+- **Windows Installer:** It closes a running Vouy before installing, and uninstalling cleans up everything it added.
+
 ## [0.1.38] - 2026-12-22
 
 ### Fixed

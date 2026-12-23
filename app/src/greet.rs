@@ -298,6 +298,9 @@ fn slash_fallback_title(cmd: &str) -> String {
 
 pub fn short_title(prompt: &str) -> String {
     let visible = crate::threads::visible_prompt(prompt);
+    if let Some(command) = crate::commands::title(visible) {
+        return command;
+    }
     let mut in_fence = false;
     let mut first_url_host: Option<String> = None;
     let mut first_file_name: Option<String> = None;

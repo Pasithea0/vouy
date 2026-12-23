@@ -18,6 +18,7 @@ const catalog_update = @import("catalog_update.zig");
 const model_choices = @import("model_choices.zig");
 const acp_types = @import("types.zig");
 const sessions = @import("sessions.zig");
+const subagent_method = @import("subagent_method.zig");
 const tides_method = @import("tides_method.zig");
 const history_pages = @import("history_pages.zig");
 const prompt_handler = @import("prompt.zig");
@@ -117,6 +118,7 @@ const AcpMethod = enum {
     vouy_session_history,
     vouy_tides,
     vouy_session_rename,
+    vouy_subagent,
     unknown,
 
     fn parse(method: []const u8) AcpMethod {
@@ -147,6 +149,7 @@ const AcpMethod = enum {
         if (std.mem.eql(u8, method, "_vouy/session/history")) return .vouy_session_history;
         if (std.mem.eql(u8, method, "_vouy/tides")) return .vouy_tides;
         if (std.mem.eql(u8, method, "_vouy/session/rename")) return .vouy_session_rename;
+        if (std.mem.eql(u8, method, "_vouy/subagent")) return .vouy_subagent;
         return .unknown;
     }
 
@@ -170,6 +173,8 @@ const AcpMethod = enum {
             .vouy_session_history,
             .vouy_tides,
             .vouy_session_rename,
+            // The user talks to a subagent while main's turn runs.
+            .vouy_subagent,
             => false,
             .session_list,
             .session_remove,
@@ -524,6 +529,9 @@ pub const ServerState = struct {
     /// A v2 session's children (D22), borrowed by `subagent_host`.
     subagent_v2_children: ?*subagent_child_state.V2Children = null,
     subagent_host: ?*subagent_tool_host.Runtime = null,
+    /// Whether the client shows its subagents' own chats, from its first
+    /// `_vouy/subagent` request: their turns then go to it as they run.
+    subagent_views: std.atomic.Value(bool) = .init(false),
     /// Open for the whole connection on native hosts; the wasm host keeps
     /// its sessions in the JS host's snapshot store (D63).
     sessions_v2: ?session_adapter.Store = null,
@@ -1287,9 +1295,14 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, childr
     // A child whose profile lists a tool kept behind toolbox keeps toolbox.
     state.subagent_host.?.authority_resolver.toolbox_behind = &state.toolbox_behind;
     state.subagent_host.?.report_sink = .{ .context = state, .post_fn = postAcpReport };
+    state.subagent_host.?.settled_sink = .{ .context = state, .settled_fn = subagentSettled };
     state.subagent_v2_children = children;
     // What a restart left owed reaches the session as its next turns.
     if (owed == .now) resumeOwedReports(state, children);
+}
+
+fn subagentSettled(raw: *anyopaque, child_id: []const u8) void {
+    subagent_method.announceChange(@ptrCast(@alignCast(raw)), child_id, .ended);
 }
 
 /// Posts the reports the log behind `children` still owes. The notice of a
@@ -1336,6 +1349,8 @@ fn postAcpReport(
     defer state.report_mutex.unlock(io_mod.getIo());
     try state.report_calls.append(alloc, call);
     owns_call = false;
+    // An approval it waits on reaches the client as this note does.
+    if (delivery == .message) subagent_method.announceChange(state, delivery.message.child_id, .none);
     state.worker.postMail(alloc, .{
         .prompt = text,
         .images = &.{},
@@ -2308,6 +2323,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .vouy_session_history => history_pages.handleHistory(state, alloc, msg),
         .vouy_tides => tides_method.handle(state, alloc, msg),
         .vouy_session_rename => tides_method.handleRename(state, alloc, msg),
+        .vouy_subagent => subagent_method.handle(state, alloc, msg),
         .initialize,
         .request_cancel,
         .session_cancel,

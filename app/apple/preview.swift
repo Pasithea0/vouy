@@ -562,19 +562,53 @@ public func vouyStatusRemove() {
 
 
 private var vouyNotifyAsked = false
+private let vouyNotifyDelegate = VouyNotifyDelegate()
+
+/// Tells the app which task a clicked notification belongs to.
+private final class VouyNotifyDelegate: NSObject, UNUserNotificationCenterDelegate {
+    var clicked: (@convention(c) (UnsafePointer<CChar>) -> Void)?
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier, let id = response.notification.request.content.userInfo["session"] as? String, !id.isEmpty {
+            id.withCString { clicked?($0) }
+        }
+        done()
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler show: @escaping (UNNotificationPresentationOptions) -> Void) {
+        show([.banner, .sound])
+    }
+}
+
+private func inBundle() -> Bool {
+    Bundle.main.bundleIdentifier != nil && Bundle.main.bundleURL.pathExtension == "app"
+}
+
+@_cdecl("vouy_notify_clicks")
+public func vouy_notify_clicks(_ cb: @escaping @convention(c) (UnsafePointer<CChar>) -> Void) {
+    guard inBundle() else { return }
+    vouyNotifyDelegate.clicked = cb
+    UNUserNotificationCenter.current().delegate = vouyNotifyDelegate
+}
 
 @_cdecl("vouy_notify")
-public func vouy_notify(_ title: UnsafePointer<CChar>, _ body: UnsafePointer<CChar>) -> Int32 {
-    guard Bundle.main.bundleIdentifier != nil, Bundle.main.bundleURL.pathExtension == "app" else { return 0 }
+public func vouy_notify(_ title: UnsafePointer<CChar>, _ body: UnsafePointer<CChar>, _ session: UnsafePointer<CChar>, _ quiet: Int32) -> Int32 {
+    guard inBundle() else { return 0 }
     let t = String(cString: title)
     let b = String(cString: body)
+    let id = String(cString: session)
     let center = UNUserNotificationCenter.current()
     let send = {
         let content = UNMutableNotificationContent()
         content.title = t
         content.body = b
-        content.sound = .default
-        center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+        content.sound = quiet == 0 ? .default : nil
+        if !id.isEmpty {
+            content.userInfo = ["session": id]
+            content.threadIdentifier = id
+        }
+        // One per task: a newer one takes the place of the last.
+        center.add(UNNotificationRequest(identifier: id.isEmpty ? UUID().uuidString : id, content: content, trigger: nil))
     }
     if vouyNotifyAsked {
         send()

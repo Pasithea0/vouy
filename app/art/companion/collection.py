@@ -3,7 +3,7 @@ import numpy as np
 from pathlib import Path
 import struct
 
-D = Path("app/assets/companion")
+D = Path("app/art/companion/frames")
 x, y, z = np.mgrid[-1.7:1.71:0.048, -1.7:1.71:0.048, -1.7:1.71:0.048].astype("f")
 
 

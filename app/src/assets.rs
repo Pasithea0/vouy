@@ -47,6 +47,7 @@ pub fn emoji_fallbacks() -> FontFallbacks {
 }
 
 pub fn load_fonts(cx: &mut App) {
+    #[cfg_attr(any(target_os = "macos", windows), allow(unused_mut))]
     let mut fonts: Vec<Cow<'static, [u8]>> = Assets::iter()
         .filter(|p| p.starts_with("fonts/"))
         .filter_map(|p| Assets::get(&p).map(|f| f.data))

@@ -77,6 +77,66 @@ fn active_icon(name: &str) -> String {
     if crate::assets::Assets::get(&format!("icons/{filled}.svg")).is_some() { filled } else { name.to_string() }
 }
 
+/// A project's own icon: one of ours in its color, or a picture from disk.
+pub(crate) fn project_icon(path: &str, open: bool, size: f32, plain: gpui::Hsla) -> gpui::AnyElement {
+    let (name, color) = crate::config::project_style(path);
+    if let Some(p) = name.as_deref().and_then(|n| n.strip_prefix(crate::config::PROJECT_IMAGE)).map(std::path::PathBuf::from).filter(|p| p.is_file()) {
+        return gpui::img(p).size(px(size + 1.)).flex_none().rounded(px(size * 0.28)).object_fit(gpui::ObjectFit::Cover).into_any_element();
+    }
+    let color = if color == 0 { plain } else { gpui::rgb(color).into() };
+    let name = name.filter(|n| crate::config::PROJECT_ICONS[1..].contains(&n.as_str()) || matches!(n.as_str(), "sliders")).unwrap_or_else(|| if open { "folder-open".into() } else { "folder".into() });
+    icon(&name, size, color).into_any_element()
+}
+
+/// One line from a chat down to its subagents, with a curve into the middle of
+/// each row. It is a single path, so no two parts can come apart.
+fn branch(rows: usize, more: bool, color: gpui::Hsla) -> impl IntoElement {
+    gpui::canvas(|_, _, _| {}, move |b: gpui::Bounds<gpui::Pixels>, _, window, _| {
+        let x = b.left() + px(0.5);
+        let (turn, end) = (px(7.), px(12.));
+        let middle = |i: usize| b.top() + px(SUB_ROW * i as f32 + SUB_ROW / 2.);
+        let last = rows + usize::from(more) - 1;
+        let mut path = gpui::PathBuilder::stroke(px(1.));
+        path.move_to(gpui::point(x, b.top()));
+        path.line_to(gpui::point(x, middle(last) - turn));
+        for i in 0..=last {
+            path.move_to(gpui::point(x, middle(i) - turn));
+            path.curve_to(gpui::point(x + turn, middle(i)), gpui::point(x, middle(i)));
+            path.line_to(gpui::point(x + end, middle(i)));
+        }
+        let Ok(path) = path.build() else { return };
+        // Goes out with the rows at the foot of the list.
+        let foot = window.content_mask().bounds.bottom();
+        let height = f32::from(middle(last) - b.top()).max(1.);
+        let at = |y: gpui::Pixels| f32::from(y - b.top()) / height;
+        if at(foot - px(40.)) >= 1. {
+            window.paint_path(path, color);
+        } else {
+            window.paint_path(path, gpui::linear_gradient(180., gpui::linear_color_stop(color, at(foot - px(40.))), gpui::linear_color_stop(color.opacity(0.), at(foot - px(6.)))));
+        }
+    })
+    .absolute()
+    .left(px(40.))
+    .top_0()
+    .w(px(14.))
+    .h_full()
+}
+
+const SUB_ROW: f32 = 27.;
+/// How many subagents a chat lists before "Show more", and how many that adds.
+const FEW: usize = 3;
+const MORE: usize = 10;
+/// The inside of a project's menu: eight icons across.
+const MENU: f32 = 254.;
+
+struct DragEdge;
+
+impl gpui::Render for DragEdge {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
 impl VouyApp {
     pub(crate) fn nav_row(&self, id: &'static str, ic: &'static str, label: String, key: Option<&'static str>, active: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let t = crate::theme::sidebar_palette(cx);
@@ -108,7 +168,7 @@ impl VouyApp {
                 .threads
                 .iter()
                 .filter(|th| if query.is_empty() {
-                    self.show_archived == self.archived.contains(&th.id)
+                    !self.archived.contains(&th.id)
                 } else {
                     th.title.to_lowercase().contains(&query)
                         || content.is_some_and(|c| c.contains(&th.id))
@@ -119,9 +179,7 @@ impl VouyApp {
                         })
                 })
                 .collect();
-            if !self.show_archived {
-                matches.sort_by_key(|th| !self.pinned_threads.contains(&th.id));
-            }
+            matches.sort_by_key(|th| !self.pinned_threads.contains(&th.id));
             if !query.is_empty() && matches.is_empty() {
                 continue;
             }
@@ -143,13 +201,12 @@ impl VouyApp {
                     .rounded(px(9.))
                     .cursor_pointer()
                     .hover(|s| s.bg(t.hover))
-                    .child({
-                        let (ic, color) = crate::config::project_style(&p.path);
-                        let c = if color == 0 { t.muted } else { gpui::rgb(color).into() };
-                        let name = ic.unwrap_or_else(|| if open { "folder-open".into() } else { "folder".into() });
-                        icon(&name, 18., c)
+                    .child(project_icon(&p.path, open, 18., t.muted))
+                    .tooltip({
+                        let text = format!("{}\n{}", p.name, p.path);
+                        move |_, cx| cx.new(|_| crate::view_profile::Note(text.clone())).into()
                     })
-                    .child(div().flex_1().truncate().text_size(px(13.)).text_color(t.soft).child(p.name.clone()))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(t.soft).child(p.name.clone()))
                     .child({
                         let path3 = p.path.clone();
                         let style_open = self.menu.as_deref() == Some(format!("style:{}", p.path).as_str());
@@ -199,208 +256,7 @@ impl VouyApp {
             }
             let limit = if !query.is_empty() || self.expanded.contains(&p.path) { usize::MAX } else { 5 };
             for th in matches.iter().take(limit) {
-                let sel = !self.settings_open && !self.attention_open && !self.tides.open && !self.crew.open && !self.glide.open && self.active.as_deref() == Some(th.id.as_str());
-                let running = self.sessions.get(&th.id).is_some_and(|s| s.running);
-                let thread = (*th).clone();
-                let title = th.title.clone();
-                let hover_id = th.id.clone();
-                let context_id = th.id.clone();
-                let is_archived = self.archived.contains(&th.id);
-                let is_pinned = !is_archived && self.pinned_threads.contains(&th.id);
-                let ctx_open = self.menu.as_deref() == Some(format!("thread:{}", th.id).as_str());
-                let confirm = self.menu.as_deref() == Some(format!("del:{}", th.id).as_str());
-                let show_actions = confirm || self.hover_thread.as_deref() == Some(th.id.as_str());
-                let has_children = !th.children.is_empty();
-                let subthreads_open = !query.is_empty() || !self.collapsed_subthreads.contains(&th.id);
-                let child_count = th.children.len();
-                list = list.child(FadingRow(
-                    div()
-                        .id(SharedString::from(format!("t-{}", th.id)))
-                        .h(px(30.))
-                        .pl(px(33.))
-                        .pr(px(10.))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .rounded(px(9.))
-                        .cursor_pointer()
-                        .when(sel, |d| d.bg(t.selected))
-                        .when(!sel, |d| d.hover(|s| s.bg(t.hover)))
-                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            if *hovered && this.hover_thread.as_ref() != Some(&hover_id) {
-                                this.hover_thread = Some(hover_id.clone());
-                                cx.notify();
-                            } else if !*hovered && this.hover_thread.as_ref() == Some(&hover_id) {
-                                this.hover_thread = None;
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.menu = Some(format!("thread:{context_id}"));
-                            this.menu_pos = Some(e.position);
-                            cx.notify();
-                        }))
-                        .tooltip(move |_, cx| cx.new(|_| ThreadTitleTooltip(title.clone())).into())
-                        .when(is_pinned, |d| d.child(icon("pin", 11.5, if sel { t.soft } else { t.faint })))
-                        .children(crate::worktrees::at(&th.workspace).map(|w| icon("branch", 12., if w.merged { t.good } else if sel { t.soft } else { t.faint }).flex_none()))
-                        .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(if sel { t.text } else { t.muted }).child(th.title.clone()))
-                        .children(ctx_open.then(|| self.thread_context_menu(&th.id, is_archived, is_pinned, window, cx)))
-                        .when(has_children, |d| {
-                            let toggle_id = th.id.clone();
-                            d.child(
-                                div()
-                                    .id(SharedString::from(format!("ts-{}", th.id)))
-                                    .h(px(20.))
-                                    .px(px(4.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .font_family("Geist")
-                                    .text_size(px(11.5))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(t.faint)
-                                    .hover(|s| s.bg(t.hover).text_color(t.text))
-                                    .child(if subthreads_open { format!("⌄ {child_count}") } else { format!("› {child_count}") })
-                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if !this.collapsed_subthreads.remove(&toggle_id) {
-                                            this.collapsed_subthreads.insert(toggle_id.clone());
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                        })
-                        .when(show_actions, |d| d
-                            .when(!is_archived, |d| d.child({
-                                let id = th.id.clone();
-                                div()
-                                    .id(SharedString::from(format!("tf-{}", th.id)))
-                                    .h(px(20.))
-                                    .px(px(4.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.hover))
-                                    .child(icon("fork", 14.5, t.faint))
-                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.fork_thread(id.clone(), cx);
-                                    }))
-                            }))
-                            .child({
-                                let id = th.id.clone();
-                                div()
-                                    .id(SharedString::from(format!("ta-{}", th.id)))
-                                    .h(px(20.))
-                                    .px(px(4.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.hover))
-                                    .child(icon("archive", 14.5, t.faint))
-                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_archive(id.clone(), cx);
-                                    }))
-                            })
-                            .child({
-                                let id = th.id.clone();
-                                div()
-                                    .id(SharedString::from(format!("td-{}", th.id)))
-                                    .h(px(22.))
-                                    .px(px(if confirm { 7. } else { 5. }))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .when(confirm, |d| d.bg(t.danger.opacity(0.14)).hover(|s| s.bg(t.danger.opacity(0.22))))
-                                    .when(!confirm, |d| d.hover(|s| s.bg(t.danger.opacity(0.12))))
-                                    .when(!confirm, |d| d.child(icon("trash", 14.5, t.soft)))
-                                    .when(confirm, |d| d.child(div().text_size(px(11.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.danger).child(tr("Delete?"))))
-                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        let key = format!("del:{id}");
-                                        if this.menu.as_deref() == Some(key.as_str()) {
-                                            this.delete_thread(id.clone(), cx);
-                                        } else {
-                                            this.menu = Some(key);
-                                            cx.notify();
-                                        }
-                                    }))
-                            })
-                        )
-                        .child(if running {
-                            spinner(SharedString::from(format!("sp-{}", th.id)), 13., t.muted).into_any_element()
-                        } else if self.unseen.contains(&th.id) {
-                            div().size(px(7.)).mr(px(4.)).rounded_full().bg(t.text).into_any_element()
-                        } else {
-                            div().text_size(px(11.5)).text_color(t.faint).child(threads::ago(th.updated)).into_any_element()
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| this.open(&thread, cx))),
-                ));
-                if has_children && subthreads_open {
-                    for ch in &th.children {
-                        let child_sel = !self.settings_open
-                            && !self.attention_open
-                            && !self.tides.open
-                            && !self.crew.open
-                            && !self.glide.open
-                            && self.active.as_deref() == Some(ch.id.as_str());
-                        let child_running = self.sessions.get(&ch.id).is_some_and(|s| s.running);
-                        let child_thread = ch.clone();
-                        let child_label = match ch.agent_name.as_deref().filter(|n| !n.is_empty()) {
-                            Some(agent) if !ch.title.is_empty() && !ch.title.eq_ignore_ascii_case(agent) => {
-                                format!("{agent} · {}", ch.title)
-                            }
-                            Some(agent) => agent.to_string(),
-                            None => ch.title.clone(),
-                        };
-                        let child_tip = child_label.clone();
-                        list = list.child(FadingRow(
-                            div()
-                                .id(SharedString::from(format!("st-{}", ch.id)))
-                                .h(px(26.))
-                                .pl(px(36.))
-                                .pr(px(10.))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .rounded(px(8.))
-                                .cursor_pointer()
-                                .when(child_sel, |d| d.bg(t.selected))
-                                .when(!child_sel, |d| d.hover(|s| s.bg(t.hover)))
-                                .tooltip(move |_, cx| cx.new(|_| ThreadTitleTooltip(child_tip.clone())).into())
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(11.5))
-                                        .text_color(if child_sel { t.soft } else { t.faint })
-                                        .child("↳"),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(12.))
-                                        .text_color(if child_sel { t.text } else { t.muted })
-                                        .child(child_label),
-                                )
-                                .when(child_running, |d| {
-                                    d.child(spinner(SharedString::from(format!("sp-{}", ch.id)), 11.5, t.muted))
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| this.open(&child_thread, cx))),
-                        ));
-                    }
-                }
+                list = self.thread_rows(list, th, !query.is_empty(), window, cx);
             }
             if matches.len() > limit {
                 let path = p.path.clone();
@@ -421,34 +277,207 @@ impl VouyApp {
                             cx.notify();
                         })),
                 ));
+            } else if query.is_empty() && matches.len() > 5 {
+                let path = p.path.clone();
+                list = list.child(FadingRow(
+                    div().id(SharedString::from(format!("less-{}", p.path))).h(px(28.)).pl(px(33.)).flex().items_center().cursor_pointer().text_size(px(12.5)).text_color(t.faint).hover(|s| s.text_color(t.soft)).child(tr("Show less")).on_click(cx.listener(move |this, _, _, cx| {
+                        this.expanded.remove(&path);
+                        cx.notify();
+                    })),
+                ));
             }
         }
-        if query.is_empty() && (!self.archived.is_empty() || self.show_archived) {
-            let n = self.archived.len();
-            let showing = self.show_archived;
-            list = list.child(FadingRow(
+        list
+    }
+
+    /// A chat and, below it, its subagents.
+    fn thread_rows(&self, mut list: gpui::Div, th: &threads::Thread, searching: bool, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let t = crate::theme::sidebar_palette(cx);
+        if self.side.renaming_chat.as_deref() == Some(th.id.as_str()) {
+            return list.child(FadingRow(
                 div()
-                    .id("show-archived")
-                    .mt(px(10.))
-                    .h(px(28.))
-                    .px(px(10.))
+                    .id("chat-rename")
+                    .h(px(32.))
+                    .ml(px(24.))
+                    .px(px(9.))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
                     .rounded(px(9.))
+                    .bg(t.field)
+                    .text_size(px(13.))
+                    .child(div().flex_1().min_w_0().child(self.side.chat_input.clone()))
+                    .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                        if ev.keystroke.key == "escape" {
+                            cx.stop_propagation();
+                            this.stop_chat_rename(cx);
+                        }
+                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.finish_chat_rename(cx))),
+            ));
+        }
+        let page = self.settings_open || self.attention_open || self.tides.open || self.crew.open || self.glide.open;
+        let sel = !page && self.active.as_deref() == Some(th.id.as_str()) && !self.sub.is_open();
+        let running = self.sessions.get(&th.id).is_some_and(|s| s.running);
+        let is_pinned = self.pinned_threads.contains(&th.id);
+        let group = SharedString::from(format!("tg-{}", th.id));
+        let menu_open = self.menu.as_deref() == Some(format!("thread:{}", th.id).as_str());
+        let n = th.children.len();
+        let subs_open = searching || !self.collapsed_subthreads.contains(&th.id);
+        let (thread, title) = (th.clone(), th.title.clone());
+        let (context_id, more_id, archive_id) = (th.id.clone(), th.id.clone(), th.id.clone());
+        let small = |b: gpui::Stateful<gpui::Div>| b.size(px(22.)).rounded(px(7.));
+        list = list.child(FadingRow(
+            div()
+                .id(SharedString::from(format!("t-{}", th.id)))
+                .group(group.clone())
+                .h(px(30.))
+                .pl(px(33.))
+                .pr(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(9.))
+                .cursor_pointer()
+                .when(sel, |d| d.bg(t.selected))
+                .when(!sel, |d| d.hover(|s| s.bg(t.hover)))
+                .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.menu = Some(format!("thread:{context_id}"));
+                    this.menu_pos = Some(e.position);
+                    cx.notify();
+                }))
+                .tooltip(move |_, cx| cx.new(|_| ThreadTitleTooltip(title.clone())).into())
+                .when(is_pinned, |d| d.child(icon("pin", 11.5, if sel { t.soft } else { t.faint })))
+                .children(crate::worktrees::at(&th.workspace).map(|w| icon("branch", 12., if w.merged { t.good } else if sel { t.soft } else { t.faint }).flex_none()))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(if sel { t.text } else { t.muted }).child(th.title.clone()))
+                .when(n > 0, |d| {
+                    let id = th.id.clone();
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("ts-{}", th.id)))
+                            .h(px(20.))
+                            .px(px(3.))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(3.))
+                            .rounded(px(6.))
+                            .hover(|s| s.bg(t.hover).text_color(t.text))
+                            .text_size(px(11.5))
+                            .text_color(t.faint)
+                            .child(n.to_string())
+                            .child(icon(if subs_open { "chevron-down" } else { "chevron-right" }, 10., t.faint))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if !this.collapsed_subthreads.remove(&id) {
+                                    this.collapsed_subthreads.insert(id.clone());
+                                }
+                                cx.notify();
+                            })),
+                    )
+                })
+                // The time and the buttons share one place, so nothing moves on hover.
+                .child(
+                    div()
+                        .relative()
+                        .w(px(46.))
+                        .h(px(22.))
+                        .flex_none()
+                        .child(
+                            div()
+                                .size_full()
+                                .pr(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .group_hover(group.clone(), |s| s.invisible())
+                                .child(if running {
+                                    spinner(SharedString::from(format!("sp-{}", th.id)), 13., t.muted).into_any_element()
+                                } else if self.unseen.contains(&th.id) {
+                                    div().size(px(7.)).rounded_full().bg(t.text).into_any_element()
+                                } else {
+                                    div().text_size(px(11.5)).text_color(t.faint).child(threads::ago(th.updated)).into_any_element()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .flex()
+                                .gap(px(2.))
+                                .invisible()
+                                .group_hover(group, |s| s.visible())
+                                .child(small(icon_button(SharedString::from(format!("ta-{}", th.id)), "archive", 14.5, cx, cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_archive(archive_id.clone(), cx);
+                                }))))
+                                .child(small(icon_button(SharedString::from(format!("tm-{}", th.id)), "more", 14.5, cx, cx.listener(move |this, e: &gpui::ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.menu = Some(format!("thread:{more_id}"));
+                                    this.menu_pos = Some(e.position());
+                                    cx.notify();
+                                })))),
+                        ),
+                )
+                .children(menu_open.then(|| self.thread_context_menu(&th.id, false, is_pinned, window, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.open(&thread, cx))),
+        ));
+        if n == 0 || !subs_open {
+            return list;
+        }
+        let names = threads::child_names(&th.children);
+        let few = self.side.subs.get(&th.id).copied().unwrap_or(FEW);
+        // The open one is always in sight.
+        let shown = th.children.iter().position(|c| self.sub.shows(&c.id)).map_or(few, |i| few.max(i + 1)).min(n);
+        let mut rows = div().relative().flex().flex_col().child(branch(shown, n > FEW, t.text.opacity(0.2)));
+        for (ch, name) in th.children.iter().zip(names).take(shown) {
+            let on = !page && (self.active.as_deref() == Some(ch.id.as_str()) || self.sub.shows(&ch.id));
+            let works = self.sub.works(&ch.id) || self.sessions.get(&ch.id).is_some_and(|s| s.running);
+            let (parent, child) = (th.clone(), ch.clone());
+            let full = if ch.title.is_empty() { name.clone() } else { format!("{name}\n{}", ch.title.chars().take(400).collect::<String>()) };
+            rows = rows.child(FadingRow(
+                div()
+                    .id(SharedString::from(format!("st-{}", ch.id)))
+                    .h(px(SUB_ROW))
+                    .ml(px(50.))
+                    .pl(px(7.))
+                    .pr(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(8.))
                     .cursor_pointer()
-                    .text_size(px(12.5))
+                    .when(on, |d| d.bg(t.selected))
+                    .when(!on, |d| d.hover(|s| s.bg(t.hover)))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(if on { t.text } else { t.muted }).child(name))
+                    .when(works, |d| d.child(spinner(SharedString::from(format!("sp-{}", ch.id)), 11.5, t.muted)))
+                    .tooltip(move |_, cx| cx.new(|_| crate::view_profile::Note(full.clone())).into())
+                    .on_click(cx.listener(move |this, _, _, cx| this.sub_open_listed(&parent, &child, cx))),
+            ));
+        }
+        if n > FEW {
+            let id = th.id.clone();
+            let left = n - shown;
+            rows = rows.child(FadingRow(
+                div()
+                    .id(SharedString::from(format!("sm-{}", th.id)))
+                    .h(px(SUB_ROW))
+                    .pl(px(57.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(12.))
                     .text_color(t.faint)
-                    .hover(|s| s.bg(t.hover).text_color(t.soft))
-                    .child(icon("archive", 14.5, t.faint))
-                    .child(if showing { tr("Back to tasks") } else { crate::tf!("Archived ({n})", n = n) })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_archived = !this.show_archived;
+                    .hover(|s| s.text_color(t.text))
+                    .child(if left > 0 { crate::tf!("Show {n} more", n = left.min(MORE)) } else { tr("Show less") })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.side.subs.insert(id.clone(), if left > 0 { shown + MORE } else { FEW });
                         cx.notify();
                     })),
             ));
         }
-        list
+        list.child(rows)
     }
 
     fn render_settings_nav(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -552,7 +581,7 @@ impl VouyApp {
 
     pub fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = crate::theme::sidebar_palette(cx);
-        let body = if self.settings_open {
+        let body = if self.settings_open && !self.on_archive() {
             div().flex_1().child(self.render_settings_nav(cx)).into_any_element()
         } else if self.crew.open {
             div().flex_1().min_h_0().flex().flex_col().child(self.render_crew_sidebar(cx)).into_any_element()
@@ -568,47 +597,7 @@ impl VouyApp {
                         .flex_col()
                         .gap(px(2.))
                         .px(px(8.))
-                        .child(self.nav_row("new", "compose", tr("New task"), None, false, cx).on_click(cx.listener(|this, _, _, cx| this.new_thread(cx))))
-                        .child(if self.searching {
-                            div()
-                                .h(px(34.))
-                                .my(px(2.))
-                                .px(px(12.))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .rounded_full()
-                                .bg(t.field)
-                                .child(icon("search", 14., t.faint))
-                                .child(div().flex_1().min_w_0().text_size(px(13.)).child(self.search.clone()))
-                                .child(icon_button("search-close", "close", 13., cx, cx.listener(|this, _, _, cx| {
-                                    this.searching = false;
-                                    this.search.update(cx, |s, cx| s.clear(cx));
-                                    cx.notify();
-                                })).size(px(20.)).rounded_full())
-                                .into_any_element()
-                        } else {
-                            self.nav_row("search", "search", tr("Search"), None, false, cx)
-                                .on_click(cx.listener(|this, _, window, cx| this.start_search(window, cx)))
-                                .into_any_element()
-                        })
-                        .child(self.nav_row("attention", "list", tr("My Attention"), None, self.attention_open, cx).on_click(cx.listener(|this, _, _, cx| this.show_attention(cx))))
-                        .child(self.nav_row("tides", "tides", tr("Tides"), None, self.tides.open, cx).on_click(cx.listener(|this, _, _, cx| {
-                            this.attention_open = false;
-                            this.show_tides(cx);
-                        })))
-                        .when(crate::config::crew_beta_enabled(), |d| {
-                            d.child(self.nav_row("crew", "crew", tr("Crew"), None, self.crew.open, cx).on_click(cx.listener(|this, _, _, cx| {
-                                this.attention_open = false;
-                                this.open_crew(cx);
-                            })).children((!self.crew.open).then(|| self.crew.unread()).filter(|n| *n > 0).map(|n| {
-                                div().min_w(px(18.)).h(px(18.)).px(px(5.)).flex().items_center().justify_center().rounded_full().bg(t.accent).text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.on_accent).child(n.to_string())
-                            })))
-                        })
-                        .child(self.nav_row("ext", "puzzle", tr("Extensions"), None, false, cx).on_click(cx.listener(|this, _, _, cx| {
-                            this.attention_open = false;
-                            this.show_extensions(crate::view_extensions::Tab::Connectors, cx);
-                        }))),
+                        .children(self.nav_list(cx)),
                 )
                 .child(
                     div()
@@ -663,7 +652,11 @@ impl VouyApp {
                                                 cx.notify();
                                             }))
                                             .child(row("ap-open", "folder", tr("Open folder")).on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))))
-                                            .child(row("ap-new", "folder-add", tr("New project")).on_click(cx.listener(|this, _, _, cx| this.create_project(cx)))),
+                                            .child(row("ap-new", "folder-add", tr("New project")).on_click(cx.listener(|this, _, _, cx| this.create_project(cx))))
+                                            .child(row("ap-archive", "archive", tr("Archive")).on_click(cx.listener(|this, _, _, cx| {
+                                                this.menu = None;
+                                                this.show_archive(cx);
+                                            }))),
                                         -4.,
                                     )))
                                     .priority(1)
@@ -688,45 +681,13 @@ impl VouyApp {
                                 this.show_settings(crate::view_settings::Section::About, cx);
                             })))
                         })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(div().flex_1().min_w_0().child(self.nav_row("settings", "settings", tr("Settings"), None, false, cx).on_click(cx.listener(|this, _, _, cx| {
-                                    this.attention_open = false;
-                                    this.show_settings(this.prefs.section, cx);
-                                }))))
-                                .when(crate::config::glide_beta_enabled(), |d| {
-                                    d.child(
-                                        div()
-                                            .id("glide-btn")
-                                            .size(px(34.))
-                                            .rounded_full()
-                                            .flex()
-                                            .flex_none()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .when(!(self.glide.open || self.glide.hud_open), |d| d.hover(|s| s.bg(t.hover)))
-                                            .child(if self.glide.open || self.glide.hud_open {
-                                                icon("glide-filled", 18., t.text)
-                                            } else {
-                                                icon("glide", 18., t.soft)
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.attention_open = false;
-                                                this.open_glide(cx);
-                                            })),
-                                    )
-                                }),
-                        ),
+                        .child(self.render_profile_row(cx)),
                 )
                 .into_any_element()
         };
-        let _ = window;
         div()
-            .w(px(260.))
+            .relative()
+            .w(px(self.side.width))
             .h_full()
             .flex_none()
             .flex()
@@ -744,15 +705,111 @@ impl VouyApp {
                     .child(div().flex_1().h_full().map(crate::ui::titlebar_space))
                     .child(self.nav_arrows(cx))
                     .when(self.crew.open, |d| {
-                        d.child(icon_button("crew-home", "home", 18.5, cx, cx.listener(|this, _, _, cx| {
+                        d.child(crate::ui::title_button("crew-home", "home", 18.5, cx, cx.listener(|this, _, _, cx| {
                             this.crew.open = false;
                             this.crew.inspector_open = false;
                             cx.notify();
                         })))
                     })
-                    .child(icon_button("collapse", "sidebar", 20., cx, cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))),
+                    .child(crate::ui::title_button("collapse", "sidebar", 20., cx, cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))),
             )
             .child(body)
+            .child(
+                div()
+                    .id("side-edge")
+                    .absolute()
+                    .top(px(52.))
+                    .bottom_0()
+                    .right_0()
+                    .w(px(5.))
+                    .cursor_col_resize()
+                    .on_drag(DragEdge, |_, _, _, cx| cx.new(|_| DragEdge))
+                    .on_drag_move::<DragEdge>(cx.listener(|this, e: &gpui::DragMoveEvent<DragEdge>, _, cx| this.set_sidebar_width(e.event.position.x.into(), cx)))
+                    .on_click(cx.listener(|this, e: &gpui::ClickEvent, _, cx| {
+                        if e.click_count() == 2 {
+                            this.set_sidebar_width(crate::view_profile::WIDTHS.1, cx);
+                        }
+                    })),
+            )
+    }
+
+    fn search_field(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = crate::theme::sidebar_palette(cx);
+        let close = |this: &mut Self, cx: &mut Context<Self>| {
+            this.searching = false;
+            this.search.update(cx, |s, cx| s.clear(cx));
+            this.pending_composer_focus = true;
+            cx.notify();
+        };
+        div()
+            .h(px(34.))
+            .my(px(2.))
+            .pl(px(12.))
+            .pr(px(7.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded_full()
+            .bg(t.field)
+            .child(icon("search", 14., t.faint))
+            .child(div().flex_1().min_w_0().text_size(px(13.)).child(self.search.clone()))
+            .child(icon_button("search-close", "close", 13., cx, cx.listener(move |this, _, _, cx| close(this, cx))).size(px(20.)).rounded_full())
+            .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    close(this, cx);
+                }
+            }))
+            .into_any_element()
+    }
+
+    /// The entries people chose to see, then "More" with the rest.
+    fn nav_list(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        use crate::view_profile::Nav;
+        let t = crate::theme::sidebar_palette(cx);
+        let badge = |n: usize| div().min_w(px(18.)).h(px(18.)).px(px(5.)).flex().items_center().justify_center().rounded_full().bg(t.accent).text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.on_accent).child(n.to_string());
+        let unread = if self.crew.open || !Nav::Crew.available() { 0 } else { self.crew.unread() };
+        let shown = |n: Nav| self.side.nav.iter().any(|(o, on)| *o == n && *on);
+        let mut out = vec![];
+        if self.searching && !shown(Nav::Search) {
+            out.push(self.search_field(cx));
+        }
+        for (nav, _) in self.side.nav.iter().filter(|(n, on)| *on && n.available()) {
+            let nav = *nav;
+            if nav == Nav::Search && self.searching {
+                out.push(self.search_field(cx));
+                continue;
+            }
+            let (ic, label) = nav.look();
+            let on = match nav {
+                Nav::Attention => self.attention_open,
+                Nav::Tides => self.tides.open,
+                Nav::Crew => self.crew.open,
+                Nav::Glide => self.glide.open || self.glide.hud_open,
+                Nav::Archive => self.on_archive(),
+                _ => false,
+            };
+            out.push(self.nav_row(nav.key(), ic, tr(label), None, on, cx).when(nav == Nav::Crew && unread > 0, |d| d.child(badge(unread))).on_click(cx.listener(move |this, _, window, cx| this.go_nav(nav, window, cx))).into_any_element());
+        }
+        let open = matches!(self.menu.as_deref(), Some("nav-more" | "nav-edit"));
+        out.push(
+            div()
+                .relative()
+                .child(self.nav_row("nav-more", "more", tr("More"), None, open, cx).when(!shown(Nav::Crew) && unread > 0, |d| d.child(badge(unread))).on_mouse_down(
+                    gpui::MouseButton::Left,
+                    // The menu closes on the press, so the click must not open it again.
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if !open {
+                            this.menu = None;
+                            this.open_side_menu("nav-more", window, cx);
+                        }
+                    }),
+                ))
+                .children(self.render_more_menu(cx).map(|m| div().absolute().top(px(34.)).left_0().child(m)))
+                .into_any_element(),
+        );
+        out
     }
 
     fn nav_arrows(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -761,8 +818,8 @@ impl VouyApp {
             .flex()
             .items_center()
             .mr(px(2.))
-            .child(icon_button("nav-back", "arrow-left", 20., cx, cx.listener(|this, _, _, cx| this.go_back(cx))).when(!back, |d| d.opacity(0.35)))
-            .child(icon_button("nav-fwd", "arrow-right", 20., cx, cx.listener(|this, _, _, cx| this.go_forward(cx))).when(!fwd, |d| d.opacity(0.35)))
+            .child(crate::ui::title_button("nav-back", "arrow-left", 20., cx, cx.listener(|this, _, _, cx| this.go_back(cx))).when(!back, |d| d.opacity(0.35)))
+            .child(crate::ui::title_button("nav-fwd", "arrow-right", 20., cx, cx.listener(|this, _, _, cx| this.go_forward(cx))).when(!fwd, |d| d.opacity(0.35)))
     }
 
     fn clamp_context_pos(pos: gpui::Point<gpui::Pixels>, menu_w: f32, menu_h: f32, window: &Window) -> gpui::Point<gpui::Pixels> {
@@ -778,7 +835,7 @@ impl VouyApp {
 
     fn thread_context_menu(&self, id: &str, is_archived: bool, is_pinned: bool, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = *Theme::get(cx);
-        let (id_pin, id_fork, id_arch, id_del) = (id.to_string(), id.to_string(), id.to_string(), id.to_string());
+        let (id_pin, id_fork, id_arch, id_del, id_name) = (id.to_string(), id.to_string(), id.to_string(), id.to_string(), id.to_string());
         let row = |item_id: &'static str, ic: &'static str, label: String, color: gpui::Hsla| {
             div()
                 .id(item_id)
@@ -797,7 +854,7 @@ impl VouyApp {
                 .child(label)
         };
         let menu_w = 188.0_f32;
-        let menu_h = if is_archived { 80.0_f32 } else { 144.0_f32 };
+        let menu_h = if is_archived { 80.0_f32 } else { 174.0_f32 };
         let pos = self.menu_pos.unwrap_or_else(|| gpui::point(px(16.), px(16.)));
         let clamped = Self::clamp_context_pos(pos, menu_w, menu_h, window);
         let panel = div()
@@ -826,6 +883,10 @@ impl VouyApp {
                         this.toggle_pin_thread(id_pin.clone(), cx);
                     })),
                 )
+                .child(row("tm-rename", "edit", tr("Rename"), t.soft).on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.start_chat_rename(id_name.clone(), window, cx);
+                })))
                 .child(row("tm-fork", "fork", tr("Fork"), t.soft).on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.menu = None;
@@ -845,9 +906,9 @@ impl VouyApp {
                     this.toggle_archive(id_arch.clone(), cx);
                 })),
             )
-            .child(row("tm-delete", "trash", tr("Delete"), t.danger).on_click(cx.listener(move |this, _, _, cx| {
+            .child(row("tm-delete", "trash", tr("Delete"), t.danger).on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
-                this.delete_thread(id_del.clone(), cx);
+                this.ask(crate::view_profile::Dialog::DeleteChats(vec![id_del.clone()]), window, cx);
             })));
         gpui::deferred(
             gpui::anchored()
@@ -859,12 +920,34 @@ impl VouyApp {
         .into_any_element()
     }
 
+    fn pick_project_image(&mut self, path: String, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.menu_pos = None;
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(tr("Choose").into()) });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Some(from) = paths.first().cloned() else { return };
+            let made = cx.background_executor().spawn(async move { crate::view_profile::square_picture(&from, "project-icons") }).await;
+            let _ = this.update(cx, |app, cx| {
+                let saved = made.and_then(|p| crate::config::set_project_style(&path, Some(&format!("{}{}", crate::config::PROJECT_IMAGE, p.display())), None));
+                if let Err(e) = saved {
+                    app.engine_error = Some(e);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn project_style_menu(&self, path: &str, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = *Theme::get(cx);
         let archive_ids: Vec<_> = self.projects.iter().filter(|p| p.path == path).flat_map(|p| &p.threads)
             .filter(|t| !self.archived.contains(&t.id) && !self.sessions.get(&t.id).is_some_and(|s|s.running)).map(|t|t.id.clone()).collect();
         let (current, color) = crate::config::project_style(path);
-        let mut icons = div().flex().flex_wrap().gap(px(2.)).w(px(196.));
+        let custom = current.as_deref().is_some_and(|c| c.starts_with(crate::config::PROJECT_IMAGE));
+        let tint: gpui::Hsla = if color == 0 { t.text } else { gpui::rgb(color).into() };
+        let mut icons = div().flex().flex_wrap().gap(px(2.)).w(px(MENU));
         for (i, name) in crate::config::PROJECT_ICONS.iter().enumerate() {
             let p = path.to_string();
             let on = current.as_deref() == Some(*name) || (current.is_none() && i == 0);
@@ -879,14 +962,14 @@ impl VouyApp {
                     .cursor_pointer()
                     .when(on, |d| d.bg(t.selected))
                     .hover(|s| s.bg(t.hover))
-                    .child(icon(name, 18., if on { t.text } else { t.muted }))
+                    .child(icon(name, 18., if on { tint } else { t.muted }))
                     .on_click(cx.listener(move |_, _, _, cx| {
                         let _ = crate::config::set_project_style(&p, Some(name), None);
                         cx.notify();
                     })),
             );
         }
-        let mut colors = div().flex().gap(px(6.)).pt(px(6.));
+        let mut colors = div().flex().justify_between().py(px(8.)).px(px(2.));
         for (i, c) in crate::config::PROJECT_COLORS.iter().enumerate() {
             let p = path.to_string();
             let fill: gpui::Hsla = if *c == 0 { t.muted } else { gpui::rgb(*c).into() };
@@ -894,11 +977,12 @@ impl VouyApp {
             colors = colors.child(
                 div()
                     .id(("pc", i))
-                    .size(px(18.))
-                    .p(px(3.))
+                    .size(px(24.))
+                    .p(px(4.))
                     .rounded_full()
                     .cursor_pointer()
-                    .when(on, |d| d.bg(t.selected))
+                    .when(on, |d| d.bg(t.line_strong))
+                    .hover(|s| s.bg(t.hover))
                     .child(div().size_full().rounded_full().bg(fill))
                     .on_click(cx.listener(move |_, _, _, cx| {
                         let _ = crate::config::set_project_style(&p, None, Some(*c));
@@ -923,7 +1007,7 @@ impl VouyApp {
                     .when(self.renaming.as_deref() == Some(path), |d| {
                         d.child(
                             div()
-                                .w(px(196.))
+                                .w(px(MENU))
                                 .pb(px(8.))
                                 .flex()
                                 .flex_col()
@@ -935,7 +1019,7 @@ impl VouyApp {
                     .child(icons)
                     .child(colors)
                     .child({
-                        let (p1, p2, p3) = (path.to_string(), path.to_string(), path.to_string());
+                        let (p1, p2, p3, p4) = (path.to_string(), path.to_string(), path.to_string(), path.to_string());
                         let pinned = crate::db::project_pinned(path);
                         let row = |id: &'static str, ic: &'static str, label: String, color: gpui::Hsla| {
                             div()
@@ -956,9 +1040,12 @@ impl VouyApp {
                                 .child(label)
                         };
                         div()
-                            .pt(px(8.))
                             .flex()
                             .flex_col()
+                            .child(row("pm-image", "image", tr(if custom { "Change picture..." } else { "Use a picture..." }), t.soft).on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.pick_project_image(p4.clone(), cx);
+                            })))
                             .child(row("pm-rename", "edit", tr("Rename"), t.soft).on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 let name = crate::threads::display_name(&p3);
@@ -975,13 +1062,7 @@ impl VouyApp {
                                 cx.stop_propagation();
                                 this.menu = None;
                                 this.menu_pos = None;
-                                let mut archived = this.archived.clone();
-                                archived.extend(archive_ids.iter().cloned());
-                                match crate::db::set_pref("archived_threads", serde_json::json!(archived)) {
-                                    Ok(()) => this.archived=archived,
-                                    Err(e) => this.engine_error=Some(e),
-                                }
-                                cx.notify();
+                                this.archive_chats(archive_ids.clone(), true, cx);
                             }))))
                             .child(row("pm-hide", "trash", tr("Remove from sidebar"), t.danger).on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -989,7 +1070,7 @@ impl VouyApp {
                             })))
                     });
         let anchor = if let Some(pos) = self.menu_pos {
-            let clamped = Self::clamp_context_pos(pos, 216., 280., window);
+            let clamped = Self::clamp_context_pos(pos, MENU + 16., 420., window);
             gpui::anchored().position(clamped).snap_to_window_with_margin(px(8.))
         } else {
             gpui::anchored().snap_to_window_with_margin(px(8.))
@@ -1017,10 +1098,10 @@ impl VouyApp {
         let total_files = edit_count.max(self.git_changes.len());
         let has_preview = self.session().and_then(|s| s.detect_preview_url()).is_some();
         let rounded = crate::theme::rounded_canvas();
-        let top_h = if cfg!(any(target_os = "macos", windows)) { 52. } else if rounded { 38. } else { 50. };
+        let gap = crate::theme::panel_gap();
+        let top_h = if gap > 0. { 52. - 2. * gap } else if cfg!(any(target_os = "macos", windows)) { 52. } else if rounded { 38. } else { 50. };
         let in_special_view = self.settings_open || self.attention_open || self.tides.open || self.crew.open || self.glide.open;
         let show_thread = !in_special_view && !self.is_empty_thread();
-        let task_running = show_thread && self.session().is_some_and(|s| s.running);
         div()
             .h(px(top_h))
             .flex_none()
@@ -1030,54 +1111,23 @@ impl VouyApp {
             .px(px(12.))
             .map(crate::ui::window_drag)
             .when(!self.sidebar, |d| {
-                let left_pad = if cfg!(target_os = "macos") { if rounded { 88. } else { 94. } } else { 12. };
+                let left_pad = if cfg!(target_os = "macos") { if rounded { 88. - gap } else { 94. - gap } } else { 12. };
                 d.pl(px(left_pad))
                     .gap(px(4.))
                     .when(cfg!(windows), |d| d.child(crate::ui::mark(28., t.text)))
-                    .child(icon_button("expand", "sidebar", 18., cx, cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))))
-                    .child(icon_button("new2", "compose", 18., cx, cx.listener(|this, _, _, cx| this.new_thread(cx))))
+                    .child(crate::ui::title_button("expand", "sidebar", 18., cx, cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))))
+                    .child(crate::ui::title_button("new2", "compose", 18., cx, cx.listener(|this, _, _, cx| this.new_thread(cx))))
                     .child(self.nav_arrows(cx))
             })
             .when(show_thread, |d| {
-                let title = self.title();
-                d.child(
-                    div().flex_1().min_w_0().overflow_hidden().pr(px(8.)).child(crate::ui::appear(
-                        SharedString::from(format!("hdr-{title}")),
-                        div()
-                            .pl(px(8.))
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .when(task_running, |r| r.child(crate::ui::spinner("hdr-run-spin", 13., t.accent)))
-                            .child({
-                                let cwd = self.cwd.clone();
-                                div()
-                                    .id("hdr-project")
-                                    .when(cfg!(windows), |d| d.occlude())
-                                    .flex_none()
-                                    .px(px(6.))
-                                    .py(px(3.))
-                                    .rounded(px(7.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.hover).text_color(t.text))
-                                    .text_size(px(14.))
-                                    .text_color(t.muted)
-                                    .child(self.project_name())
-                                    .on_click(cx.listener(move |this, _, _, cx| this.new_thread_in(cwd.clone(), cx)))
-                            })
-                            .child(div().flex_none().text_size(px(14.)).text_color(t.faint).child("/"))
-                            .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).map(crate::ui::titlebar_space).child(title)),
-                        4.,
-                    )),
-                )
+                d.child(self.render_crumbs(cx))
             })
-            .when(!show_thread, |d| d.child(div().flex_1().h_full().map(crate::ui::titlebar_space)))
+            .when(!show_thread && !self.crew.open, |d| d.child(div().flex_1().h_full().map(crate::ui::titlebar_space)))
+            .when(self.crew.open, |d| d.child(self.crew_topbar(cx)))
             .when(show_thread, |d| d.children(self.worktree_chip(cx)))
-            .when(show_thread, |d| {
+            .when(show_thread && !self.sub.is_open(), |d| {
                 let id = self.active.clone().unwrap_or_default();
-                d.child(icon_button("tb-fork", "fork", 16.5, cx, cx.listener(move |this, _, _, cx| this.fork_thread(id.clone(), cx))))
+                d.children(self.archived_chip(cx)).child(crate::ui::title_button("tb-fork", "fork", 16.5, cx, cx.listener(move |this, _, _, cx| this.fork_thread(id.clone(), cx))))
                     .children(self.extras_menu(cx))
             })
             .when(!in_special_view && has_preview, |d| {
@@ -1142,7 +1192,7 @@ impl VouyApp {
                 )
             })
             .when(!self.settings_open, |d| {
-                d.child(icon_button("tb-panel", "panel", 19., cx, cx.listener(|this, _, _, cx| this.toggle_right_panel(cx))))
+                d.child(crate::ui::title_button("tb-panel", "panel", 19., cx, cx.listener(|this, _, _, cx| this.toggle_right_panel(cx))))
             })
             .when(!cfg!(target_os = "macos") && !self.right_panel, |d| d.pr(px(if cfg!(target_os = "windows") { 136. } else { 100. })))
     }

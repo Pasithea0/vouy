@@ -380,6 +380,7 @@ fn write_last_event(id: &str, name: &str, ok: bool, ts: u64) {
     }
 }
 
+#[cfg(test)]
 fn parse_recent_event(raw: &str) -> Option<(String, String, bool, u64)> {
     let v: Value = serde_json::from_str(raw).ok()?;
     let id = v["id"].as_str().map(str::trim).filter(|s| !s.is_empty())?.to_string();
@@ -387,11 +388,6 @@ fn parse_recent_event(raw: &str) -> Option<(String, String, bool, u64)> {
     let ok = v["ok"].as_bool()?;
     let ts = v["ts"].as_u64()?;
     Some((id, name, ok, ts))
-}
-
-pub fn recent_event() -> Option<(String, String, bool, u64)> {
-    let raw = std::fs::read_to_string(last_event_path()).ok()?;
-    parse_recent_event(&raw)
 }
 
 fn tide_to_json(t: &Tide) -> Value {
@@ -542,17 +538,7 @@ fn execute(t: &Tide) {
     let _ = cli(&["finish", &t.id, "--session", &session, "--status", status]);
     write_last_event(&t.id, &t.name, ok, ts);
     if notifications_enabled() {
-        let title = if ok {
-            format!("Tide completed: {}", t.name)
-        } else {
-            format!("Tide failed: {}", t.name)
-        };
-        let body = if ok {
-            tr("Scheduled automation finished.")
-        } else {
-            tr("Scheduled automation encountered an error.")
-        };
-        crate::config::notify(&title, &body);
+        crate::notices::tide_ran(&t.name, ok, &session);
     }
 }
 
@@ -574,7 +560,7 @@ fn parent() -> u32 {
     0
 }
 
-fn serve(with_app: bool) -> i32 {
+fn serve(with_app: bool, background: bool) -> i32 {
     // After a quick restart the previous runner can hold the lock for a moment.
     let tries = if with_app { 12 } else { 1 };
     let Some(_lock) = (0..tries).find_map(|n| {
@@ -607,7 +593,13 @@ fn serve(with_app: bool) -> i32 {
             crate::imessage_bridge::poll_once();
         }
         ticks = ticks.wrapping_add(1);
-        std::thread::sleep(Duration::from_secs(if bridge_on { 5 } else { 20 }));
+        for _ in 0..if bridge_on { 5 } else { 20 } {
+            // Turned off. Nothing else stops a runner that Windows started at sign-in.
+            if background && !marker_path().exists() {
+                return 0;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
 }
 
@@ -616,7 +608,7 @@ pub fn run_if_requested(args: &[String]) -> Option<i32> {
         return None;
     }
     match args.get(2).map(String::as_str) {
-        Some("serve") => Some(serve(args.iter().any(|a| a == "--with-app"))),
+        Some("serve") => Some(serve(args.iter().any(|a| a == "--with-app"), args.iter().any(|a| a == "--background"))),
         Some("run") => {
             let id = args.get(3)?;
             let Some(t) = list().into_iter().find(|t| &t.id == id) else {
@@ -666,6 +658,8 @@ fn plist_path() -> PathBuf {
 fn unit_path() -> PathBuf {
     home().join(".config/systemd/user").join(format!("{LABEL}.service"))
 }
+
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 fn marker_path() -> PathBuf {
     home().join(".vouy/tides-background")
@@ -754,15 +748,27 @@ pub fn set_background(on: bool) -> Result<(), String> {
         let task = "Vouy Tides";
         if on {
             let run = format!("\"{}\" tides serve", engine::binary().to_string_lossy());
-            if !quiet("schtasks", &["/Create", "/F", "/SC", "ONLOGON", "/RL", "LIMITED", "/TN", task, "/TR", &run]) {
-                return Err("Could not add the background runner to Task Scheduler".into());
-            }
-            quiet("schtasks", &["/Run", "/TN", task]);
             std::fs::write(marker_path(), "1").map_err(|e| e.to_string())?;
+            // The two share a lock, and the background one gives up when it is taken.
+            stop_runner();
+            if quiet("schtasks", &["/Create", "/F", "/SC", "ONLOGON", "/RL", "LIMITED", "/TN", task, "/TR", &run]) {
+                quiet("schtasks", &["/Run", "/TN", task]);
+            } else {
+                // Only an administrator may add a sign-in task. Anyone may add a
+                // program to their own sign-in list.
+                let run = format!("{run} --background");
+                if !quiet("reg", &["add", RUN_KEY, "/v", task, "/t", "REG_SZ", "/d", &run, "/f"]) {
+                    let _ = remove_file(&marker_path());
+                    return Err("Could not add the background runner to Task Scheduler".into());
+                }
+                let _ = engine::silent_cmd(engine::binary()).args(["tides", "serve", "--background"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+            }
         } else {
+            quiet("reg", &["delete", RUN_KEY, "/v", task, "/f"]);
             quiet("schtasks", &["/End", "/TN", task]);
             quiet("schtasks", &["/Delete", "/F", "/TN", task]);
             remove_file(&marker_path())?;
+            ensure_runner();
         }
     }
     Ok(())

@@ -1,32 +1,18 @@
-use gpui::{AnyElement, Context, Entity, IntoElement, ParentElement, PathPromptOptions, SharedString, Styled, Subscription, div, prelude::*, px};
+use gpui::{AnyElement, Anchor, Context, Entity, FontWeight, Hsla, IntoElement, ParentElement, PathPromptOptions, SharedString, Styled, Subscription, anchored, deferred, div, prelude::*, px};
 
 use crate::app::VouyApp;
 use crate::i18n::tr;
 use crate::theme::Theme;
 use crate::tides::{self, Tide};
 use crate::ui::text_input::{InputEvent, TextInput};
-use crate::ui::{appear, button, field, toggle};
+use crate::ui::{appear, button, field, icon, icon_button, menu_item, menu_title, toggle};
 
 const UNITS: [(&str, &str); 3] = [("m", "minutes"), ("h", "hours"), ("d", "days")];
 
-// (label, cli_schedule, daily_flag, form_when, form_unit_idx)
-const INTERVALS: [(&str, &str, bool, &str, usize); 5] = [
-    ("hour", "1h", false, "1", 1),
-    ("day", "08:00", true, "08:00", 2),
-    ("week", "7d", false, "7", 2),
-    ("month", "30d", false, "30", 2),
-    ("weekdays", "09:00", true, "09:00", 2),
-];
+/// What the sentence in the message box offers, as `tides::describe` reads it.
+const TIMES: [&str; 8] = ["1h", "3h", "daily 08:00", "daily 12:00", "daily 18:00", "2d", "7d", "30d"];
 
-// (label, prompt)
-const WORK_PRESETS: [(&str, &str); 5] = [
-    ("Summarize repo changes", "Summarize recent git commits, pull requests, and file changes in this workspace"),
-    ("Check build & tests", "Run the project build and test suite and report any failures or regressions"),
-    ("Daily inbox & tasks brief", "Summarize pending tasks, open issues, and key updates into a crisp brief"),
-    ("Monitor site uptime", "Check site health, endpoints, and error logs and flag any regressions"),
-    ("Custom prompt...", ""),
-];
-
+/// Name, prompt, whether it runs daily, and the time or the hours between runs.
 const STARTERS: [(&str, &str, bool, &str); 5] = [
     ("Morning email brief", "Summarize my email every morning and flag anything urgent", true, "08:00"),
     ("Daily repo changelog", "Summarize commits and changes in this project over the last 24 hours", true, "09:00"),
@@ -39,66 +25,139 @@ const ACCESS: [&str; 3] = ["read", "edit", "full"];
 
 pub struct Tides {
     pub open: bool,
-    pub tab: usize,
     pub list: Vec<Tide>,
-    pub form: bool,
-    pub what: Entity<TextInput>,
-    pub amount: Entity<TextInput>,
-    pub time: Entity<TextInput>,
-    pub daily: bool,
-    pub unit: usize,
-    pub access: usize,
-    pub folder: String,
-    pub error: Option<String>,
-    pub confirm: Option<String>,
-    pub busy: bool,
-    pub composer_interval: usize,
-    pub composer_work: Option<usize>,
-    pub composer_menu: Option<&'static str>,
-    pub dismissed_event_ts: u64,
+    form: bool,
+    name: Entity<TextInput>,
+    what: Entity<TextInput>,
+    amount: Entity<TextInput>,
+    time: Entity<TextInput>,
+    daily: bool,
+    unit: usize,
+    access: usize,
+    folder: String,
+    error: Option<String>,
+    confirm: Option<String>,
+    busy: bool,
+    /// The row whose details and past runs are shown.
+    unfolded: Option<String>,
+    /// What the sentence in the message box is set to.
+    when: usize,
+    may: usize,
 }
 
 impl Tides {
     pub fn new(cx: &mut Context<VouyApp>) -> (Self, Vec<Subscription>) {
-        let what = cx.new(|cx| TextInput::new("Summarize my email and flag anything urgent", cx).translated());
+        let name = cx.new(|cx| TextInput::new("Name (optional)", cx).translated());
+        let what = cx.new(|cx| TextInput::new("Summarize my email and flag anything urgent", cx).translated().multiline());
         let amount = cx.new(|cx| TextInput::new("1", cx));
         let time = cx.new(|cx| TextInput::new("08:00", cx));
-        let subs = [&what, &amount, &time].iter().map(|e| cx.subscribe(*e, |_, _, _: &InputEvent, cx| cx.notify())).collect();
-        (
-            Self {
-                open: false,
-                tab: 0,
-                list: vec![],
-                form: false,
-                what,
-                amount,
-                time,
-                daily: true,
-                unit: 1,
-                access: 0,
-                folder: String::new(),
-                error: None,
-                confirm: None,
-                busy: false,
-                composer_interval: 1,
-                composer_work: None,
-                composer_menu: None,
-                dismissed_event_ts: 0,
-            },
-            subs,
-        )
+        let subs = [&name, &what, &amount, &time]
+            .iter()
+            .map(|e| {
+                cx.subscribe(*e, |app: &mut VouyApp, _, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Submit(_)) && app.tides.form && !app.tides.busy {
+                        app.submit_tide(cx);
+                    }
+                    cx.notify();
+                })
+            })
+            .collect();
+        let state = Self {
+            open: false,
+            list: vec![],
+            form: false,
+            name,
+            what,
+            amount,
+            time,
+            daily: true,
+            unit: 1,
+            access: 0,
+            folder: String::new(),
+            error: None,
+            confirm: None,
+            busy: false,
+            unfolded: None,
+            when: 2,
+            may: 0,
+        };
+        (state, subs)
     }
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+/// The picture and color for a kind of work, picked from its words.
+fn kind_of(tide: &str) -> (&'static str, u32) {
+    let low = tide.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
+    if has(&["mail", "inbox", "message"]) {
+        ("chat", 0x3B82F6)
+    } else if has(&["bug", "test", "build", "fail"]) {
+        ("check-circle", 0x22A06B)
+    } else if has(&["package", "depend", "secur", "advisor"]) {
+        ("shield", 0xE8772E)
+    } else if has(&["issue", "pull request", "triage"]) {
+        ("fork", 0x8B5CF6)
+    } else if has(&["commit", "repo", "change"]) {
+        ("branch", 0x0EA5A4)
+    } else if has(&["site", "web", "uptime", "news"]) {
+        ("globe", 0x0EA5E9)
+    } else {
+        ("clock", 0x6D7CFF)
+    }
 }
 
-fn link(id: impl Into<gpui::ElementId>, label: String, color: gpui::Hsla, hover: gpui::Hsla) -> gpui::Stateful<gpui::Div> {
-    div().id(id).flex_none().px(px(6.)).py(px(3.)).rounded(px(7.)).cursor_pointer().text_size(px(12.5)).text_color(color).hover(move |s| s.text_color(hover)).child(label)
+/// A small tile in one color, with its icon in the same color.
+pub(crate) fn tile(name: &str, color: u32, size: f32) -> gpui::Div {
+    let ink: Hsla = gpui::rgb(color).into();
+    div().size(px(size)).flex_none().flex().items_center().justify_center().rounded(px(size * 0.32)).bg(ink.opacity(0.15)).child(icon(name, size * 0.5, ink))
+}
+
+/// A form over the page. A click beside it closes it.
+pub(crate) fn sheet(id: &'static str, title: String, body: impl IntoElement, foot: impl IntoElement, close: impl Fn(&mut VouyApp, &mut Context<VouyApp>) + Clone + 'static, cx: &mut Context<VouyApp>) -> AnyElement {
+    let t = *Theme::get(cx);
+    let (beside, cross) = (close.clone(), close);
+    let card = div()
+        .id(id)
+        .w_full()
+        .max_w(px(480.))
+        .max_h_full()
+        .flex()
+        .flex_col()
+        .rounded(px(24.))
+        .bg(t.composer)
+        .occlude()
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .flex_none()
+                .pl(px(22.))
+                .pr(px(14.))
+                .pt(px(16.))
+                .pb(px(6.))
+                .flex()
+                .items_center()
+                .child(div().flex_1().min_w_0().truncate().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
+                .child(icon_button("sheet-close", "close", 14., cx, cx.listener(move |this, _, _, cx| cross(this, cx)))),
+        )
+        .child(div().id("sheet-body").flex_1().min_h_0().overflow_y_scroll().px(px(22.)).pb(px(8.)).child(body))
+        .child(div().flex_none().px(px(22.)).pt(px(8.)).pb(px(18.)).child(foot));
+    div()
+        .id("sheet-back")
+        .absolute()
+        .inset_0()
+        .p(px(20.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(t.canvas.opacity(0.72))
+        .occlude()
+        .on_click(cx.listener(move |this, _, _, cx| beside(this, cx)))
+        .child(appear(id, card, 8.))
+        .into_any_element()
+}
+
+fn folder_name(path: &str) -> String {
+    std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string())
 }
 
 impl VouyApp {
@@ -106,6 +165,8 @@ impl VouyApp {
         self.new_thread(cx);
         self.tides.open = true;
         self.tides.confirm = None;
+        self.tides.form = false;
+        self.tides.error = None;
         if !self.sidebar {
             self.toggle_sidebar(cx);
         }
@@ -145,6 +206,8 @@ impl VouyApp {
                     Ok(()) => {
                         app.tides.error = None;
                         app.tides.form = false;
+                        app.tides.name.update(cx, |i, cx| i.clear(cx));
+                        app.tides.what.update(cx, |i, cx| i.clear(cx));
                     }
                     Err(e) => app.tides.error = Some(e),
                 }
@@ -155,18 +218,26 @@ impl VouyApp {
         .detach();
     }
 
-    fn open_tide_form(&mut self, what: &str, daily: bool, when: &str, cx: &mut Context<Self>) {
+    fn open_tide_form(&mut self, name: &str, what: &str, daily: bool, when: &str, cx: &mut Context<Self>) {
         self.tides.form = true;
         self.tides.error = None;
         self.tides.daily = daily;
+        self.tides.access = 0;
         self.tides.folder = self.cwd.clone();
-        self.tides.what.update(cx, |i, cx| i.set_text(what, cx));
+        self.tides.name.update(cx, |i, cx| i.set_text(name.to_string(), cx));
+        self.tides.what.update(cx, |i, cx| i.set_text(what.to_string(), cx));
         if daily {
-            self.tides.time.update(cx, |i, cx| i.set_text(when, cx));
+            self.tides.time.update(cx, |i, cx| i.set_text(when.to_string(), cx));
         } else {
-            self.tides.amount.update(cx, |i, cx| i.set_text(when, cx));
+            self.tides.amount.update(cx, |i, cx| i.set_text(when.to_string(), cx));
             self.tides.unit = 1;
         }
+        cx.notify();
+    }
+
+    fn close_tide_form(&mut self, cx: &mut Context<Self>) {
+        self.tides.form = false;
+        self.tides.error = None;
         cx.notify();
     }
 
@@ -215,7 +286,8 @@ impl VouyApp {
             }
             format!("{n}{}", UNITS[self.tides.unit].0)
         };
-        let name: String = what.chars().take(50).collect();
+        let named = self.tides.name.read(cx).text().trim().to_string();
+        let name: String = if named.is_empty() { what.lines().next().unwrap_or("").chars().take(50).collect() } else { named.chars().take(80).collect() };
         let folder = if self.tides.folder.is_empty() { self.cwd.clone() } else { self.tides.folder.clone() };
         let model = self.config("model").map(|c| c.current.clone());
         let access = self.tides.access;
@@ -229,7 +301,6 @@ impl VouyApp {
             }
             Ok(())
         });
-        self.tides.what.update(cx, |i, cx| i.clear(cx));
         cx.notify();
     }
 
@@ -240,737 +311,533 @@ impl VouyApp {
         }
     }
 
+    /// The new Tide form.
     fn render_tide_form(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let s = &self.tides;
-        let label = |text: &str| div().pt(px(4.)).text_size(px(12.)).text_color(t.faint).child(tr(text));
-        let choice = |id: &'static str, text: String, on: bool| link(id, text, if on { t.text } else { t.muted }, t.text).when(on, |d| d.bg(t.selected));
-        let mut when = div().flex().items_center().gap(px(4.));
+        let label = |text: &str| div().pt(px(12.)).pb(px(6.)).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child(tr(text));
+        let choice = |id: &'static str, text: String, on: bool| {
+            div()
+                .id(id)
+                .h(px(28.))
+                .px(px(11.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .rounded_full()
+                .cursor_pointer()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if on { t.text } else { t.muted })
+                .when(on, |d| d.bg(t.selected))
+                .when(!on, |d| d.hover(|s| s.bg(t.hover).text_color(t.text)))
+                .child(text)
+        };
+        let mut when = div().flex().flex_wrap().items_center().gap(px(4.));
         when = when
-            .child(choice("tide-every", tr("Every"), !s.daily).on_click(cx.listener(|this, _, _, cx| {
-                this.tides.daily = false;
-                cx.notify();
-            })))
             .child(choice("tide-daily", tr("Daily at"), s.daily).on_click(cx.listener(|this, _, _, cx| {
                 this.tides.daily = true;
                 cx.notify();
             })))
-            .child(div().w(px(8.)));
+            .child(choice("tide-every", tr("Every"), !s.daily).on_click(cx.listener(|this, _, _, cx| {
+                this.tides.daily = false;
+                cx.notify();
+            })))
+            .child(div().w(px(6.)));
         if s.daily {
-            when = when.child(div().w(px(96.)).child(field(&s.time, cx)));
+            when = when.child(div().w(px(84.)).child(field(&s.time, cx).bg(t.hover)));
         } else {
-            when = when.child(div().w(px(72.)).child(field(&s.amount, cx)));
+            when = when.child(div().w(px(64.)).child(field(&s.amount, cx).bg(t.hover)));
             for (i, (_, word)) in UNITS.iter().enumerate() {
-                let on = s.unit == i;
-                when = when.child(choice(["tide-u-m", "tide-u-h", "tide-u-d"][i], tr(word), on).on_click(cx.listener(move |this, _, _, cx| {
+                when = when.child(choice(["tide-u-m", "tide-u-h", "tide-u-d"][i], tr(word), s.unit == i).on_click(cx.listener(move |this, _, _, cx| {
                     this.tides.unit = i;
                     cx.notify();
                 })));
             }
         }
-        let mut access_row = div().flex().items_center().gap(px(4.));
-        for (i, level) in ACCESS.iter().enumerate() {
-            access_row = access_row.child(choice(["tide-a-read", "tide-a-edit", "tide-a-full"][i], tides::access_label(level), s.access == i).on_click(cx.listener(move |this, _, _, cx| {
+        let access = div().flex().flex_wrap().items_center().gap(px(4.)).children(ACCESS.iter().enumerate().map(|(i, level)| {
+            choice(["tide-a-read", "tide-a-edit", "tide-a-full"][i], tides::access_label(level), s.access == i).on_click(cx.listener(move |this, _, _, cx| {
                 this.tides.access = i;
                 cx.notify();
-            })));
-        }
-        if s.access == 2 {
-            access_row = access_row.child(div().pl(px(6.)).text_size(px(12.)).text_color(t.faint).child(tr("Runs commands without asking")));
-        }
-        let folder_name = std::path::Path::new(&s.folder).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| s.folder.clone());
-        let busy = s.busy;
-        div()
+            }))
+        }));
+        let folder = div()
+            .id("tide-folder")
+            .h(px(36.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(14.))
+            .bg(t.hover)
+            .cursor_pointer()
+            .hover(|s| s.bg(t.selected))
+            .child(icon("folder", 15., t.muted))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(t.text).child(folder_name(&s.folder)))
+            .child(icon("chevron-right", 11., t.faint))
+            .on_click(cx.listener(|this, _, _, cx| this.pick_tide_folder(cx)));
+        let body = div()
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .p(px(16.))
-            .mb(px(8.))
-            .rounded(px(14.))
-            .bg(t.composer)
             .child(label("What should it do?"))
-            .child(field(&s.what, cx))
+            .child(div().id("tide-what").min_h(px(76.)).max_h(px(150.)).overflow_y_scroll().px(px(14.)).py(px(10.)).rounded(px(14.)).bg(t.hover).text_size(px(13.5)).line_height(px(20.)).child(s.what.clone()))
+            .child(div().pt(px(8.)).child(field(&s.name, cx).bg(t.hover)))
+            .child(label("When"))
+            .child(when)
             .child(label("Folder"))
+            .child(folder)
+            .child(label("Allowed to"))
+            .child(access)
+            .when(s.access == 2, |d| d.child(div().pt(px(6.)).text_size(px(12.)).text_color(t.muted).child(tr("Runs commands without asking"))))
+            .children(s.error.clone().map(|e| div().pt(px(10.)).text_size(px(12.5)).text_color(t.danger).child(e)));
+        let busy = s.busy;
+        let foot = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.))
+            .child(button("tide-cancel", tr("Cancel"), false, cx).on_click(cx.listener(|this, _, _, cx| this.close_tide_form(cx))))
+            .child(button("tide-create", tr("Create Tide"), true, cx).when(busy, |d| d.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| {
+                if !this.tides.busy {
+                    this.submit_tide(cx);
+                }
+            })));
+        sheet("tide-sheet", tr("New Tide"), body, foot, |this, cx| this.close_tide_form(cx), cx)
+    }
+
+    /// A choice in the sentence, with its menu above it.
+    fn sentence_pick(&self, id: &'static str, picture: &str, label: String, rows: Vec<(String, bool)>, pick: impl Fn(&mut Self, usize, &mut Context<Self>) + Clone + 'static, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let open = self.menu.as_deref() == Some(id);
+        let menu = open.then(|| {
+            let rows: Vec<_> = rows
+                .into_iter()
+                .enumerate()
+                .map(|(i, (label, on))| {
+                    let pick = pick.clone();
+                    menu_item((id, i), label, on, cx).on_click(cx.listener(move |this, _, _, cx| {
+                        this.menu = None;
+                        this.pending_composer_focus = true;
+                        pick(this, i, cx);
+                        cx.notify();
+                    }))
+                })
+                .collect();
+            let list = div().min_w(px(180.)).p(px(5.)).rounded(px(16.)).bg(t.menu).occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }));
+            deferred(anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(div().pb(px(6.)).child(appear(id, list.children(rows), 4.)))).priority(1)
+        });
+        div()
+            .flex_none()
+            .children(menu)
             .child(
                 div()
+                    .id(id)
+                    .h(px(26.))
+                    .px(px(9.))
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(div().min_w_0().truncate().text_size(px(13.)).text_color(t.soft).child(folder_name))
-                    .child(link("tide-folder", tr("Change"), t.muted, t.text).on_click(cx.listener(|this, _, _, cx| this.pick_tide_folder(cx)))),
-            )
-            .child(label("When"))
-            .child(when)
-            .child(label("Allowed to"))
-            .child(access_row)
-            .children(s.error.clone().map(|e| div().text_size(px(12.5)).text_color(t.danger).child(e)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .pt(px(6.))
-                    .child(button("tide-create", tr("Create Tide"), true, cx).when(busy, |d| d.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| {
-                        if !this.tides.busy {
-                            this.submit_tide(cx);
-                        }
-                    })))
-                    .child(button("tide-cancel", tr("Cancel"), false, cx).on_click(cx.listener(|this, _, _, cx| {
-                        this.tides.form = false;
-                        this.tides.error = None;
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(if open { t.selected } else { t.hover })
+                    .hover(|s| s.bg(t.selected))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text)
+                    .child(icon(picture, 13., t.muted))
+                    .child(div().max_w(px(180.)).truncate().child(label))
+                    .child(icon("chevron-down", 10., t.faint))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.menu = (!open).then(|| id.to_string());
                         cx.notify();
-                    }))),
+                    })),
             )
             .into_any_element()
     }
 
-    fn create_quick_tide(&mut self, name: String, prompt: String, schedule: String, cx: &mut Context<Self>) {
-        let folder = if self.tides.folder.is_empty() { self.cwd.clone() } else { self.tides.folder.clone() };
+    /// When a new Tide runs, where, and what it may do. The message box shows
+    /// this above its text, and the text says what the Tide does.
+    pub(crate) fn render_tide_sentence(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let s = &self.tides;
+        let when = TIMES[s.when.min(TIMES.len() - 1)];
+        let times = TIMES.iter().enumerate().map(|(i, w)| (tides::describe(w), i == s.when)).collect();
+        let levels = ACCESS.iter().enumerate().map(|(i, a)| (tides::access_label(a), i == s.may)).collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(13.))
+                    .text_color(t.muted)
+                    .child(tile("tides", 0x3B82F6, 26.))
+                    .child(self.sentence_pick("tide-s-when", "clock", tides::describe(when), times, |this, i, _| this.tides.when = i, cx))
+                    .child(tr("in"))
+                    .child(div().max_w(px(160.)).truncate().font_weight(FontWeight::MEDIUM).text_color(t.text).child(folder_name(&self.cwd)))
+                    .child(self.sentence_pick("tide-s-may", "shield", tides::access_label(ACCESS[s.may]), levels, |this, i, _| this.tides.may = i, cx)),
+            )
+            .children(s.error.clone().map(|e| div().text_size(px(12.5)).text_color(t.danger).child(e)))
+            .into_any_element()
+    }
+
+    /// Makes a Tide from the text beside the sentence, then shows it in the list.
+    pub(crate) fn tide_sentence_submit(&mut self, text: String, cx: &mut Context<Self>) {
+        let what = sentence_work(&text).to_string();
+        if what.is_empty() {
+            self.tides.error = Some(tr("Say what the Tide should do"));
+            return cx.notify();
+        }
+        if self.tides.busy {
+            return;
+        }
+        let when = TIMES[self.tides.when.min(TIMES.len() - 1)];
+        let schedule = when.strip_prefix("daily ").unwrap_or(when);
+        let name: String = what.lines().next().unwrap_or("").chars().take(50).collect();
+        let (folder, access) = (self.cwd.clone(), ACCESS[self.tides.may]);
         let model = self.config("model").map(|c| c.current.clone());
-        let access = self.tides.access;
+        self.show_tides(cx);
         self.tides.busy = true;
-        self.tides.error = None;
-        self.tides.composer_menu = None;
-        self.tides.composer_work = None;
+        self.tides.may = 0;
         self.tide_task(cx, move || {
-            tides::create(&name, &prompt, &folder, model.as_deref(), ACCESS[access], &schedule)?;
+            tides::create(&name, &what, &folder, model.as_deref(), access, schedule)?;
             tides::ensure_runner();
             Ok(())
         });
         cx.notify();
     }
 
-    fn render_inline_composer(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Past runs of a Tide. Each one is a task that carries the Tide's name.
+    fn tide_runs(&self, tide: &Tide) -> Vec<(String, u64)> {
+        let mut runs: Vec<(String, u64)> = self
+            .projects
+            .iter()
+            .flat_map(|p| &p.threads)
+            .filter(|th| tide.last_session.as_deref() == Some(th.id.as_str()) || (th.title == tide.name && th.workspace == tide.workspace))
+            .map(|th| (th.id.clone(), th.updated))
+            .collect();
+        runs.sort_by_key(|r| std::cmp::Reverse(r.1));
+        runs.truncate(20);
+        runs
+    }
+
+    fn render_tide_details(&self, tide: &Tide, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
-        let s = &self.tides;
-        let interval_idx = s.composer_interval.min(INTERVALS.len() - 1);
-        let (interval_label, interval_sched, interval_daily, interval_when, interval_unit) = INTERVALS[interval_idx];
-        let interval_open = s.composer_menu == Some("interval");
-        let work_open = s.composer_menu == Some("work");
-        let selected_work = s.composer_work.filter(|&i| i < WORK_PRESETS.len() - 1);
-        let work_label = selected_work
-            .map(|i| tr(WORK_PRESETS[i].0))
-            .unwrap_or_else(|| tr("select specific work"));
-        let busy = s.busy;
-
-        let pill = |id: &'static str, active: bool| {
-            div()
-                .id(id)
-                .h(px(28.))
-                .px(px(10.))
-                .rounded(px(8.))
-                .bg(if active { t.selected } else { t.field })
-                .hover(|st| st.bg(t.selected))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .text_size(px(13.))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(t.text)
+        let id = tide.id.clone();
+        let sure = self.tides.confirm.as_deref() == Some(id.as_str());
+        let key = |what: &str| SharedString::from(format!("tide-{what}-{id}"));
+        let next = match tide.access.as_str() {
+            "read" => "edit",
+            "edit" => "full",
+            _ => "read",
         };
-
-        let mut card = div()
-            .mb(px(18.))
-            .p(px(16.))
-            .rounded(px(14.))
-            .bg(t.composer)
+        let (run_id, acc_id, del_id) = (id.clone(), id.clone(), id.clone());
+        let failed = tide.last_status.as_deref() == Some("failed");
+        let last = tide.last_session.clone();
+        let runs = self.tide_runs(tide);
+        let rows: Vec<AnyElement> = runs
+            .into_iter()
+            .enumerate()
+            .map(|(i, (session, at))| {
+                let newest = last.as_deref() == Some(session.as_str());
+                let (picture, ink) = if newest && failed { ("alert", t.danger) } else if newest && tide.running() { ("loading", t.muted) } else { ("check-circle", t.muted) };
+                let text = if newest && failed { tr("Failed") } else if newest && tide.running() { tr("Running now") } else { tr("Finished") };
+                div()
+                    .id(SharedString::from(format!("tide-ran-{i}")))
+                    .h(px(32.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.hover))
+                    .text_size(px(13.))
+                    .child(icon(picture, 14., ink))
+                    .child(div().flex_1().text_color(t.soft).child(text))
+                    .child(div().text_size(px(12.)).text_color(t.muted).child(crate::threads::ago(at)))
+                    .child(icon("chevron-right", 11., t.faint))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_last_run(&session, cx)))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .pl(px(62.))
+            .pr(px(14.))
+            .pb(px(14.))
             .flex()
             .flex_col()
             .gap(px(10.))
+            .child(div().text_size(px(13.)).line_height(px(20.)).text_color(t.soft).child(tide.prompt.clone()))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.))
-                    .text_size(px(13.5))
-                    .line_height(px(28.))
-                    .text_color(t.soft)
-                    .child(tr("I want to create a"))
-                    .child(
-                        div()
-                            .h(px(28.))
-                            .px(px(9.))
-                            .rounded(px(8.))
-                            .bg(t.hover)
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .text_size(px(12.5))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(t.text)
-                            .child(crate::ui::icon("laptop", 12., t.muted))
-                            .child(tr("local")),
-                    )
-                    .child(tr("automation that runs every"))
-                    .child(
-                        pill("tide-inline-interval", interval_open)
-                            .child(crate::ui::icon("clock", 12., t.accent))
-                            .child(tr(interval_label))
-                            .child(crate::ui::icon("chevron-down", 10., t.muted))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tides.composer_menu = if this.tides.composer_menu == Some("interval") {
-                                    None
-                                } else {
-                                    Some("interval")
-                                };
-                                cx.notify();
-                            })),
-                    )
-                    .child(tr("to"))
-                    .child(
-                        pill("tide-inline-work", work_open || selected_work.is_some())
-                            .child(crate::ui::icon("tool", 12., t.accent))
-                            .child(work_label)
-                            .child(crate::ui::icon("chevron-down", 10., t.muted))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tides.composer_menu = if this.tides.composer_menu == Some("work") {
-                                    None
-                                } else {
-                                    Some("work")
-                                };
-                                cx.notify();
-                            })),
-                    ),
-            );
-
-        if interval_open {
-            card = card.child(
-                div()
-                    .pt(px(4.))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.))
-                    .children(INTERVALS.iter().enumerate().map(|(i, (lbl, _, _, _, _))| {
-                        let on = i == interval_idx;
-                        div()
-                            .id(("tide-int-opt", i))
-                            .h(px(28.))
-                            .px(px(11.))
-                            .rounded(px(8.))
-                            .bg(if on { t.selected } else { t.hover })
-                            .hover(|st| st.bg(t.selected))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .text_size(px(12.5))
-                            .font_weight(if on { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
-                            .text_color(if on { t.text } else { t.soft })
-                            .child(tr(lbl))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.tides.composer_interval = i;
-                                this.tides.composer_menu = None;
-                                cx.notify();
-                            }))
-                    })),
-            );
-        } else if work_open {
-            card = card.child(
-                div()
-                    .pt(px(4.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .children(WORK_PRESETS.iter().enumerate().map(|(i, (title, prompt))| {
-                        let is_custom = prompt.is_empty();
-                        let on = s.composer_work == Some(i);
-                        div()
-                            .id(("tide-work-opt", i))
-                            .px(px(10.))
-                            .py(px(7.))
-                            .rounded(px(8.))
-                            .bg(if on { t.selected } else { gpui::transparent_black() })
-                            .hover(|st| st.bg(t.hover))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.))
-                                    .min_w_0()
-                                    .child(div().text_size(px(12.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(tr(title)))
-                                    .when(!is_custom, |d| d.child(div().truncate().text_size(px(11.5)).text_color(t.muted).child(tr(prompt)))),
-                            )
-                            .child(crate::ui::icon(if is_custom { "edit" } else { "plus" }, 12., t.muted))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.tides.composer_menu = None;
-                                if is_custom {
-                                    this.tides.composer_work = None;
-                                    this.tides.tab = 0;
-                                    this.open_tide_form("", interval_daily, interval_when, cx);
-                                    if !interval_daily {
-                                        this.tides.unit = interval_unit;
-                                    }
-                                    cx.notify();
-                                } else {
-                                    this.tides.composer_work = Some(i);
-                                    cx.notify();
-                                }
-                            }))
-                    })),
-            );
-        }
-
-        if let Some(w_idx) = selected_work {
-            let (preset_title, preset_prompt) = WORK_PRESETS[w_idx];
-            card = card.child(
-                div()
-                    .pt(px(4.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(t.muted)
-                            .child(tr(preset_prompt)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(button("tide-inline-customize", tr("Customize"), false, cx).h(px(28.)).px(px(10.)).text_size(px(12.)).on_click(cx.listener(move |this, _, _, cx| {
-                                this.tides.tab = 0;
-                                this.tides.composer_work = None;
-                                this.open_tide_form(&tr(preset_prompt), interval_daily, interval_when, cx);
-                                if !interval_daily {
-                                    this.tides.unit = interval_unit;
-                                }
-                                cx.notify();
-                            })))
-                            .child(button("tide-inline-create", tr("Create"), true, cx).h(px(28.)).px(px(12.)).text_size(px(12.)).when(busy, |d| d.opacity(0.5)).on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.tides.busy {
-                                    this.create_quick_tide(tr(preset_title), tr(preset_prompt), interval_sched.to_string(), cx);
-                                }
-                            }))),
-                    ),
-            );
-        }
-
-        card.into_any_element()
-    }
-
-    fn render_recent_event_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (_id, name, ok, ts) = tides::recent_event()?;
-        if ts == 0 || ts == self.tides.dismissed_event_ts {
-            return None;
-        }
-        // Only show events from the last 10 minutes
-        if now_ms().saturating_sub(ts) > 600_000 {
-            return None;
-        }
-        let t = *Theme::get(cx);
-        let dot = if ok { t.accent } else { t.danger };
-        let title = if ok {
-            format!("Tide completed: {name}")
-        } else {
-            format!("Tide failed: {name}")
-        };
-        Some(
-            div()
-                .mb(px(14.))
-                .px(px(14.))
-                .py(px(10.))
-                .rounded(px(12.))
-                .bg(t.composer)
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(div().size(px(7.)).flex_none().rounded_full().bg(dot))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.5))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(t.text)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .id("tide-event-dismiss")
-                        .size(px(24.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(t.hover))
-                        .child(crate::ui::icon("close", 11., t.muted))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.tides.dismissed_event_ts = ts;
+                    .when(!tide.running(), |d| {
+                        d.child(button(key("run"), tr("Run now"), false, cx).on_click(cx.listener(move |this, _, _, cx| {
+                            let id = run_id.clone();
+                            if let Some(x) = this.tides.list.iter_mut().find(|x| x.id == id) {
+                                x.last_status = Some("running".into());
+                            }
+                            this.tide_task(cx, move || tides::run_now(&id));
                             cx.notify();
-                        })),
-                )
-                .into_any_element(),
-        )
+                        })))
+                    })
+                    .child(button(key("access"), tides::access_label(&tide.access), false, cx).on_click(cx.listener(move |this, _, _, cx| {
+                        let id = acc_id.clone();
+                        this.tide_task(cx, move || tides::set_access(&id, next));
+                    })))
+                    .child(button(key("delete"), tr(if sure { "Delete for good?" } else { "Delete" }), false, cx).text_color(t.danger).on_click(cx.listener(move |this, _, _, cx| {
+                        let id = del_id.clone();
+                        if this.tides.confirm.take().as_deref() == Some(id.as_str()) {
+                            this.tide_task(cx, move || tides::remove(&id));
+                        } else {
+                            this.tides.confirm = Some(id);
+                        }
+                        cx.notify();
+                    }))),
+            )
+            .child(if rows.is_empty() {
+                div().text_size(px(12.5)).text_color(t.muted).child(tr("No runs yet"))
+            } else {
+                div().mx(px(-10.)).flex().flex_col().children(rows)
+            })
+            .into_any_element()
     }
 
     fn render_tide_row(&self, tide: &Tide, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let id = tide.id.clone();
-        let confirm = self.tides.confirm.as_deref() == Some(tide.id.as_str());
-        let meta = [Some(tides::describe(&tide.schedule)), Some(tides::next_text(tide)).filter(|s| !s.is_empty())].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
-        let last = tides::last_text(tide);
-        let session = tide.last_session.clone().filter(|s| self.projects.iter().any(|p| p.threads.iter().any(|th| &th.id == s)));
-        let folder = std::path::Path::new(&tide.workspace).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let (run_id, pause_id, del_id, open_id) = (id.clone(), id.clone(), id.clone(), id.clone());
+        let open = self.tides.unfolded.as_deref() == Some(id.as_str());
+        let (picture, color) = kind_of(&format!("{} {}", tide.name, tide.prompt));
         let paused = tide.paused;
-        let running = tide.running();
-        let sid = session.clone();
+        let failed = tide.last_status.as_deref() == Some("failed");
+        let (row_id, pause_id) = (id.clone(), id.clone());
+        let result = tides::last_text(tide).map(|text| {
+            let ink = if failed { t.danger } else { t.muted };
+            div().flex().items_center().justify_end().gap(px(5.)).text_size(px(12.)).text_color(ink).child(icon(if failed { "alert" } else { "check" }, 12., ink)).child(text)
+        });
         div()
-            .id(SharedString::from(format!("tide-{id}")))
-            .px(px(14.))
-            .py(px(12.))
-            .mb(px(8.))
-            .rounded(px(12.))
-            .bg(t.composer)
-            .flex()
-            .items_center()
-            .gap(px(12.))
+            .rounded(px(16.))
+            .when(open, |d| d.bg(t.composer))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .child(div().truncate().text_size(px(13.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(if paused { t.muted } else { t.text }).child(tide.name.clone()))
-                    .child(div().truncate().text_size(px(12.)).text_color(t.muted).child(meta))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .text_size(px(12.))
-                            .text_color(t.faint)
-                            .child(div().truncate().child(folder))
-                            .child(link(SharedString::from(format!("tide-acc-{id}")), tides::access_label(&tide.access), t.faint, t.text).px(px(0.)).py(px(0.)).on_click({
-                                let (tid, next) = (id.clone(), match tide.access.as_str() { "read" => "edit", "edit" => "full", _ => "read" });
-                                cx.listener(move |this, _, _, cx| {
-                                    let (tid, next) = (tid.clone(), next);
-                                    this.tide_task(cx, move || tides::set_access(&tid, next));
-                                })
-                            }))
-                            .children(last.map(|l| div().flex_none().child(l)))
-                            .children(sid.map(|s| {
-                                link(SharedString::from(format!("tide-open-{open_id}")), tr("Open last run"), t.soft, t.text).px(px(0.)).py(px(0.)).on_click(cx.listener(move |this, _, _, cx| this.open_last_run(&s, cx)))
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(4.))
-                    .when(!running, |d| {
-                        d.child(
-                            div()
-                                .id(SharedString::from(format!("tide-run-{run_id}")))
-                                .h(px(26.))
-                                .px(px(9.))
-                                .rounded(px(7.))
-                                .bg(t.field)
-                                .hover(|s| s.bg(t.selected).text_color(t.text))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .text_size(px(12.))
-                                .text_color(t.soft)
-                                .child(tr("Run now"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let id = run_id.clone();
-                                    if let Some(x) = this.tides.list.iter_mut().find(|x| x.id == id) {
-                                        x.last_status = Some("running".into());
-                                    }
-                                    this.tide_task(cx, move || tides::run_now(&id));
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("tide-pause-{pause_id}")))
-                            .h(px(26.))
-                            .px(px(9.))
-                            .rounded(px(7.))
-                            .hover(|s| s.bg(t.selected).text_color(t.text))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.))
-                            .text_color(t.muted)
-                            .child(tr(if paused { "Resume" } else { "Pause" }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let id = pause_id.clone();
-                                this.tide_task(cx, move || tides::set_paused(&id, !paused));
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("tide-del-{del_id}")))
-                            .h(px(26.))
-                            .px(px(9.))
-                            .rounded(px(7.))
-                            .hover(|s| s.bg(t.selected).text_color(if confirm { t.danger } else { t.text }))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.))
-                            .text_color(if confirm { t.danger } else { t.muted })
-                            .child(tr(if confirm { "Delete?" } else { "Delete" }))
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    let id = del_id.clone();
-                                    if this.tides.confirm.as_deref() == Some(id.as_str()) {
-                                        this.tides.confirm = None;
-                                        this.tide_task(cx, move || tides::remove(&id));
-                                    } else {
-                                        this.tides.confirm = Some(id.clone());
-                                        cx.spawn(async move |this, cx| {
-                                            cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
-                                            let _ = this.update(cx, |app, cx| {
-                                                if app.tides.confirm.as_deref() == Some(id.as_str()) {
-                                                    app.tides.confirm = None;
-                                                    cx.notify();
-                                                }
-                                            });
-                                        })
-                                        .detach();
-                                    }
-                                    cx.notify();
-                                },
-                            )),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn render_starters(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
-        let mut col = div().flex().flex_col().gap(px(8.));
-        for (i, (title, prompt, daily, when)) in STARTERS.iter().enumerate() {
-            let sched = if *daily { format!("Daily at {when}") } else { format!("Every {when}h") };
-            col = col.child(
-                div()
-                    .id(SharedString::from(format!("tide-starter-{i}")))
-                    .px(px(16.))
-                    .py(px(12.))
-                    .rounded(px(12.))
-                    .bg(t.hover)
-                    .hover(|s| s.bg(t.selected))
+                    .id(SharedString::from(format!("tide-{id}")))
+                    .px(px(14.))
+                    .py(px(11.))
+                    .rounded(px(16.))
                     .cursor_pointer()
+                    .when(!open, |d| d.hover(|s| s.bg(t.hover)))
                     .flex()
                     .items_center()
                     .gap(px(12.))
+                    .child(tile(picture, color, 36.).when(paused, |d| d.opacity(0.45)))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
+                            .child(div().truncate().text_size(px(14.)).line_height(px(20.)).font_weight(FontWeight::MEDIUM).text_color(if paused { t.muted } else { t.text }).child(tide.name.clone()))
+                            .child(div().truncate().text_size(px(12.5)).line_height(px(18.)).text_color(t.muted).child(format!("{}  ·  {}", tides::describe(&tide.schedule), folder_name(&tide.workspace)))),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
-                            .child(div().text_size(px(13.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(tr(title)))
-                            .child(div().truncate().text_size(px(12.)).text_color(t.muted).child(tr(prompt))),
+                            .items_end()
+                            .child(div().text_size(px(12.5)).line_height(px(20.)).text_color(if paused { t.muted } else { t.soft }).child(tides::next_text(tide)))
+                            .children(result),
                     )
-                    .child(div().flex_none().text_size(px(12.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.muted).child(sched))
+                    .child(toggle(SharedString::from(format!("tide-on-{id}")), !paused, cx).on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let id = pause_id.clone();
+                        if let Some(x) = this.tides.list.iter_mut().find(|x| x.id == id) {
+                            x.paused = !paused;
+                        }
+                        this.tide_task(cx, move || tides::set_paused(&id, !paused));
+                        cx.notify();
+                    })))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.tides.tab = 0;
-                        this.open_tide_form(&tr(prompt), *daily, when, cx);
+                        this.tides.confirm = None;
+                        this.tides.unfolded = (!open).then(|| row_id.clone());
+                        cx.notify();
                     })),
-            );
-        }
-        col.into_any_element()
+            )
+            .when(open, |d| d.child(self.render_tide_details(tide, cx)))
+            .into_any_element()
+    }
+
+    /// Ready ideas, for a page with no Tides on it.
+    fn render_starters(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let rows = STARTERS.iter().enumerate().map(|(i, (title, prompt, daily, when))| {
+            let (picture, color) = kind_of(prompt);
+            let time = tides::describe(&if *daily { format!("daily {when}") } else { format!("{when}h") });
+            div()
+                .id(("tide-starter", i))
+                .px(px(14.))
+                .py(px(11.))
+                .rounded(px(16.))
+                .hover(|s| s.bg(t.hover))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(tile(picture, color, 36.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().text_size(px(14.)).line_height(px(20.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(tr(title)))
+                        .child(div().truncate().text_size(px(12.5)).line_height(px(18.)).text_color(t.muted).child(tr(prompt))),
+                )
+                .child(div().flex_none().text_size(px(12.5)).text_color(t.muted).child(time))
+                .child(icon("plus", 14., t.muted))
+                .on_click(cx.listener(move |this, _, _, cx| this.open_tide_form(&tr(title), &tr(prompt), *daily, when, cx)))
+        });
+        div().flex().flex_col().child(div().pl(px(4.)).child(menu_title(tr("Ideas to start with"), cx))).children(rows).into_any_element()
+    }
+
+    /// Keeping awake and running while closed, which hold for every Tide.
+    fn render_tide_options(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let open = self.menu.as_deref() == Some("tide-options");
+        let menu = open.then(|| {
+            let awake = crate::db::pref("keep_awake").and_then(|v| v.as_bool()).unwrap_or(true);
+            let row = |title: String, note: String, switch: gpui::Stateful<gpui::Div>| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .child(div().flex_1().min_w_0().child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title)).child(div().pt(px(1.)).text_size(px(12.)).line_height(px(17.)).text_color(t.muted).child(note)))
+                    .child(switch)
+            };
+            let mut list = div().w(px(320.)).p(px(16.)).flex().flex_col().gap(px(16.)).rounded(px(16.)).bg(t.menu).occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }));
+            list = list.child(row(
+                tr("Keep this device awake"),
+                tr("While Vouy is open, so no run is missed."),
+                toggle("tide-awake", awake, cx).on_click(cx.listener(move |this, _, _, cx| {
+                    let _ = crate::db::set_pref("keep_awake", serde_json::json!(!awake));
+                    this.sync_keep_awake();
+                    cx.notify();
+                })),
+            ));
+            if tides::background_supported() {
+                let on = tides::background_enabled();
+                list = list.child(row(
+                    tr("Run Tides when Vouy is closed"),
+                    if cfg!(target_os = "macos") { tr("A Mac that was asleep runs missed Tides when it wakes") } else { tr("A computer that was asleep runs missed Tides when it wakes") },
+                    toggle("tide-background", on, cx).on_click(cx.listener(move |this, _, _, cx| {
+                        this.tides.error = tides::set_background(!on).err();
+                        cx.notify();
+                    })),
+                ));
+            }
+            deferred(anchored().anchor(Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(div().pt(px(6.)).child(appear("tide-options-in", list, -4.)))).priority(1)
+        });
+        div()
+            .flex_none()
+            .child(icon_button("tide-options", "sliders", 16., cx, cx.listener(move |this, _, _, cx| {
+                this.menu = (!open).then(|| "tide-options".to_string());
+                cx.notify();
+            })))
+            .child(div().flex().justify_end().children(menu))
+            .into_any_element()
     }
 
     pub fn render_tides(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let s = &self.tides;
-        let awake = crate::db::pref("keep_awake").and_then(|v| v.as_bool()).unwrap_or(true);
-        let banner = div()
-            .px(px(16.))
-            .py(px(12.))
-            .mb(px(20.))
-            .rounded(px(14.))
-            .bg(t.composer)
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(tr("Keep this device awake")))
-                    .child(div().text_size(px(12.)).text_color(t.muted).child(tr("Prevent system sleep while Vouy is running so schedules and active tasks are not interrupted."))),
-            )
-            .child(toggle("tide-awake", awake, cx).on_click(cx.listener(move |this, _, _, cx| {
-                let _ = crate::db::set_pref("keep_awake", serde_json::json!(!awake));
-                this.sync_keep_awake();
-                cx.notify();
-            })));
-        let tabs = div()
-            .flex()
-            .items_center()
-            .gap(px(18.))
-            .pb(px(18.))
-            .children(["Tides", "Templates", "Run history"].into_iter().enumerate().map(|(i, label)| {
-                let active = s.tab == i;
-                div()
-                    .id(("tide-tab", i))
-                    .cursor_pointer()
-                    .text_size(px(14.))
-                    .font_weight(if active { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::NORMAL })
-                    .text_color(if active { t.text } else { t.muted })
-                    .hover(|st| st.text_color(t.text))
-                    .child(tr(label))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.tides.tab = i;
-                        cx.notify();
-                    }))
-            }));
-        let mut body = div().flex().flex_col();
-        if s.form {
-            body = body.child(self.render_tide_form(cx));
-        }
-        match s.tab {
-            1 => {
-                body = body.child(self.render_starters(cx));
-            }
-            2 => {
-                let ran: Vec<&Tide> = s.list.iter().filter(|x| tides::last_text(x).is_some()).collect();
-                if ran.is_empty() {
-                    body = body.child(
-                        div()
-                            .py(px(56.))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(crate::ui::icon("clock", 26., t.faint))
-                            .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(tr("No runs yet")))
-                            .child(div().text_size(px(12.5)).text_color(t.muted).child(tr("Completed Tide runs will appear here."))),
-                    );
-                } else {
-                    for tide in ran {
-                        body = body.child(self.render_tide_row(tide, cx));
-                    }
-                }
-            }
-            _ => {
-                if s.list.is_empty() && !s.form {
-                    body = body.child(
-                        div()
-                            .py(px(56.))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(crate::sprite::sprite("tides-vouy", "vouy-idle", 130.).still())
-                            .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(tr("No Tides yet")))
-                            .child(div().text_size(px(13.)).text_color(t.muted).child(tr("Use New Tide in the header or pick a template to start.")))
-                            .child(
-                                div()
-                                    .pt(px(8.))
-                                    .child(button("tide-browse-tpl", tr("Browse templates"), false, cx).on_click(cx.listener(|this, _, _, cx| {
-                                        this.tides.tab = 1;
-                                        cx.notify();
-                                    }))),
-                            ),
-                    );
-                } else {
-                    for tide in &s.list {
-                        body = body.child(self.render_tide_row(tide, cx));
-                    }
-                }
-            }
-        }
-        if tides::background_supported() {
-            let on = tides::background_enabled();
-            body = body.child(
-                div()
-                    .id("tide-background")
-                    .mt(px(28.))
-                    .px(px(16.))
-                    .py(px(12.))
-                    .rounded(px(12.))
-                    .bg(t.hover)
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.text).child(tr("Run Tides when Vouy is closed")))
-                            .child(div().text_size(px(12.)).text_color(t.muted).child(tr("A Mac that was asleep runs missed Tides when it wakes"))),
-                    )
-                    .child(toggle("tide-background-toggle", on, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Err(e) = tides::set_background(!on) {
-                            this.tides.error = Some(e);
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
+        let list = if s.list.is_empty() {
+            self.render_starters(cx)
+        } else {
+            div().flex().flex_col().gap(px(2.)).children(s.list.iter().map(|tide| self.render_tide_row(tide, cx)).collect::<Vec<_>>()).into_any_element()
+        };
         div()
-            .id("tides")
+            .relative()
             .flex_1()
-            .overflow_y_scroll()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && this.tides.form {
+                    this.close_tide_form(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(
-                div()
-                    .w_full()
-                    .max_w(px(820.))
-                    .mx_auto()
-                    .px(px(36.))
-                    .pt(px(28.))
-                    .pb(px(56.))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .pb(px(6.))
-                            .child(div().flex_1().text_size(px(24.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text).child(tr("Tides")))
-                            .when(!s.form, |d| {
-                                d.child(button("tide-new", tr("+ New Tide"), true, cx).on_click(cx.listener(|this, _, _, cx| {
-                                    let folder = this.cwd.clone();
-                                    this.tides.tab = 0;
-                                    this.open_tide_form("", true, "08:00", cx);
-                                    this.tides.folder = folder;
-                                })))
-                            }),
-                    )
-                    .child(div().pb(px(18.)).text_size(px(13.5)).text_color(t.muted).child(tr("Start agent work automatically on a schedule and review every run in one place.")))
-                    .children(self.render_recent_event_banner(cx))
-                    .child(self.render_inline_composer(cx))
-                    .child(banner)
-                    .child(tabs)
-                    .child(appear("tides-body", body, 6.)),
+                div().id("tides").flex_1().min_h_0().overflow_y_scroll().child(
+                    div()
+                        .w_full()
+                        .max_w(px(780.))
+                        .mx_auto()
+                        .px(px(28.))
+                        .pt(px(20.))
+                        .pb(px(56.))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .px(px(14.))
+                                .pb(px(18.))
+                                .flex()
+                                .items_start()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(div().text_size(px(24.)).line_height(px(30.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(tr("Tides")))
+                                        .child(div().pt(px(2.)).text_size(px(13.5)).line_height(px(20.)).text_color(t.muted).child(tr("Work that Vouy does on its own, on a schedule."))),
+                                )
+                                .child(self.render_tide_options(cx))
+                                .child(button("tide-new", tr("New"), true, cx).on_click(cx.listener(|this, _, _, cx| this.open_tide_form("", "", true, "08:00", cx)))),
+                        )
+                        .children(s.error.clone().filter(|_| !s.form).map(|e| div().px(px(14.)).pb(px(10.)).text_size(px(12.5)).text_color(t.danger).child(e)))
+                        .child(list),
+                ),
             )
+            .when(s.form, |d| d.child(self.render_tide_form(cx)))
             .into_any_element()
+    }
+}
+
+/// The work in a message, without the command in front of it.
+fn sentence_work(text: &str) -> &str {
+    let text = text.trim();
+    match text.strip_prefix("/tide") {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => rest.trim(),
+        _ => text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_command_is_not_part_of_the_work() {
+        assert_eq!(sentence_work("/tide  check the build "), "check the build");
+        assert_eq!(sentence_work("/tide"), "");
+        assert_eq!(sentence_work("/tides are nice"), "/tides are nice");
+        assert_eq!(sentence_work("check it"), "check it");
+    }
+
+    #[test]
+    fn every_time_in_the_sentence_reads_as_words() {
+        for w in TIMES {
+            assert_ne!(tides::describe(w), w);
+        }
     }
 }

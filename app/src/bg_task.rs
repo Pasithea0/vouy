@@ -1,7 +1,9 @@
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
-use std::process::{Child, Command, Stdio};
+#[cfg(not(windows))]
+use std::process::Command;
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -111,11 +113,16 @@ pub fn run_tool(action: &str, input: &Value, default_cwd: &str) -> String {
                 return "Provide a shell command to start in the background.".into();
             }
             let cwd = input["cwd"].as_str().filter(|s| !s.is_empty()).unwrap_or(default_cwd);
-            let mut cmd = if cfg!(target_os = "windows") {
+            #[cfg(windows)]
+            let mut cmd = {
                 let mut c = crate::engine::silent_cmd("cmd");
-                c.args(["/C", command]);
+                // `arg` would write `"` as `\"`, which cmd does not understand. With
+                // /S it drops the outer quotes and runs the rest as typed.
+                std::os::windows::process::CommandExt::raw_arg(&mut c, format!("/D /S /C \"{command}\""));
                 c
-            } else {
+            };
+            #[cfg(not(windows))]
+            let mut cmd = {
                 let mut c = Command::new("sh");
                 c.args(["-c", command]);
                 // Its own process group, so `stop` reaches what the shell started.

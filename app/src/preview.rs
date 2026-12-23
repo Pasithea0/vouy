@@ -277,10 +277,8 @@ mod imp {
     }
 
     pub fn live_frame(_id: i64) -> Option<std::path::PathBuf> { None }
-    pub fn frame_version(_id: i64) -> u64 { 0 }
     pub fn send_click(_id: i64, _x: f32, _y: f32) {}
     pub fn send_scroll(_id: i64, _x: f32, _y: f32, _dx: f32, _dy: f32) {}
-    pub fn send_key(_id: i64, _key: &str, _text: &str) {}
 
     pub fn screen_capture_allowed() -> bool {
         unsafe { vouy_screen_capture_allowed() != 0 }
@@ -682,10 +680,6 @@ mod imp {
         send_cmd(id, json!({"op": "scroll", "x": x, "y": y, "dx": dx, "dy": dy}));
     }
 
-    pub fn send_key(id: i64, key: &str, text: &str) {
-        send_cmd(id, json!({"op": "key", "key": key, "text": text}));
-    }
-
     pub fn screen_capture_allowed() -> bool { true }
     pub fn request_screen_capture() -> bool { true }
     pub fn voice_start() -> bool { false }
@@ -737,7 +731,6 @@ mod imp {
     pub fn frame_version(_id: i64) -> u64 { 0 }
     pub fn send_click(_id: i64, _x: f32, _y: f32) {}
     pub fn send_scroll(_id: i64, _x: f32, _y: f32, _dx: f32, _dy: f32) {}
-    pub fn send_key(_id: i64, _key: &str, _text: &str) {}
     pub fn screen_capture_allowed() -> bool { false }
     pub fn request_screen_capture() -> bool { false }
     pub fn voice_start() -> bool { false }
@@ -759,13 +752,16 @@ mod imp {
 
 pub use imp::{
     audit_viewport, back, console_clear, console_logs, create, destroy, dom_summary, error_count,
-    forward, frame_version, glide_clear_annotations, glide_exec_action, glide_hud_hide,
+    forward, glide_clear_annotations, glide_exec_action, glide_hud_hide,
     glide_hud_is_open, glide_hud_poll_event, glide_hud_set_state, glide_hud_show,
     glide_screen_context, live_frame, load, reload, request_screen_capture, screen_capture_allowed,
-    send_click, send_key, send_scroll, set_inspect, snapshot, state, sync_frame, take_inspected,
+    send_click, send_scroll, set_inspect, snapshot, state, sync_frame, take_inspected,
     voice_clear_transcript, voice_speak, voice_start, voice_start_in, voice_state, voice_stop,
     voice_stop_speaking,
 };
+
+#[cfg(not(target_os = "macos"))]
+pub use imp::frame_version;
 
 #[cfg(test)]
 mod tests {

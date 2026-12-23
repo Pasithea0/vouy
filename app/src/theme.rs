@@ -22,6 +22,15 @@ pub struct Theme {
     pub danger: Hsla,
     pub good: Hsla,
     pub menu: Hsla,
+    /// Links, commands and whatever is live.
+    pub info: Hsla,
+    /// Quiet tints for the icons of an agent's steps. See `step`.
+    pub step_read: Hsla,
+    pub step_edit: Hsla,
+    pub step_run: Hsla,
+    pub step_web: Hsla,
+    pub step_agent: Hsla,
+    pub step_think: Hsla,
 }
 
 impl Global for Theme {}
@@ -29,6 +38,20 @@ impl Global for Theme {}
 impl Theme {
     pub fn is_dark(&self) -> bool {
         self.canvas.l < 0.5
+    }
+
+    /// The tint of a kind of step: read, edit, run, web, agent or think.
+    #[allow(dead_code)]
+    pub fn step(&self, kind: &str) -> Hsla {
+        match kind {
+            "read" | "search" => self.step_read,
+            "edit" => self.step_edit,
+            "run" | "execute" => self.step_run,
+            "web" | "fetch" => self.step_web,
+            "agent" => self.step_agent,
+            "think" => self.step_think,
+            _ => self.muted,
+        }
     }
 }
 
@@ -84,54 +107,123 @@ fn luminance(c: u32) -> f32 {
     0.2126 * f(16) + 0.7152 * f(8) + 0.0722 * f(0)
 }
 
+fn contrast(a: u32, b: u32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `c`, moved toward the text color until it can be read on `on`.
+fn legible(c: u32, text: u32, on: u32, min: f32) -> u32 {
+    (0..=20).map(|i| mix(c, text, i as f32 / 20.)).find(|&c| contrast(c, on) >= min).unwrap_or(text)
+}
+
 pub fn build(dark: bool, bg: u32, text: u32, accent: u32, blur: bool) -> Theme {
     let on_accent = if luminance(accent) > 0.45 { 0x0a0a0a } else { 0xffffff };
-    if dark {
-        Theme {
-            canvas: hex(bg),
-            sidebar: alpha(mix(bg, 0xffffff, 0.03), if blur { 0.55 } else { 1. }),
-            hover: alpha(0xffffff, 0.065),
-            selected: alpha(0xffffff, 0.115),
-            composer: hex(mix(bg, 0xffffff, 0.07)),
-            field: hex(mix(bg, 0xffffff, 0.085)),
-            line_strong: alpha(0xffffff, 0.14),
-            text: hex(text),
-            soft: hex(mix(text, bg, 0.10)),
-            muted: hex(mix(text, bg, 0.28)),
-            faint: hex(mix(text, bg, 0.42)),
-            selection: alpha(accent, 0.34),
-            bubble: hex(mix(bg, 0xffffff, 0.085)),
-            code_bg: hex(mix(bg, 0xffffff, 0.045)),
-            link: hex(accent),
-            accent: hex(accent),
-            on_accent: hex(on_accent),
-            danger: hex(0xf87171),
-            good: hex(mix(text, bg, 0.14)),
-            menu: hex(mix(bg, 0xffffff, 0.095)),
-        }
+    let toward = if dark { 0xffffff } else { 0x000000 };
+    let step = |d: f32, l: f32| mix(bg, toward, if dark { d } else { l });
+    let menu = step(0.095, 0.065);
+    // Every text color has to hold on the strongest surface it can sit on.
+    let read = |c: u32, min: f32| hex(legible(c, text, menu, min));
+    let tint = |d: u32, l: u32| read(if dark { d } else { l }, 4.5);
+    Theme {
+        canvas: hex(bg),
+        sidebar: if blur { alpha(step(0.03, 0.), glass_tint(dark)) } else { hex(step(0.03, 0.035)) },
+        hover: alpha(toward, if dark { 0.065 } else { 0.05 }),
+        selected: alpha(toward, if dark { 0.115 } else { 0.09 }),
+        composer: hex(step(0.07, 0.045)),
+        field: hex(step(0.085, 0.055)),
+        line_strong: alpha(toward, if dark { 0.14 } else { 0.13 }),
+        text: hex(text),
+        soft: read(mix(text, bg, 0.12), 7.),
+        muted: read(mix(text, bg, if dark { 0.30 } else { 0.32 }), 5.5),
+        faint: read(mix(text, bg, if dark { 0.45 } else { 0.46 }), 4.5),
+        selection: alpha(accent, if dark { 0.34 } else { 0.24 }),
+        bubble: hex(step(0.085, 0.05)),
+        code_bg: hex(step(0.045, 0.035)),
+        link: tint(0x6cb2ff, 0x1d63d8),
+        accent: hex(accent),
+        on_accent: hex(on_accent),
+        danger: tint(0xf87171, 0xd02626),
+        good: tint(0x6fd195, 0x1a7f42),
+        menu: hex(menu),
+        info: tint(0x6cb2ff, 0x1d63d8),
+        step_read: tint(0x9fb6da, 0x4b6592),
+        step_edit: tint(0xe6b566, 0x945a05),
+        step_run: tint(0x86cfa0, 0x257547),
+        step_web: tint(0x74bbf5, 0x1a6bb5),
+        step_agent: tint(0xb9a0f5, 0x6b46c4),
+        step_think: tint(0xdd9cc6, 0x9c3f7c),
+    }
+}
+
+/// How much of the theme's own color lies over the system's blur. Linux has no
+/// blur to rely on, so it stays nearly solid there.
+fn glass_tint(dark: bool) -> f32 {
+    if cfg!(target_os = "macos") {
+        if dark { 0.42 } else { 0.46 }
+    } else if cfg!(windows) {
+        if dark { 0.66 } else { 0.7 }
     } else {
-        Theme {
-            canvas: hex(bg),
-            sidebar: alpha(mix(bg, 0x000000, 0.035), if blur { 0.62 } else { 1. }),
-            hover: alpha(0x000000, 0.055),
-            selected: alpha(0x000000, 0.095),
-            composer: hex(mix(bg, 0x000000, 0.045)),
-            field: hex(mix(bg, 0x000000, 0.055)),
-            line_strong: alpha(0x000000, 0.13),
-            text: hex(text),
-            soft: hex(mix(text, bg, 0.14)),
-            muted: hex(mix(text, bg, 0.34)),
-            faint: hex(mix(text, bg, 0.48)),
-            selection: alpha(accent, 0.24),
-            bubble: hex(mix(bg, 0x000000, 0.05)),
-            code_bg: hex(mix(bg, 0x000000, 0.035)),
-            link: hex(accent),
-            accent: hex(accent),
-            on_accent: hex(on_accent),
-            danger: hex(0xdc2626),
-            good: hex(mix(text, bg, 0.18)),
-            menu: hex(mix(bg, 0x000000, 0.065)),
+        0.94
+    }
+}
+
+/// The space around the main panel when it floats, in pixels.
+pub const PANEL_GAP: f32 = 6.;
+
+pub fn float_panel() -> bool {
+    crate::db::pref("float_panel").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
+static GAP_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The gap this window has now. A window that fills the screen has none.
+pub fn measure_gap(window: &gpui::Window) -> f32 {
+    let on = float_panel() && !window.is_maximized() && !window.is_fullscreen();
+    GAP_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+    panel_gap()
+}
+
+/// The gap found by `measure_gap` in this frame.
+pub fn panel_gap() -> f32 {
+    if GAP_ON.load(std::sync::atomic::Ordering::Relaxed) { PANEL_GAP } else { 0. }
+}
+
+/// What the main window is opened with. `sync_glass` adds the rest.
+pub fn window_background() -> gpui::WindowBackgroundAppearance {
+    use gpui::WindowBackgroundAppearance::*;
+    if blur() && !cfg!(vouy_preview) {
+        Blurred
+    } else if blur() || cfg!(target_os = "linux") || cfg!(windows) {
+        Transparent
+    } else {
+        Opaque
+    }
+}
+
+static GLASS: std::sync::Mutex<Option<(usize, bool, bool)>> = std::sync::Mutex::new(None);
+
+/// Keeps the window's see-through material in step with the settings and theme.
+pub fn sync_glass(window: &gpui::Window, dark: bool) {
+    #[cfg(vouy_preview)]
+    let id = crate::pet_window::id(window).unwrap_or(0);
+    #[cfg(not(vouy_preview))]
+    let id = 0usize;
+    let want = Some((id, blur(), dark));
+    let mut last = GLASS.lock().unwrap_or_else(|e| e.into_inner());
+    if *last == want {
+        return;
+    }
+    *last = want;
+    drop(last);
+    window.set_background_appearance(window_background());
+    #[cfg(vouy_preview)]
+    {
+        unsafe extern "C" {
+            fn vouy_window_glass(view: *mut std::ffi::c_void, on: i32, dark: i32);
         }
+        // Safety: the view belongs to `window`, which is alive, and frames are drawn on the main thread.
+        unsafe { vouy_window_glass(id as *mut std::ffi::c_void, blur() as i32, dark as i32) }
     }
 }
 
@@ -220,7 +312,7 @@ pub fn bg_image() -> Option<std::path::PathBuf> {
 }
 
 pub fn reset(cx: &mut App) {
-    for k in ["accent", "custom_theme", "bg_image", "blur", "companion_alpha", "idle_pixel", "use_account_name", "dither_backdrop", "show_task_title", "rounded_canvas"] {
+    for k in ["accent", "custom_theme", "bg_image", "blur", "companion_alpha", "idle_pixel", "use_account_name", "dither_backdrop", "show_task_title", "rounded_canvas", "float_panel", "home_vouy"] {
         let _ = crate::db::set_pref(k, serde_json::Value::Null);
     }
     Theme::apply("dark", cx);
@@ -274,14 +366,34 @@ mod tests {
         assert_eq!(super::mix(0x000000, 0xffffff, 0.5), 0x808080);
         assert_eq!(super::mix(0x102030, 0x102030, 0.3), 0x102030);
     }
+
+    #[test]
+    fn text_can_be_read_in_every_theme() {
+        let rgb = |c: gpui::Hsla| {
+            let c = gpui::Rgba::from(c);
+            let f = |v: f32| (v * 255.).round() as u32;
+            f(c.r) << 16 | f(c.g) << 8 | f(c.b)
+        };
+        for p in &super::PRESETS {
+            let t = super::build(p.dark, p.bg, p.text, p.accent, false);
+            let colors = [("text", t.text), ("soft", t.soft), ("muted", t.muted), ("faint", t.faint), ("link", t.link), ("info", t.info), ("good", t.good), ("danger", t.danger), ("read", t.step_read), ("edit", t.step_edit), ("run", t.step_run), ("web", t.step_web), ("agent", t.step_agent), ("think", t.step_think)];
+            for (name, c) in colors {
+                for on in [t.canvas, t.menu, t.bubble, t.composer] {
+                    let r = super::contrast(rgb(c), rgb(on));
+                    assert!(r >= 4.4, "{} {name}: {r:.2}", p.key);
+                }
+            }
+        }
+    }
 }
 
 pub fn sidebar_palette(cx: &App) -> Theme {
     let mut t=*Theme::get(cx);
     if blur() {
-        t.muted=t.text.opacity(0.94);
-        t.faint=t.text.opacity(0.82);
-        t.soft=t.text;
+        // What is behind changes, so these are a little stronger than on a page.
+        t.soft=t.text.opacity(0.94);
+        t.muted=t.text.opacity(0.8);
+        t.faint=t.text.opacity(0.7);
     }
     t
 }

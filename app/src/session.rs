@@ -76,13 +76,45 @@ pub struct EditedFile {
 
 /// The changed lines, in order. Moved and repeated lines count as changes.
 pub fn diff_lines(d: &Diff) -> Vec<(char, String)> {
+    let mut all = diff_all(d);
+    all.retain(|l| l.0 != ' ');
+    all
+}
+
+/// The changed lines with up to `around` lines next to them. '~' stands for
+/// lines left out in between.
+pub fn diff_hunks(d: &Diff, around: usize) -> Vec<(char, String)> {
+    let all = diff_all(d);
+    let changed: Vec<usize> = all.iter().enumerate().filter(|(_, l)| l.0 != ' ').map(|(i, _)| i).collect();
+    let mut out: Vec<(char, String)> = vec![];
+    let (mut c, mut skipped) = (0, false);
+    for (i, l) in all.into_iter().enumerate() {
+        while c < changed.len() && changed[c] + around < i {
+            c += 1;
+        }
+        if changed.get(c).is_some_and(|at| at.saturating_sub(around) <= i) {
+            if skipped && !out.is_empty() {
+                out.push(('~', String::new()));
+            }
+            skipped = false;
+            out.push(l);
+        } else {
+            skipped = true;
+        }
+    }
+    out
+}
+
+fn diff_all(d: &Diff) -> Vec<(char, String)> {
     let old: Vec<&str> = d.old.as_deref().unwrap_or("").lines().collect();
     let new: Vec<&str> = d.new.lines().collect();
     let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
     let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let same = |l: &[&str]| l.iter().map(|l| (' ', l.to_string())).collect::<Vec<_>>();
+    let (before, after) = (same(&new[..head]), same(&new[new.len() - tail..]));
     let (old, new) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
     let (n, m) = (old.len(), new.len());
-    let mut out = Vec::with_capacity(n + m);
+    let mut out = before;
     let (mut i, mut j) = (0, 0);
     // Longest common subsequence of what is left. A rewrite too large for the
     // table is shown as all removed, then all added.
@@ -96,6 +128,7 @@ pub fn diff_lines(d: &Diff) -> Vec<(char, String)> {
         }
         while i < n && j < m {
             if old[i] == new[j] {
+                out.push((' ', new[j].to_string()));
                 i += 1;
                 j += 1;
             } else if best[(i + 1) * w + j] >= best[i * w + j + 1] {
@@ -109,12 +142,20 @@ pub fn diff_lines(d: &Diff) -> Vec<(char, String)> {
     }
     out.extend(old[i..].iter().map(|l| ('-', l.to_string())));
     out.extend(new[j..].iter().map(|l| ('+', l.to_string())));
+    out.extend(after);
     out
 }
 
 #[cfg(test)]
 mod diff_tests {
-    use super::{Diff, diff_lines};
+    use super::{Diff, diff_hunks, diff_lines};
+
+    #[test]
+    fn keeps_the_lines_around_a_change() {
+        let d = Diff { path: String::new(), old: Some("a\nb\nc\nd\ne\nf\ng".into()), new: "A\nb\nc\nd\ne\nf\nG".into() };
+        let got: String = diff_hunks(&d, 1).into_iter().map(|(s, l)| format!("{s}{l}|")).collect();
+        assert_eq!(got, "-a|+A| b|~| f|-g|+G|");
+    }
 
     fn shown(old: &str, new: &str) -> String {
         diff_lines(&Diff { path: String::new(), old: Some(old.into()), new: new.into() }).into_iter().map(|(s, l)| format!("{s}{l} ")).collect()
@@ -170,6 +211,25 @@ impl ToolCall {
     }
 }
 
+/// What the chat knows about a call beyond the call itself.
+#[derive(Clone, Default)]
+pub struct Detail {
+    /// Set only for a call seen while it ran.
+    pub started: Option<Instant>,
+    pub secs: Option<f32>,
+    pub exit: Option<i64>,
+    pub image: Option<Arc<gpui::Image>>,
+    /// The MCP server that ran it.
+    pub server: Option<String>,
+    /// The id of the subagent call this one belongs to. Show it under that
+    /// call, not next to it.
+    pub parent: Option<String>,
+    /// For a subagent of Claude Code: its model, tokens and tool calls so far.
+    pub model: Option<String>,
+    pub tokens: Option<u64>,
+    pub tools: Option<u64>,
+}
+
 #[derive(Clone)]
 pub struct PlanEntry {
     pub content: String,
@@ -197,6 +257,38 @@ pub struct Permission {
     pub question: bool,
 }
 
+impl Permission {
+    /// Answers whoever asked: the engine, or a CLI behind the bridge.
+    pub fn respond(self, outcome: Value) {
+        if !crate::cli_bridge::answer_ask(&self.rpc_id, &outcome) {
+            self.engine.respond(self.rpc_id, outcome);
+        }
+    }
+
+    pub fn new(rpc_id: Value, engine: Arc<Engine>, tool: &Value, options: &Value) -> Self {
+        let call = ToolCall {
+            id: String::new(),
+            name: s(&tool["name"]),
+            title: tool["title"].as_str().unwrap_or("Tool").into(),
+            kind: tool["kind"].as_str().unwrap_or("other").into(),
+            status: String::new(),
+            input: tool["rawInput"].clone(),
+            output: String::new(),
+            diffs: vec![],
+            locations: vec![],
+        };
+        Self {
+            rpc_id,
+            engine,
+            subject: call.subject(),
+            title: call.title,
+            kind: call.kind,
+            options: options.as_array().into_iter().flatten().map(|o| (s(&o["optionId"]), s(&o["name"]), s(&o["kind"]))).collect(),
+            question: tool["_meta"]["vouy"]["question"].as_bool().unwrap_or(false),
+        }
+    }
+}
+
 pub struct Session {
     pub id: String,
     pub cwd: String,
@@ -218,6 +310,19 @@ pub struct Session {
     pub turn_user: usize,
     pub turn_secs: std::collections::HashMap<usize, u64>,
     pub preview_url: Option<String>,
+    pub details: std::collections::HashMap<String, Detail>,
+    /// The CLI that answers behind the bridge, and the model it really uses.
+    pub cli: Option<(String, String)>,
+    /// The start of a step whose end hasn't come yet. See `cli_bridge::frames`.
+    step: Option<String>,
+    /// Goes up with every update, so what is counted from the items is counted once.
+    rev: u64,
+    stats: std::cell::RefCell<Option<(u64, usize, (usize, usize, usize, Option<String>))>>,
+}
+
+fn tail(text: &str, bytes: usize) -> &str {
+    let from = text.len().saturating_sub(bytes);
+    &text[(from..=text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(text.len())..]
 }
 
 fn text_of(c: &Value) -> String {
@@ -244,7 +349,74 @@ fn tool_diffs(content: &Value) -> Vec<Diff> {
         .collect()
 }
 
+/// The change an edit call asks for, when its result carries no diff.
+fn input_diffs(kind: &str, input: &Value) -> Vec<Diff> {
+    if kind != "edit" {
+        return vec![];
+    }
+    let path = s(input.get("path").or_else(|| input.get("file_path")).unwrap_or(&Value::Null));
+    let pair = |v: &Value| Some(Diff { path: path.clone(), old: Some(v["old_string"].as_str()?.to_string()), new: v["new_string"].as_str()?.to_string() });
+    if let Some(list) = input["edits"].as_array() {
+        return list.iter().filter_map(pair).collect();
+    }
+    if let Some(content) = input["content"].as_str() {
+        return vec![Diff { path, old: None, new: content.to_string() }];
+    }
+    pair(input).into_iter().collect()
+}
+
 impl Session {
+    /// Keeps when a call ran, how it ended and the picture it returned.
+    pub fn note(&mut self, u: &Value) {
+        let Some(id) = u["toolCallId"].as_str() else { return };
+        let running = self.running;
+        let d = self.details.entry(id.to_string()).or_default();
+        if running && d.started.is_none() && u["sessionUpdate"] == "tool_call" {
+            d.started = Some(Instant::now());
+        }
+        if d.secs.is_none() && matches!(u["status"].as_str(), Some("completed" | "failed")) {
+            d.secs = d.started.map(|t| t.elapsed().as_secs_f32());
+        }
+        let extra = &u["_meta"]["vouy"];
+        if let Some(ms) = extra["ms"].as_u64() {
+            d.secs = Some(ms as f32 / 1000.);
+        }
+        if let Some(parent) = extra["parent"].as_str() {
+            d.parent = Some(parent.to_string());
+        }
+        if let Some(model) = extra["model"].as_str() {
+            d.model = Some(model.to_string());
+        }
+        d.tokens = extra["tokens"].as_u64().or(d.tokens);
+        d.tools = extra["tools"].as_u64().or(d.tools);
+        if let Some(code) = u["command_result"]["exit_code"].as_i64() {
+            d.exit = Some(code);
+        }
+        if let Some(server) = u["_meta"]["vouy"]["toolCall"]["mcp"]["server"].as_str() {
+            d.server = Some(server.to_string());
+        }
+        let picture = u["content"].as_array().into_iter().flatten().map(|c| &c["content"]).find(|c| c["type"] == "image");
+        if let Some(c) = picture
+            && let Some(format) = c["mimeType"].as_str().and_then(gpui::ImageFormat::from_mime_type)
+            && let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, c["data"].as_str().unwrap_or_default())
+        {
+            d.image = Some(Arc::new(gpui::Image::from_bytes(format, bytes)));
+        }
+    }
+
+    /// The engine's own checklist tool, shown as a checklist and not as a call.
+    fn show_plan(&mut self, input: &Value) {
+        let entries: Vec<PlanEntry> = input["plan"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| Some(PlanEntry { content: e["step"].as_str().filter(|s| !s.is_empty())?.into(), status: e["status"].as_str().unwrap_or("pending").into() }))
+            .collect();
+        if !entries.is_empty() {
+            self.set_plan(entries);
+        }
+    }
+
     pub fn set_plan(&mut self, entries: Vec<PlanEntry>) {
         self.plan = entries.clone();
         if let Some(slot) = self.items.iter_mut().rev().take_while(|i| !matches!(i, Item::User { .. })).find(|i| matches!(i, Item::Plan(_))) {
@@ -256,7 +428,7 @@ impl Session {
     }
 
     pub fn new(id: String, cwd: String, title: Option<String>, engine: Arc<Engine>) -> Self {
-        Self { id, cwd, title, items: vec![], running: false, loaded: false, config: vec![], usage: None, engine, permission: None, started: None, draft: false, commands: vec![], plan: vec![], turn_user: 0, turn_secs: Default::default(), preview_url: None, recovery: None, queue: Default::default(), route_tried: vec![] }
+        Self { id, cwd, title, items: vec![], running: false, loaded: false, config: vec![], usage: None, engine, permission: None, started: None, draft: false, commands: vec![], plan: vec![], turn_user: 0, turn_secs: Default::default(), preview_url: None, recovery: None, queue: Default::default(), route_tried: vec![], details: Default::default(), cli: None, step: None, rev: 0, stats: Default::default() }
     }
 
     pub fn edited_files(&self) -> Vec<EditedFile> {
@@ -301,11 +473,18 @@ impl Session {
     }
 
     pub fn edit_stats(&self) -> (usize, usize, usize, Option<String>) {
+        if let Some((rev, n, stats)) = &*self.stats.borrow()
+            && (*rev, *n) == (self.rev, self.items.len())
+        {
+            return stats.clone();
+        }
         let files = self.edited_files();
         let adds = files.iter().map(|f| f.adds).sum();
         let dels = files.iter().map(|f| f.dels).sum();
         let active = files.iter().rev().find(|f| f.running).map(|f| f.path.clone());
-        (files.len(), adds, dels, active)
+        let stats = (files.len(), adds, dels, active);
+        *self.stats.borrow_mut() = Some((self.rev, self.items.len(), stats.clone()));
+        stats
     }
 
     pub fn detect_preview_url(&self) -> Option<String> {
@@ -320,6 +499,29 @@ impl Session {
             }
         }
         None
+    }
+
+    /// Splits a CLI's steps from its thoughts and applies both in order.
+    fn thought(&mut self, text: &str) {
+        let mut pieces = text.split(crate::cli_bridge::FRAME_MARK);
+        let first = pieces.next().unwrap_or_default();
+        match &mut self.step {
+            Some(step) => step.push_str(first),
+            None => self.append("thought", first.to_string(), None),
+        }
+        for piece in pieces {
+            match self.step.take() {
+                None => self.step = Some(piece.to_string()),
+                Some(step) => {
+                    if let Ok(u) = serde_json::from_str::<Value>(&step) {
+                        self.apply(&u);
+                    }
+                    if !piece.is_empty() {
+                        self.append("thought", piece.to_string(), None);
+                    }
+                }
+            }
+        }
     }
 
     fn scan_preview_url(&mut self, text: &str) {
@@ -377,18 +579,36 @@ impl Session {
     }
 
     pub fn apply(&mut self, u: &Value) {
+        self.rev += 1;
+        self.note(u);
         match u["sessionUpdate"].as_str().unwrap_or_default() {
             "agent_message_chunk" => {
                 let text = text_of(&u["content"]);
+                let added = text.len();
+                self.step = None;
                 self.append("agent", text, u["messageId"].as_str().map(str::to_string));
+                // Only the end: reading a long answer again for every word of it
+                // made the window stutter.
                 if let Some(Item::Agent { text, .. }) = self.items.last() {
-                    let t = text.clone();
+                    let t = tail(text, added + 200).to_string();
                     self.scan_preview_url(&t);
                 }
             }
-            "agent_thought_chunk" => self.append("thought", text_of(&u["content"]), None),
+            "agent_thought_chunk" => self.thought(&text_of(&u["content"])),
+            "cli_info" => self.cli = Some((s(&u["name"]), s(&u["model"]))),
+            "cli_ask" => {
+                // A chat read from disk holds questions that are long over.
+                if u["id"].as_str().is_some_and(crate::cli_bridge::ask_seen) {
+                    self.permission = Some(Permission::new(u["id"].clone(), self.engine.clone(), &u["toolCall"], &u["options"]));
+                }
+            }
+            "cli_ask_over" => {
+                if self.permission.as_ref().is_some_and(|p| p.rpc_id == u["id"]) {
+                    self.permission = None;
+                }
+            }
             "user_message_chunk" => {
-                let text = crate::checkpoints::without_note(&text_of(&u["content"])).to_string();
+                let text = crate::commands::without_directives(crate::checkpoints::without_note(&text_of(&u["content"]))).to_string();
                 if self.running
                     && u["_meta"]["vouy"]["steering"].is_null()
                     && self.items.iter().rev().find_map(|i| if let Item::User { text, .. } = i { Some(text) } else { None }) == Some(&text)
@@ -400,18 +620,23 @@ impl Session {
             "tool_call" => {
                 self.close_thoughts();
                 let id = u["toolCallId"].as_str().map(str::to_string).unwrap_or_else(|| format!("tool-{}", self.items.len()));
+                if u["name"] == "update_plan" {
+                    self.show_plan(&u["rawInput"]);
+                    return;
+                }
+                let inner = crate::toolkit::unwrap(u["name"].as_str().unwrap_or_default(), &u["rawInput"]);
                 let call = ToolCall {
                     id: id.clone(),
-                    name: u["name"].as_str().unwrap_or_default().into(),
-                    title: u["title"].as_str().or(u["name"].as_str()).unwrap_or("Tool").to_string(),
+                    name: inner.as_ref().map_or_else(|| u["name"].as_str().unwrap_or_default().into(), |i| i.0.clone()),
+                    title: inner.as_ref().map_or_else(|| u["title"].as_str().or(u["name"].as_str()).unwrap_or("Tool").to_string(), |i| format!("Running {}", i.0.replace('_', " "))),
                     kind: u["kind"].as_str().unwrap_or("other").to_string(),
                     status: u["status"].as_str().unwrap_or("pending").to_string(),
-                    input: u["rawInput"].clone(),
+                    input: inner.map_or_else(|| u["rawInput"].clone(), |i| i.1),
                     output: tool_text(&u["content"]),
-                    diffs: tool_diffs(&u["content"]),
+                    diffs: Some(tool_diffs(&u["content"])).filter(|d| !d.is_empty()).unwrap_or_else(|| input_diffs(u["kind"].as_str().unwrap_or_default(), &u["rawInput"])),
                     locations: u["locations"].as_array().into_iter().flatten().filter_map(|l| l["path"].as_str().map(str::to_string)).collect(),
                 };
-                if let Some(slot) = self.items.iter_mut().find(|i| matches!(i, Item::Tool(t) if t.id == id)) {
+                if let Some(slot) = self.items.iter_mut().rev().find(|i| matches!(i, Item::Tool(t) if t.id == id)) {
                     *slot = Item::Tool(call);
                 } else {
                     self.items.push(Item::Tool(call));
@@ -419,7 +644,11 @@ impl Session {
             }
             "tool_call_update" => {
                 let Some(id) = u["toolCallId"].as_str() else { return };
-                let Some(Item::Tool(t)) = self.items.iter_mut().find(|i| matches!(i, Item::Tool(t) if t.id == id)) else { return };
+                if u["name"] == "update_plan" {
+                    self.show_plan(&u["rawInput"]);
+                    return;
+                }
+                let Some(Item::Tool(t)) = self.items.iter_mut().rev().find(|i| matches!(i, Item::Tool(t) if t.id == id)) else { return };
                 if let Some(x) = u["title"].as_str() {
                     t.title = x.into();
                 }
@@ -428,6 +657,13 @@ impl Session {
                 }
                 if !u["rawInput"].is_null() {
                     t.input = u["rawInput"].clone();
+                    if t.diffs.is_empty() {
+                        t.diffs = input_diffs(&t.kind, &t.input);
+                    }
+                }
+                // Nothing was changed.
+                if t.status == "failed" {
+                    t.diffs.clear();
                 }
                 if !u["content"].is_null() {
                     let text = tool_text(&u["content"]);
@@ -442,7 +678,7 @@ impl Session {
                         t.diffs = d;
                     }
                 }
-                let out_scan = t.output.clone();
+                let out_scan = if u["content"].is_null() { String::new() } else { tail(&t.output, 4000).to_string() };
                 if let Some(l) = u["locations"].as_array() {
                     t.locations = l.iter().filter_map(|l| l["path"].as_str().map(str::to_string)).collect();
                 }
@@ -532,4 +768,46 @@ pub fn recover_text(id: &str) -> Vec<Item> {
         items.push_back(item);
     }
     items.into()
+}
+
+#[cfg(all(test, unix))]
+mod bridge_tests {
+    use serde_json::json;
+    use super::*;
+
+    /// What the engine sends for a CLI's turn, cut anywhere, is the CLI's own
+    /// steps in the chat.
+    #[test]
+    fn steps_in_a_thought_become_rows() {
+        let mark = crate::cli_bridge::FRAME_MARK;
+        let step = |v: Value| format!("{mark}{v}{mark}");
+        let whole = format!(
+            "Looking.{}{}More.{}",
+            step(json!({"sessionUpdate": "cli_info", "name": "Claude Code", "model": "opus"})),
+            step(json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Read é", "kind": "read", "status": "in_progress", "rawInput": {"path": "/p/a"}})),
+            step(json!({"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed", "_meta": {"vouy": {"ms": 2000, "tokens": 5}}})),
+        );
+        for size in [1, 7, whole.len()] {
+            let mut s = Session::new("s".into(), "/p".into(), None, Engine::mute());
+            let chars: Vec<char> = whole.chars().collect();
+            for piece in chars.chunks(size) {
+                s.apply(&json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": piece.iter().collect::<String>()}}));
+            }
+            s.apply(&json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done"}}));
+            let shape: Vec<String> = s
+                .items
+                .iter()
+                .map(|i| match i {
+                    Item::Thought { text, .. } => format!("thought {text}"),
+                    Item::Tool(c) => format!("tool {} {}", c.title, c.status),
+                    Item::Agent { text, .. } => format!("agent {text}"),
+                    _ => "other".into(),
+                })
+                .collect();
+            assert_eq!(shape, ["thought Looking.", "tool Read é completed", "thought More.", "agent Done"], "in pieces of {size}");
+            assert_eq!(s.cli, Some(("Claude Code".into(), "opus".into())));
+            assert_eq!(s.details["t"].tokens, Some(5));
+            s.engine.stop();
+        }
+    }
 }

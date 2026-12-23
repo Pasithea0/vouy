@@ -2,6 +2,8 @@ const std = @import("std");
 const agents = @import("core/agents/agents.zig");
 const wait = @import("core/wait/wait.zig");
 const builtin = @import("builtin");
+/// The default gives every thread 256 KB of its own just to report a crash.
+pub const std_options: @import("std").Options = .{ .signal_stack_size = null };
 pub const std_options_FilePermissions: ?type = if (@import("builtin").os.tag == .windows) @import("win_permissions.zig").Permissions else null;
 const build_options = @import("build_options");
 const io_mod = @import("core/shared/io.zig");

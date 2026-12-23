@@ -408,6 +408,12 @@ pub const Delivery = union(enum) {
 /// and takes no message before vouy exits; the sender puts it in its report.
 pub const PostReportError = error{ OutOfMemory, AgentGone, QueueFull, ReceiverRestarting };
 
+pub const SettledSink = struct {
+    context: *anyopaque,
+    /// Runs on the child's slot thread with no lock held.
+    settled_fn: *const fn (*anyopaque, child_id: []const u8) void,
+};
+
 pub const ProgressSink = struct {
     context: *anyopaque,
     publish_fn: *const fn (*anyopaque, types.SubagentStatus) void,
@@ -469,6 +475,9 @@ const parent_closed_approval_feedback = "Your parent closed you before answering
 /// What a subagent reads when the person closed it before its request was answered.
 const user_closed_approval_feedback = "The person closed you before this request was answered. Do not retry it.";
 
+/// What a child reads when the user refuses its request from its chat.
+const user_denied_approval_feedback = "The user refused this request.";
+
 /// What a child reads when vouy ask refuses a request main left unanswered.
 const unanswered_approval_feedback = "Your parent ended its turn without answering, so this request was refused.";
 
@@ -495,6 +504,13 @@ pub const ExecuteOptions = struct {
     progress: ?ProgressSink = null,
     model_capability_resolver: ?model_capabilities.Resolver = null,
     model_override_resolver: ?ModelOverrideResolver = null,
+    /// Who sent the message: `user` for one typed in the subagent's own chat,
+    /// whose work owes the parent a report only as a turn the user typed does
+    /// (`reports.reportable`).
+    started_by: reports.StartedBy = .parent,
+    /// Whether a message may block while a starting work's turn begins. A
+    /// caller that must not block has it wait for the next turn instead.
+    waits_for_start: bool = true,
 };
 
 pub const ManagedExecutionResult = struct {
@@ -517,6 +533,9 @@ pub const Runtime = struct {
     child_runner: ChildRunner,
     /// Where this host's children report, set by its runtime.
     report_sink: ?ReportSink = null,
+    /// Told when a child's work has ended and its state is settled, for a
+    /// client that shows each child's state. Set by its runtime.
+    settled_sink: ?SettledSink = null,
     approvals: approval_registry.Registry,
     authority_resolver: authority.Resolver,
     /// The profile each child started in, for its authority and prompt.
@@ -807,6 +826,99 @@ pub const Runtime = struct {
         return listing;
     }
 
+    /// One subagent as a client shows it: who it is, what it does now, and
+    /// what it waits on.
+    pub const LiveChild = struct {
+        id: []const u8,
+        /// The name its parent gave it, or empty for a one-off, which takes no
+        /// messages.
+        name: []const u8,
+        purpose: []const u8,
+        state: ChildState,
+        last_outcome: ?child_state.Outcome,
+        /// The label of its current tool call, or empty.
+        activity: []const u8 = "",
+        /// What it waits for an approval to run, or empty.
+        approval: []const u8 = "",
+    };
+
+    /// The root's subagents with their live states, in the order they
+    /// started. Allocated in `a`, an arena.
+    pub fn liveChildren(self: *Runtime, a: Allocator) ![]const LiveChild {
+        // Read before the locks below, as in `statusOf`.
+        const calls = try self.managed.currentCalls(a);
+        var out: std.ArrayList(LiveChild) = .empty;
+        {
+            self.admission_mutex.lockUncancelable(io_mod.getIo());
+            defer self.admission_mutex.unlock(io_mod.getIo());
+            const waits = try self.userWaitsLocked(a);
+            var lock = self.managed.state_store.acquireLock();
+            defer lock.release();
+            const registry = try self.managed.state_store.load(a);
+            for (registry.children) |child| {
+                if (self.closingIndexLocked(child.id) != null) continue;
+                var shown: LiveChild = .{
+                    .id = child.id,
+                    .name = child.agentName() orelse "",
+                    .purpose = child.purpose orelse "",
+                    .state = self.childStateLocked(child, waits),
+                    .last_outcome = child.last_outcome,
+                };
+                if (self.isBusyLocked(child.id)) for (calls) |entry| {
+                    if (std.mem.eql(u8, entry.child_id, child.id)) shown.activity = try a.dupe(u8, entry.call.label());
+                };
+                try out.append(a, shown);
+            }
+        }
+        for (out.items) |*shown| {
+            const pending = (try self.approvals.firstPendingForChild(a, shown.id)) orelse {
+                // Answered, and its turn has not gone on yet.
+                if (shown.state == .awaiting_approval) shown.state = .working;
+                continue;
+            };
+            shown.approval = pending.request.view().label;
+        }
+        return out.items;
+    }
+
+    /// The user stopped child `child_id` from its chat in a client: its turn
+    /// ends and the messages waiting for it are dropped. A work its parent
+    /// started still reports, and says the user stopped it. False when it was
+    /// not working.
+    pub fn stopForUser(self: *Runtime, child_id: []const u8) bool {
+        const stopped = blk: {
+            self.admission_mutex.lockUncancelable(io_mod.getIo());
+            defer self.admission_mutex.unlock(io_mod.getIo());
+            const dropped = self.dropPendingLocked(child_id, "stopped_by_user");
+            self.noteUserDropLocked(child_id, dropped, false);
+            break :blk self.managed.stopByUser(child_id);
+        };
+        self.refuseAfterCancel(child_id, stopped_approval_feedback);
+        debug_trace.eventf("mailbox", "stop", .{}, "target={s} by=user running={}", .{ child_id, stopped });
+        return stopped;
+    }
+
+    /// The user answers, from its chat in a client, the approval child
+    /// `child_id` waits on. It is the user's own yes, so nothing checks it
+    /// again. False when nothing waits.
+    pub fn answerForUser(self: *Runtime, child_id: []const u8, allow: bool) !bool {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const pending = (try self.approvals.firstPendingForChild(arena.allocator(), child_id)) orelse return false;
+        const resolution = self.approvals.resolve(
+            pending.request_id,
+            child_id,
+            if (allow) .once else .deny,
+            if (allow) null else user_denied_approval_feedback,
+            io_mod.milliTimestamp(),
+        ) catch |err| switch (err) {
+            error.RequestNotFound => return false,
+            else => |other| return other,
+        };
+        debug_trace.eventf("mailbox", "approval_answered", .{}, "child={s} by=user allow={} taken={}", .{ child_id, allow, resolution == .accepted });
+        return resolution == .accepted;
+    }
+
     pub fn freeChildListing(alloc: Allocator, listing: []ChildListing) void {
         for (listing) |entry| freeListed(alloc, entry);
         alloc.free(listing);
@@ -1075,18 +1187,22 @@ pub const Runtime = struct {
                         // `queuePendingLocked` refuses to queue it
                         // (`tests/tla/recovery/RestartWait.tla` NoMailLostAtExit).
                         var turned_away = false;
+                        const author: worker_runtime.MessageAuthor = switch (options.started_by) {
+                            .user => .user,
+                            .parent, .child => .parent,
+                        };
                         if (!self.hasPendingLocked(target.child_id) and !self.inTurnWorkLocked(target.child_id)) {
                             // Read before `steer`, so a change of the start
                             // after it ends the wait below.
                             var seen = self.managed.startChanges();
-                            var result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, request.message.message);
+                            var result = try self.managed.steerFrom(author, target.child_id, target.work_id, operation_id, fingerprint, request.message.message);
                             // The work main started has not begun its turn: wait
                             // for it with the lock released, so other calls and
                             // ends go on, then send the message into that turn
                             // (`tests/tla/subagent/StopMessage.tla`
                             // JoinsStartingWork). Only a stuck start reaches the
                             // limit, which leaves the message for the next turn.
-                            if (result == .starting) {
+                            if (result == .starting and options.waits_for_start) {
                                 var start_wait: StartWait = .{ .child_id = target.child_id };
                                 try self.start_waits.append(self.alloc, &start_wait);
                                 defer self.removeStartWaitLocked(&start_wait);
@@ -1124,7 +1240,7 @@ pub const Runtime = struct {
                                         result = .waiting;
                                         break;
                                     }
-                                    result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, request.message.message);
+                                    result = try self.managed.steerFrom(author, target.child_id, target.work_id, operation_id, fingerprint, request.message.message);
                                 }
                             }
                             switch (result) {
@@ -1696,6 +1812,7 @@ pub const Runtime = struct {
         if (end_test_controls.settleArmed()) end_test_controls.holdBeforeSettle(end.child_id);
         const next = self.settleEnd(end, &posted);
         if (!posted) self.nudgeWaiter();
+        if (self.settled_sink) |sink| sink.settled_fn(sink.context, end.child_id);
         return next;
     }
 
@@ -2569,6 +2686,8 @@ pub const Runtime = struct {
             std.mem.swap([]u8, &head.work.root_user_intent_context, &next.work.root_user_intent_context);
             std.mem.swap([][]u8, &head.work.root_user_messages, &next.work.root_user_messages);
             std.mem.swap(bool, &head.work.root_user_evidence_complete, &next.work.root_user_evidence_complete);
+            // A turn that holds a message of the parent's owes its report.
+            if (next.work.started_by != .user) head.work.started_by = next.work.started_by;
             debug_trace.eventf("mailbox", "absorbed", .{}, "child={s} work_id={s} into={s}", .{ head.child_id, next.work.id, head.work.id });
             var absorbed = self.takePendingLocked(index);
             self.forgetCallLocked(absorbed.work.id);
@@ -3048,7 +3167,7 @@ pub const Runtime = struct {
     }
 
     /// What a subagent is doing, as `status` says it.
-    const ChildState = enum {
+    pub const ChildState = enum {
         awaiting_approval,
         awaiting_answer,
         working,
@@ -12495,6 +12614,7 @@ fn makeManagedWork(
         .root_user_evidence_complete = options.root_user_evidence_complete,
         .permission_mode = options.parent_permission_mode,
         .created_at_ms = options.timestamp_ms,
+        .started_by = options.started_by,
     };
 }
 

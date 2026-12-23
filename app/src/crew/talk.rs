@@ -32,13 +32,15 @@ pub enum Feel {
     Laugh,
     Thanks,
     Question,
+    Wow,
+    Party,
 }
 
 impl Feel {
-    pub const ALL: [Feel; 5] = [Feel::Like, Feel::Love, Feel::Laugh, Feel::Thanks, Feel::Question];
+    pub const ALL: [Feel; 7] = [Feel::Love, Feel::Like, Feel::Laugh, Feel::Wow, Feel::Party, Feel::Thanks, Feel::Question];
 
     pub fn key(self) -> &'static str {
-        ["like", "love", "laugh", "thanks", "question"][self as usize]
+        ["like", "love", "laugh", "thanks", "question", "wow", "party"][self as usize]
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
@@ -46,7 +48,7 @@ impl Feel {
     }
 
     pub fn emoji(self) -> &'static str {
-        ["👍", "❤️", "😂", "🙏", "❓"][self as usize]
+        ["👍", "❤️", "😂", "🙏", "❓", "😮", "🎉"][self as usize]
     }
 }
 
@@ -85,6 +87,13 @@ impl Talk {
         let firsts = || self.messages.iter().rev().filter(|m| m.first);
         let answered = firsts().next().is_none_or(|last| self.user_ms > last.ts_ms && now.saturating_sub(last.ts_ms) >= FIRST_GAP);
         !person_busy && answered && firsts().take_while(|m| now.saturating_sub(m.ts_ms) < DAY).count() < FIRST_PER_DAY
+    }
+
+    /// Whether teammates have reacted to the person a lot lately. People tap a
+    /// reaction now and then, not under every message.
+    pub fn reacted_enough(&self) -> bool {
+        let lately = self.messages.iter().rev().filter(|m| m.from_bot.is_none()).skip(1).take(4);
+        lately.filter(|m| m.reactions.iter().any(|(who, _)| who != YOU)).count() >= 2
     }
 
     pub fn told_about(&self, about: &str) -> bool {
@@ -135,6 +144,13 @@ fn speaker(m: &CrewMessage, cast: &[BotProfile]) -> String {
         None if from_vouy(m) => "Vouy".into(),
         None => "User".into(),
     }
+}
+
+/// How long someone takes to type `text`, in milliseconds. `seed` keeps two
+/// messages of the same length from taking exactly as long.
+pub fn typing_ms(text: &str, seed: &str) -> u64 {
+    let jitter = seed.bytes().fold(7u64, |a, b| a.wrapping_mul(31).wrapping_add(b as u64)) % 500;
+    (450 + text.chars().count() as u64 * 14).min(2200) + jitter
 }
 
 /// What a teammate's raw answer comes to.
@@ -345,7 +361,7 @@ impl Facts {
         let project = self.project.as_ref().map(|p| format!("Project folder: {}", clip(&clean(p), 300))).unwrap_or_else(|| "The user has not chosen a project folder.".into());
         let mut lines = vec![project];
         lines.extend(self.running.iter().map(|r| format!("Running now: {r}")));
-        lines.extend(self.relay.iter().map(|r| format!("Last relay: {r}")));
+        lines.extend(self.relay.iter().map(|r| format!("Last team task: {r}")));
         lines.extend(self.work.iter().map(|w| format!("Uncommitted edits: {w}")));
         lines.join("\n")
     }
@@ -397,10 +413,10 @@ pub fn system(bot: &BotProfile, cast: &[BotProfile]) -> String {
         s.push_str(&format!("The user asked this of you: {}\n", clip(bot.personality.trim(), relay::EXTRA_CAP)));
     }
     s.push_str(
-        "Write like a person in a chat: one to three short sentences in the user's language, plain words, no headings, no em dashes, no sign-off, no name in front. A blank line starts a new message, so use at most two.\n\
-         You are only chatting. You can read and search the project when the answer depends on it, but edits and commands are blocked here. Never say that you did, ran, tested or saw something unless it is written below or you read it just now. If you don't know, say so.\n\
-         If the user wants work done, say in a sentence how you would go about it and end with one line [[task:the goal in one sentence]]. That gives them a button to start it. Use it only for real work.\n\
-         If their message earns a reaction, the first line may be [[react:like]], or love, laugh, thanks or question in place of like. Most messages need none. A reaction with no words after it is a fine answer to a thank you.",
+        "Text like a coworker you get along with. Usually one sentence, three at most, in the user's language. Say the answer first. Contractions and half sentences are fine. No headings, lists, em dashes, sign-off or name in front. Don't repeat the question, praise it, sum up, or offer more help at the end. Match their mood: a short hello gets a short hello. A blank line starts a second message; use one only when a person would send two.\n\
+         You are only chatting. You may read and search the project when the answer depends on it, but edits and commands are blocked here. Never say that you did, ran, tested or saw something unless it is written below or you read it just now. If you don't know, say so.\n\
+         If the user wants work done, say in a sentence how you'd go about it and end with one line [[task:the goal in one sentence]]. That gives them a button to start it. Only for real work.\n\
+         You may tap a reaction by starting with the line [[react:love]], or like, laugh, wow, party, thanks or question in place of love. Do it when you'd really feel it, like good news, a joke or a thank you, and rarely otherwise. When nothing needs saying, the reaction alone is a full answer.",
     );
     s
 }
@@ -423,7 +439,7 @@ pub fn prompt(facts: &Facts, talk: &Talk, cast: &[BotProfile], message: &CrewMes
     }
     s.push_str(&format!("\n\nNew message from the user:\n{}", clip(message.text.trim(), MESSAGE_CAP)));
     if !after.is_empty() {
-        s.push_str(&format!("\n\nAlready answered by:\n{}\nAdd only what they missed, or agree in a few words.", after.join("\n")));
+        s.push_str(&format!("\n\nAlready answered by:\n{}\nAdd only what they missed. If they missed nothing, answer with just a reaction.", after.join("\n")));
     }
     s
 }
@@ -454,7 +470,7 @@ fn short(goal: &str) -> String {
 
 /// What to say when a relay ended. Nothing when the person stopped it.
 pub fn relay_opener(r: &Relay) -> Option<Opener> {
-    let goal = short(&r.goal);
+    let goal = short(&r.heading());
     let last = r.legs.last()?;
     let mate = &r.mates[last.mate];
     let text = match &r.state {
@@ -486,7 +502,7 @@ pub fn relay_opener(r: &Relay) -> Option<Opener> {
 /// For the relay Vouy left in the middle of a leg, once the person is back.
 pub fn cut_off_opener(r: &Relay) -> Option<Opener> {
     let mate = r.runner().filter(|_| r.cut_off)?;
-    Some(Opener { bot: mate.id.clone(), text: crate::tf!("Vouy closed while I was working on \"{goal}\". Open the relay and I can run that part again.", goal = short(&r.goal)), about: r.id.clone() })
+    Some(Opener { bot: mate.id.clone(), text: crate::tf!("Vouy closed while I was working on \"{goal}\". Open the task and I can run that part again.", goal = short(&r.heading())), about: r.id.clone() })
 }
 
 /// For edits that have rested a while without a commit.

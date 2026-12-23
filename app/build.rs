@@ -84,6 +84,7 @@ fn build_apple_preview(manifest: &PathBuf) {
     println!("cargo:rerun-if-changed=apple/preview.swift");
     println!("cargo:rerun-if-changed=apple/glide_hud.swift");
     println!("cargo:rerun-if-changed=apple/pet.swift");
+    println!("cargo:rerun-if-changed=apple/window_glass.swift");
     println!("cargo:rerun-if-changed=apple/objc_try.m");
     let query = |program: &str, args: &[&str]| -> Option<String> {
         let out = Command::new(program).args(args).output().ok()?;
@@ -114,6 +115,7 @@ fn build_apple_preview(manifest: &PathBuf) {
         .arg(&source)
         .arg(&glide_source)
         .arg(manifest.join("apple/pet.swift"))
+        .arg(manifest.join("apple/window_glass.swift"))
         .arg("-o")
         .arg(out.join("libvouypreview.a"))
         .status();
@@ -156,7 +158,7 @@ fn build_apple_preview(manifest: &PathBuf) {
     if let Some(dir) = toolchain_libs {
         println!("cargo:rustc-link-search=native={}", dir.display());
     }
-    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+    swift_rpath();
     println!("cargo:rustc-link-arg=-Wl,-framework,WebKit");
     println!("cargo:rustc-link-arg=-Wl,-framework,UserNotifications");
     println!("cargo:rustc-link-arg=-Wl,-framework,AppKit");
@@ -214,7 +216,13 @@ fn build_apple_fm(manifest: &PathBuf) {
     if let Some(dir) = toolchain_libs {
         println!("cargo:rustc-link-search=native={}", dir.display());
     }
-    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+    swift_rpath();
     println!("cargo:rustc-link-arg=-Wl,-weak_framework,FoundationModels");
     println!("cargo:rustc-link-arg=-Wl,-framework,Foundation");
+}
+
+/// Two Swift libraries need this path, and the linker warns when it is given twice.
+fn swift_rpath() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift"));
 }

@@ -16,7 +16,9 @@ pub enum Incoming {
 
 pub struct Engine {
     pub key: u64,
-    stdin: Mutex<Option<ChildStdin>>,
+    /// Lines for the engine's input. A thread of their own writes them: the pipe
+    /// is full while the engine is busy, and the window must not wait for it.
+    lines: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
     child: Mutex<Child>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
     next: AtomicU64,
@@ -35,6 +37,7 @@ pub fn binary() -> PathBuf {
 }
 
 pub fn silent_cmd<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
@@ -136,7 +139,28 @@ fn environment() -> Vec<(String, String)> {
     env
 }
 
+/// Writes what it is sent, in order, and closes the input once nobody sends.
+fn writer(mut stdin: ChildStdin) -> std::sync::mpsc::Sender<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        for line in rx {
+            if stdin.write_all(&line).and_then(|()| stdin.flush()).is_err() {
+                break;
+            }
+        }
+    });
+    tx
+}
+
 impl Engine {
+    /// An engine that answers nothing.
+    #[cfg(all(test, unix))]
+    pub fn mute() -> Arc<Self> {
+        let mut child = std::process::Command::new("sleep").arg("20").stdin(Stdio::piped()).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        Arc::new(Self { key: 0, lines: Mutex::new(Some(writer(stdin))), child: Mutex::new(child), pending: Arc::default(), next: AtomicU64::new(1), stderr: Arc::default(), memory: Mutex::default() })
+    }
+
     pub fn spawn(tx: mpsc::UnboundedSender<(u64, Incoming)>) -> Result<Arc<Self>, String> {
         let mut child = command()
             .arg("acp")
@@ -152,7 +176,7 @@ impl Engine {
         let key = KEYS.fetch_add(1, Ordering::Relaxed);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> = Arc::default();
         let stderr = Arc::new(Mutex::new(String::new()));
-        let engine = Arc::new(Self { key, stdin: Mutex::new(Some(stdin)), child: Mutex::new(child), pending: pending.clone(), next: AtomicU64::new(1), stderr: stderr.clone(), memory: Mutex::default() });
+        let engine = Arc::new(Self { key, lines: Mutex::new(Some(writer(stdin))), child: Mutex::new(child), pending: pending.clone(), next: AtomicU64::new(1), stderr: stderr.clone(), memory: Mutex::default() });
         {
             let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
             live.retain(|e| e.strong_count() > 0);
@@ -228,10 +252,8 @@ impl Engine {
     fn send(&self, msg: Value) -> std::io::Result<()> {
         let mut line = serde_json::to_vec(&msg)?;
         line.push(b'\n');
-        let mut stdin = self.stdin.lock().unwrap();
-        let stdin = stdin.as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?;
-        stdin.write_all(&line)?;
-        stdin.flush()
+        let lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        lines.as_ref().and_then(|l| l.send(line).ok()).ok_or(std::io::ErrorKind::BrokenPipe.into())
     }
 
     pub fn call(&self, method: &str, params: Value) -> oneshot::Receiver<Result<Value, String>> {
@@ -270,39 +292,16 @@ impl Engine {
     pub async fn initialize(&self, cwd: &str) -> Result<Value, String> {
         let memory = crate::memory::host_instructions(cwd);
         *self.memory.lock().unwrap() = (cwd.to_string(), memory.clone());
-        let mut tools = vec![
-            todo_tool(),
-            bg_task_tool(),
-            browser_inspect_tool(),
-            browser_screenshot_tool(),
-            preview_audit_tool(),
-            font_pair_search_tool(),
-            motion_preset_tool(),
-            generate_icon_svg_tool(),
-            reference_search_tool(),
-            folio_tool(),
-            memory_manage_tool(),
-            media_generate_tool(),
-            document_create_tool(),
-            tides_tool(),
-            attention_tool(),
-        ];
-        if crate::config::agent_team_enabled() { tools.push(team_ask_tool()); }
-        if crate::config::crew_beta_enabled() { tools.push(crew_delegate_tool()); }
-        if crate::config::computer_use_enabled() { tools.push(computer_use_tool()); }
-        if crate::ios_sim::available() {
-            tools.push(ios_simulator_tool());
-        }
-        if cfg!(target_os = "macos") {
-            tools.push(imessage_send_tool());
-            tools.push(email_send_tool());
-            tools.push(voice_call_tool());
-        }
+        let (tell, told) = oneshot::channel();
+        let folder = cwd.to_string();
+        std::thread::spawn(move || tell.send(crate::toolkit::icloud_note(&folder)));
+        let cloud = told.await.unwrap_or_default();
+        let tools = tools();
         self.request(
             "initialize",
             json!({
                 "protocolVersion": 1,
-                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false, "session": {"notices": {}}, "_meta": {"vouy": {"configOptionUpdates": true}}, "libvouy": {"tools": tools, "instructions": format!("{HOST_INSTRUCTIONS}{}{}", if crate::config::persistent_mode_enabled() { PERSISTENT_INSTRUCTIONS } else { "" }, memory)}},
+                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false, "session": {"notices": {}}, "_meta": {"vouy": {"configOptionUpdates": true}}, "libvouy": {"tools": tools, "instructions": format!("{HOST_INSTRUCTIONS}{}{}{cloud}{}{memory}", telegram_note(), if crate::config::persistent_mode_enabled() { PERSISTENT_INSTRUCTIONS } else { "" }, crate::toolkit::menu(cwd))}},
                 "clientInfo": {"name": "vouy-app", "title": "Vouy", "version": env!("CARGO_PKG_VERSION")}
             }),
         )
@@ -318,9 +317,7 @@ impl Engine {
     pub fn stop(&self) {
         // Closing its input lets the engine save and end the commands it is
         // running. Killed outright, it left them behind.
-        if let Ok(mut stdin) = self.stdin.try_lock() {
-            stdin.take();
-        }
+        self.lines.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Ok(mut child) = self.child.lock() {
             crate::lifeline::close_child(&mut child, std::time::Duration::from_millis(1500));
         }
@@ -345,10 +342,33 @@ impl Drop for Engine {
     }
 }
 
+/// Vouy's own tools, sent with every request, so each word here costs again and again.
+fn tools() -> Vec<Value> {
+    let mut tools = vec![
+        bg_task_tool(),
+        browser_inspect_tool(),
+        browser_screenshot_tool(),
+        memory_manage_tool(),
+        media_generate_tool(),
+        document_create_tool(),
+        tides_tool(),
+        crate::toolkit::tool(),
+    ];
+    if crate::config::agent_team_enabled() { tools.push(team_ask_tool()); }
+    if crate::config::crew_beta_enabled() { tools.push(crew_delegate_tool()); }
+    if crate::config::computer_use_enabled() { tools.push(computer_use_tool()); }
+    if cfg!(target_os = "macos") {
+        tools.push(imessage_send_tool());
+        tools.push(email_send_tool());
+        tools.push(voice_call_tool());
+    }
+    tools
+}
+
 fn bg_task_tool() -> Value {
     json!({
         "name": "bg_task",
-        "description": "Run a long-running shell command in the background so you can do other tasks concurrently, then check status or wait for it to finish. Actions: start (command, optional cwd), status (task_id), wait (task_id, optional timeout_secs), stop (task_id), list.",
+        "description": "Run a server, watcher or build of over a minute in the background. start (command, cwd), status, wait (timeout_secs), stop (task_id), list.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -363,38 +383,14 @@ fn bg_task_tool() -> Value {
     })
 }
 
-fn todo_tool() -> Value {
-    json!({
-        "name": "todo",
-        "description": "Keep a short visible checklist for multi-step work. Use for complex work only. Combine completed and newly started steps in one update. Skip unchanged lists. Send the whole list each time. Exactly one item is in_progress while working.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "items": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "content": {"type": "string"},
-                            "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}
-                        },
-                        "required": ["content", "status"]
-                    }
-                }
-            },
-            "required": ["items"]
-        }
-    })
-}
-
 fn browser_inspect_tool() -> Value {
     json!({
         "name": "browser_inspect",
-        "description": "Inspect the app's built-in Browser preview. Returns the current URL, page title, headings, visible text summary, and captured browser console logs and JavaScript errors.",
+        "description": "Page title, headings, text, console logs and errors of the built-in browser.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "url": {"type": "string", "description": "Optional URL to load in the built-in browser before inspecting."}
+                "url": {"type": "string", "description": "Load this first."}
             }
         }
     })
@@ -403,7 +399,7 @@ fn browser_inspect_tool() -> Value {
 fn browser_screenshot_tool() -> Value {
     json!({
         "name": "browser_screenshot",
-        "description": "Capture a PNG screenshot of the app's built-in Browser preview and return the saved file path along with the current URL and console error count.",
+        "description": "Save a PNG of the built-in browser and return its path.",
         "inputSchema": {
             "type": "object",
             "properties": {}
@@ -411,105 +407,17 @@ fn browser_screenshot_tool() -> Value {
     })
 }
 
-fn preview_audit_tool() -> Value {
-    json!({
-        "name": "preview_audit",
-        "description": "Render a URL offscreen at desktop (1440x900) and mobile (390x844) viewports without disturbing the user's sidebar preview. Returns inline PNG screenshots plus DOM audit metrics (horizontal overflow, scroll height, broken images, loaded fonts, headings, and JS console errors) for visual self-review.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "url": {"type": "string", "description": "URL to audit (defaults to the current built-in preview URL if omitted)."},
-                "wait_ms": {"type": "integer", "description": "Optional milliseconds to wait after page load before measuring and snapshotting (default 600, max 5000)."}
-            }
-        }
-    })
-}
-
-fn font_pair_search_tool() -> Value {
-    json!({
-        "name": "font_pair_search",
-        "description": "Return distinctive non-AI foundry font pairings (Fontshare / Uncut / rare Google gems) by mood.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "mood": { "type": "string", "description": "Optional mood keyword (editorial, minimal, luxury, poster, experimental, warm)." }
-            }
-        }
-    })
-}
-
-fn motion_preset_tool() -> Value {
-    json!({
-        "name": "motion_preset",
-        "description": "Return verified 60fps GPU-safe motion primitives inspired by Memorables Vault.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "name": { "type": "string", "description": "Preset name or omit to list all." }
-            }
-        }
-    })
-}
-
-fn generate_icon_svg_tool() -> Value {
-    json!({
-        "name": "generate_icon_svg",
-        "description": "Generate a bespoke geometric SVG icon with unified 1.5 stroke and zero Lucide dependency.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "name": { "type": "string" },
-                "size": { "type": "integer" }
-            },
-            "required": ["name"]
-        }
-    })
-}
-
-fn reference_search_tool() -> Value {
-    json!({
-        "name": "reference_search",
-        "description": "Search the local 1,053-work Memorables design catalog by keyword for real visual inspiration.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": { "type": "string" },
-                "limit": { "type": "integer" }
-            },
-            "required": ["query"]
-        }
-    })
-}
-
-fn folio_tool() -> Value {
-    json!({
-        "name": "folio",
-        "description": "Create, update, list, or delete a Folio (a rich interactive side-panel document, MDX page, HTML app, chart, table/spreadsheet, presentation deck, diagram, code diff, 3D model, media preview, or terminal output) beside the chat.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["create", "update", "list", "delete"]},
-                "id": {"type": "string"},
-                "title": {"type": "string"},
-                "kind": {"type": "string", "enum": ["markdown", "mdx", "code", "html", "chart", "table", "spreadsheet", "presentation", "diagram", "diff", "3d", "media", "terminal"]},
-                "content": {"type": "string"}
-            },
-            "required": ["action"]
-        }
-    })
-}
-
 fn crew_delegate_tool() -> Value {
     json!({
         "name": "crew_delegate",
-        "description": "Use only for independent work. Give each agent a distinct scope and verification target. Delegate a focused subtask to specialized Crew agents (or automatically select the best-matching Crew agent by role and specialty). Actions: list, delegate.",
+        "description": "Give an independent subtask to Crew teammates, picked by role when no agent is named. Give each a separate scope and a way to check it. Actions: list, delegate.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["list", "delegate"]},
-                "agent": {"type": "string", "description": "Optional specific Crew agent name or id."},
-                "agents": {"type": "array", "items": {"type": "string"}, "description": "Optional list of Crew agents to run concurrently in parallel."},
-                "task": {"type": "string", "description": "Clear, self-contained subtask prompt with expected deliverable."}
+                "agent": {"type": "string"},
+                "agents": {"type": "array", "items": {"type": "string"}, "description": "Several at once."},
+                "task": {"type": "string", "description": "A self-contained brief with the expected result."}
             },
             "required": ["action"]
         }
@@ -519,7 +427,7 @@ fn crew_delegate_tool() -> Value {
 fn memory_manage_tool() -> Value {
     json!({
         "name": "memory_manage",
-        "description": "Inspect, search, store, update, enable/disable, or delete persistent global and project-scoped memories across sessions. Never store API keys, tokens, or secrets.",
+        "description": "List, search, add, update, toggle or delete what Vouy remembers across chats, for this project or everywhere. Never store keys or secrets.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -541,7 +449,7 @@ fn memory_manage_tool() -> Value {
 fn media_generate_tool() -> Value {
     json!({
         "name": "media_generate",
-        "description": "Use image_search to find existing images on Wikimedia Commons. Generate images, audio/speech, or video via configured multimodal providers (routes automatically when the active chat model lacks native support; reports honestly if unconfigured).",
+        "description": "image_search finds existing pictures on Wikimedia Commons. image, audio (speech) and video are generated with the user's provider.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -559,7 +467,7 @@ fn media_generate_tool() -> Value {
 fn document_create_tool() -> Value {
     json!({
         "name": "document_create",
-        "description": "Create real structured documents, interactive HTML presentations/slides, CSV spreadsheets, SVG charts, or 3D OBJ models on disk.",
+        "description": "Write a document, HTML slides, CSV, SVG chart or OBJ model to disk.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -578,7 +486,7 @@ fn document_create_tool() -> Value {
 fn team_ask_tool() -> Value {
     json!({
         "name": "team_ask",
-        "description": "Consult up to 12 distinct models in parallel for architecture, review, or multi-perspective answers. Send minimal evidence, never the full transcript.",
+        "description": "Ask up to 12 models at once for a second opinion on a hard decision or review. Send only the evidence they need.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -593,7 +501,7 @@ fn team_ask_tool() -> Value {
 fn computer_use_tool() -> Value {
     let mut tool = json!({
         "name": "computer_use",
-        "description": "Control the desktop: any app, window or browser. Start with inspect_state (active window, open windows, clickable elements); it is much cheaper than a screenshot. Put a known sequence of steps in one batch call. click_text clicks a visible label. screenshot returns an image path: open it with read_file only when layout matters. callout, highlight, point and pill show the user something on screen. applescript is macOS only. Coordinates are 0..1 or screen pixels.",
+        "description": "Control the desktop. Start with inspect_state (windows and clickable elements), which is far cheaper than a screenshot. Put a known sequence in one batch (actions). click_text clicks a visible label. screenshot returns a path; open it only when layout matters. callout, highlight, point and pill show the user something. applescript is macOS only. x, y are 0..1 or pixels.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -610,18 +518,10 @@ fn computer_use_tool() -> Value {
                     ]
                 },
                 "continue_on_error": {"type": "boolean"},
-                "app": {"type": "string", "description": "App or window name/class (e.g. 'firefox', 'chrome', 'konsole', 'files')."},
+                "app": {"type": "string"},
                 "title": {"type": "string"},
                 "window_op": {"type": "string", "enum": ["focus", "activate", "maximize", "minimize", "close", "move_resize"]},
-                "bounds": {
-                    "type": "object",
-                    "properties": {
-                        "x": {"type": "integer"},
-                        "y": {"type": "integer"},
-                        "width": {"type": "integer"},
-                        "height": {"type": "integer"}
-                    }
-                },
+                "bounds": {"type": "object", "description": "x, y, width, height"},
                 "browser": {"type": "string"},
                 "browser_action": {
                     "type": "string",
@@ -630,18 +530,18 @@ fn computer_use_tool() -> Value {
                 "url": {"type": "string"},
                 "x": {"type": "number"},
                 "y": {"type": "number"},
-                "w": {"type": "number", "description": "Box width for callout or highlight."},
-                "h": {"type": "number", "description": "Box height for callout or highlight."},
+                "w": {"type": "number"},
+                "h": {"type": "number"},
                 "to_x": {"type": "number"},
                 "to_y": {"type": "number"},
-                "text": {"type": "string", "description": "Text to type, search, copy, match in click_text, or show in pill/callout."},
-                "combo": {"type": "string", "description": "Such as 'return', 'ctrl+l', 'alt+left'."},
+                "text": {"type": "string"},
+                "combo": {"type": "string", "description": "'return', 'ctrl+l'"},
                 "dx": {"type": "integer"},
                 "dy": {"type": "integer"},
-                "ms": {"type": "integer", "description": "10..10000"},
-                "ttl": {"type": "number", "description": "Seconds a pill or callout stays (default 5.5)."},
-                "max_width": {"type": "integer", "description": "Screenshot width (default 1280)."},
-                "max_items": {"type": "integer", "description": "Max UI elements. Use a small value for a quick check; increase it when a control is missing. On Linux inspect_state accepts 0 for windows only."},
+                "ms": {"type": "integer"},
+                "ttl": {"type": "number"},
+                "max_width": {"type": "integer"},
+                "max_items": {"type": "integer", "description": "UI elements to list; raise it when a control is missing."},
                 "script": {"type": "string"}
             },
             "required": ["action"]
@@ -649,7 +549,7 @@ fn computer_use_tool() -> Value {
     });
     tool["inputSchema"]["properties"]["actions"] = json!({
         "type": "array",
-        "description": "Ordered steps, each with an action and its arguments, e.g. [{\"action\":\"wait\",\"ms\":500}].",
+        "description": "Steps for batch, each with action and its arguments.",
         "maxItems": 32,
         "items": {"type": "object", "required": ["action"]}
     });
@@ -659,12 +559,12 @@ fn computer_use_tool() -> Value {
 fn imessage_send_tool() -> Value {
     json!({
         "name": "imessage_send",
-        "description": "Send a short, natural, human-like iMessage (and optional image or screenshot attachment) to the user's configured Mac Messages contact.",
+        "description": "Send the user a short, natural iMessage, with an optional image.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "message": {"type": "string", "description": "Short conversational text message phrased like a human teammate."},
-                "image_path": {"type": "string", "description": "Optional absolute path to an image or screenshot file to attach."}
+                "message": {"type": "string"},
+                "image_path": {"type": "string"}
             },
             "required": ["message"]
         }
@@ -674,12 +574,12 @@ fn imessage_send_tool() -> Value {
 fn email_send_tool() -> Value {
     json!({
         "name": "email_send",
-        "description": "Send a short, natural email through Apple Mail to the user's configured email addresses.",
+        "description": "Email the user's own addresses through Apple Mail. Keep it short and natural.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "subject": {"type": "string"},
-                "message": {"type": "string", "description": "Short conversational body written like a human teammate."}
+                "message": {"type": "string"}
             },
             "required": ["message"]
         }
@@ -689,31 +589,12 @@ fn email_send_tool() -> Value {
 fn voice_call_tool() -> Value {
     json!({
         "name": "voice_call",
-        "description": "Start a macOS FaceTime Audio call to the user, speak a short message locally on the Mac, or check local voice and iMessage bridge status.",
+        "description": "Call the user on FaceTime Audio, speak on this Mac, or check that calling is set up.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["call", "speak", "status"]},
-                "message": {"type": "string", "description": "Optional short text to speak locally."}
-            },
-            "required": ["action"]
-        }
-    })
-}
-
-fn ios_simulator_tool() -> Value {
-    json!({
-        "name": "ios_simulator",
-        "description": "Control Xcode iOS Simulators on macOS and show the live iPhone preview in Vouy's sidebar. Actions: list, boot, shutdown, screenshot (returns PNG path), open_url, install (app_path), launch (bundle_id).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["list", "boot", "shutdown", "screenshot", "open_url", "install", "launch"]},
-                "udid": {"type": "string"},
-                "device": {"type": "string", "description": "Optional device name substring, e.g. 'iPhone 17 Pro'"},
-                "url": {"type": "string"},
-                "app_path": {"type": "string"},
-                "bundle_id": {"type": "string"}
+                "message": {"type": "string"}
             },
             "required": ["action"]
         }
@@ -723,7 +604,7 @@ fn ios_simulator_tool() -> Value {
 fn tides_tool() -> Value {
     json!({
         "name": "tides",
-        "description": "Manage Vouy's native scheduled Tides automations. Actions: list, create (name, prompt, optional schedule/cwd/access/model), run (id or name), pause (id or name), resume (id or name), delete (id or name), set_access (id or name, access: 'workspace' | 'full' | 'readonly').",
+        "description": "Scheduled automations. create needs name and prompt; run, pause, resume, delete and set_access take an id or name.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -731,49 +612,10 @@ fn tides_tool() -> Value {
                 "id": {"type": "string"},
                 "name": {"type": "string"},
                 "prompt": {"type": "string"},
-                "schedule": {"type": "string", "description": "Schedule expression (e.g. 'daily 09:00', 'every 2h', 'weekdays 08:30', or cron)."},
+                "schedule": {"type": "string", "description": "'daily 09:00', 'every 2h', 'weekdays 08:30' or cron."},
                 "cwd": {"type": "string"},
                 "access": {"type": "string", "enum": ["workspace", "full", "readonly"]},
                 "model": {"type": "string"}
-            },
-            "required": ["action"]
-        }
-    })
-}
-
-fn attention_tool() -> Value {
-    json!({
-        "name": "attention",
-        "description": "Read and update Vouy's native My Attention workspace (tasks, Markdown pages, and structured table/kanban databases). Actions: summary, list_tasks, add_task, update_task, toggle_task, delete_task, list_pages, create_page, update_page, delete_page, list_dbs, create_db, add_row, update_row, delete_row.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": [
-                        "summary",
-                        "list_tasks", "add_task", "update_task", "toggle_task", "delete_task",
-                        "list_pages", "create_page", "update_page", "delete_page",
-                        "list_dbs", "create_db", "add_row", "update_row", "delete_row"
-                    ]
-                },
-                "id": {"type": "integer"},
-                "db_id": {"type": "integer"},
-                "page_id": {"type": "integer"},
-                "parent_id": {"type": "integer"},
-                "title": {"type": "string"},
-                "name": {"type": "string"},
-                "status": {"type": "string"},
-                "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]},
-                "due_date": {"type": "string"},
-                "tags": {"type": "string"},
-                "notes": {"type": "string"},
-                "icon": {"type": "string"},
-                "content_md": {"type": "string"},
-                "pinned": {"type": "boolean"},
-                "view_mode": {"type": "string", "enum": ["table", "board"]},
-                "columns": {"type": "array", "items": {"type": "string"}},
-                "cells": {"type": "array", "items": {"type": "string"}}
             },
             "required": ["action"]
         }
@@ -784,4 +626,45 @@ pub const FOLLOWUP_TAG: &str = "[[followups:";
 
 const PERSISTENT_INSTRUCTIONS: &str = " Persistent mode is ON: work autonomously end-to-end without stopping for routine check-ins, diagnose and fix build or test failures yourself, and only stop when the task is verified complete or truly blocked on user input.";
 
-const HOST_INSTRUCTIONS: &str = "Answer directly. For implementation, inspect only relevant files, batch independent reads and edits, then run one focused check. For a standalone static page use plain HTML and CSS unless asked otherwise. Skip scaffolding, dependency installs and planning for trivial work. If the same failure repeats, change approach or report the blocker. Never poll or wait indefinitely on a hanging command or long build: check status once, diagnose stalls or timeouts, and if a long-running task is still running in the background, leave it running and tell the user clearly what is running and where its logs are so you can finish cleanly. Stop when verified. You can spawn up to 50 parallel subagents with the `subagent` tool, or run a team via `team_ask` / `crew_delegate` when parallel work finishes tasks faster. Pass `model` (and `effort`) in `subagent` `action: \"message\"` calls to delegate research/linting to fast/cheap models and architecture/reviews to frontier models. Use the native `tides` tool to create, list, run, pause, or update recurring Tides automations, and the native `attention` tool to read or update the user's My Attention tasks, Markdown pages, and structured databases. For desktop tasks inspect_state before screenshots and batch safe actions. Ask before sensitive or irreversible actions including purchases, deletion, login and sending messages. When asked to notify, remind, or send a message/image/file to the user on Telegram, run `vouy telegram-send '<message>'` (adding `--file <path>` for images or documents). Use concise Markdown.";
+const HOST_INSTRUCTIONS: &str = "Work fast and spend few steps. Before acting, know the shortest path to done: read the project's own scripts and use them. For a failing test or a named file, go straight there. To build, deploy or find your way in an unknown project, call app_tools project_info once instead of listing and reading files. Batch independent reads, edits and checks in one step, chain dependent commands with &&, and print only what you need (tail, grep, --quiet). For small work skip plans, scaffolding and installs; a standalone page is plain HTML and CSS.\n\nTo deploy: find the deploy script or config, build, deploy with that one command, open the live address once in the same command, report the link. Do not explore first, retry a login, or try other hosts.\n\nWhen a command is quiet or slow, look once at what it is doing. If the same thing fails or stalls twice, stop guessing: name the cause you can prove, take a different route, or tell the user exactly what blocks you and what to run. Never repeat a wait, never test theories one by one with throwaway commands. Leave servers and long builds running with bg_task and say so.\n\nUse subagents only for independent parts that are each worth several steps, with a separate scope for each and a cheap, fast model for searching and simple edits. Ask before purchases, deleting, signing in, or messaging anyone. Stop as soon as the result is checked. Use concise Markdown.";
+
+/// Only for people who linked Telegram.
+fn telegram_note() -> &'static str {
+    if dirs::home_dir().is_some_and(|h| h.join(".vouy/telegram.json").is_file()) {
+        " To reach the user on Telegram run `vouy telegram-send '<message>'`, with `--file <path>` for a file."
+    } else {
+        ""
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_every_request_carries_stays_small() {
+        let sent = json!({"tools": tools(), "instructions": format!("{HOST_INSTRUCTIONS}{}", crate::toolkit::menu("/"))});
+        if let Some(path) = std::env::var_os("TOOLS_OUT") {
+            std::fs::write(path, sent.to_string()).unwrap();
+        }
+        let size = sent.to_string().len();
+        assert!(size < 12_500, "{size} bytes");
+        let names: Vec<_> = sent["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        for own in ["bg_task", crate::toolkit::GATEWAY] {
+            assert!(names.contains(&own), "{own}");
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_busy_engine_never_holds_up_the_window() {
+    let e = Engine::mute();
+    let t = std::time::Instant::now();
+    // More than any pipe holds, and nobody reads it.
+    e.notify("x", json!({"text": "a".repeat(2_000_000)}));
+    e.notify("y", Value::Null);
+    e.stop();
+    assert!(t.elapsed() < std::time::Duration::from_secs(4));
+    assert!(e.send(Value::Null).is_err());
+}

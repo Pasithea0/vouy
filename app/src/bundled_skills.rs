@@ -59,7 +59,7 @@ static CATALOG: &[BundledSkill] = &[
     BundledSkill {
         slug: "vouy-mcp-mastery",
         name: "vouy-mcp-mastery",
-        description: "Fast, zero-friction MCP server discovery and setup across LobeHub, Smithery, GitHub, and npm without wasting turns.",
+        description: "Fast, zero-friction MCP server discovery and setup from vendors, the MCP registry, GitHub and npm without wasting turns.",
         category: "Extensions",
         version: PACK_VERSION,
         content: SKILL_MCP_MASTERY,
@@ -288,7 +288,7 @@ Use this skill to organize complex goals, roadmaps, research notes, and task tra
 
 const SKILL_MCP_MASTERY: &str = r#"---
 name: vouy-mcp-mastery
-description: Fast, zero-friction MCP server discovery and setup across LobeHub, Smithery, GitHub, and npm without wasting turns.
+description: Fast, zero-friction MCP server discovery and setup from vendors, the MCP registry, GitHub and npm without wasting turns.
 version: 1.0.0
 ---
 
@@ -298,7 +298,7 @@ Use this skill when discovering, installing, configuring, or troubleshooting Mod
 
 ## 1. Fast Discovery Without Wasted Turns
 - Identify the exact service or capability needed (e.g., Postgres, Linear, Notion, Figma, Playwright, GitHub, Cloudflare).
-- Prefer official or widely maintained packages from npm (`@modelcontextprotocol/server-*`, vendor official packages), Smithery, LobeHub MCP directory, or verified GitHub repos.
+- Prefer official or widely maintained packages from npm (`@modelcontextprotocol/server-*`, vendor official packages), the official registry at registry.modelcontextprotocol.io, or verified GitHub repos.
 - Check prerequisites (`node`/`npx`, `uvx`/`python`, `docker`) in a single quick check before writing config.
 
 ## 2. Clean Configuration & Secret Hygiene

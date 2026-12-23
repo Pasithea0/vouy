@@ -128,7 +128,7 @@ public class VouyBlueOverlay : Form {
         this.TransparencyKey = Color.Magenta;
         this.Bounds = Screen.PrimaryScreen.Bounds;
         _timer = new System.Windows.Forms.Timer();
-        _timer.Interval = 33;
+        _timer.Interval = 16;
         _timer.Tick += (s, e) => TickAnim();
     }
 
@@ -148,7 +148,7 @@ public class VouyBlueOverlay : Form {
         _targetAlpha = 1f;
         _lastAction = DateTime.UtcNow;
         _pulse = 1.0;
-        if (!string.IsNullOrEmpty(status)) _status = status.Length > 28 ? status.Substring(0, 28) : status;
+        if (!string.IsNullOrEmpty(status)) _status = status.Length > 44 ? status.Substring(0, 44) : status;
         if (x >= 0 && y >= 0) {
             _tx = (float)x; _ty = (float)y;
         }
@@ -168,13 +168,31 @@ public class VouyBlueOverlay : Form {
         this.Invalidate();
     }
 
+    private static GraphicsPath Pill(float x, float y, float w, float h) {
+        var p = new GraphicsPath();
+        p.AddArc(x, y, h, h, 90, 180);
+        p.AddArc(x + w - h, y, h, h, 270, 180);
+        p.CloseFigure();
+        return p;
+    }
+
+    // Off the screen while a picture is taken, so the model never sees it.
+    public void SetCapturing(bool on) {
+        if (this.InvokeRequired) {
+            this.Invoke((Action)(() => SetCapturing(on)));
+            return;
+        }
+        if (on) this.Hide();
+        else if (_targetAlpha > 0f) this.Show();
+    }
+
     private void TickAnim() {
         if (_targetAlpha > 0f && (DateTime.UtcNow - _lastAction).TotalSeconds > 11.0) _targetAlpha = 0f;
-        _alpha += (_targetAlpha - _alpha) * 0.22f;
+        _alpha += (_targetAlpha - _alpha) * 0.16f;
         this.Opacity = Math.Min(1.0, _alpha * 0.92);
-        _cx += (_tx - _cx) * 0.35f;
-        _cy += (_ty - _cy) * 0.35f;
-        _pulse = Math.Max(0.0, _pulse - 0.08);
+        _cx += (_tx - _cx) * 0.24f;
+        _cy += (_ty - _cy) * 0.24f;
+        _pulse = Math.Max(0.0, _pulse - 0.04);
         if (_alpha < 0.02f && _targetAlpha == 0f) {
             _timer.Stop();
             this.Hide();
@@ -231,27 +249,41 @@ public class VouyBlueOverlay : Form {
             }
         }
 
-        // Custom chunky rounded bright-blue cursor (#2f6ef5) + crisp white outline
+        // A filled blue arrow with a white edge. The edge is drawn without smoothing,
+        // because the see-through color of this window would show in it.
+        Color blue = Color.FromArgb(255, 47, 110, 245);
         g.TranslateTransform(_cx, _cy);
         using (var path = new GraphicsPath()) {
-            path.AddBezier(2.4f, 0.7f, 0.2f, 0.2f, 0.5f, 2.5f, 1.7f, 20.6f);
-            path.AddBezier(1.7f, 20.6f, 2.0f, 23.8f, 5.2f, 22.0f, 8.3f, 18.6f);
-            path.AddBezier(8.3f, 18.6f, 10.2f, 17.6f, 15.6f, 17.5f, 18.6f, 13.0f);
-            path.AddLine(18.6f, 13.0f, 4.4f, 1.4f);
+            path.AddLine(1f, 1f, 7.2f, 20.5f);
+            path.AddBezier(7.2f, 20.5f, 7.9f, 22.2f, 8.8f, 22.2f, 9.6f, 20.6f);
+            path.AddLine(9.6f, 20.6f, 12.6f, 13.4f);
+            path.AddLine(12.6f, 13.4f, 19.9f, 10.2f);
+            path.AddBezier(19.9f, 10.2f, 21.4f, 9.3f, 21.4f, 8.5f, 19.8f, 7.8f);
             path.CloseFigure();
-            using (var brush = new SolidBrush(Color.FromArgb(255, 47, 110, 245)))
-            using (var pen = new Pen(Color.White, 2f) { LineJoin = LineJoin.Round }) {
-                g.FillPath(brush, path);
+            using (var brush = new SolidBrush(blue))
+            using (var pen = new Pen(Color.White, 4f) { LineJoin = LineJoin.Round }) {
+                g.SmoothingMode = SmoothingMode.None;
                 g.DrawPath(pen, path);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.FillPath(brush, path);
             }
         }
-        using (var font = new Font("Segoe UI", 8.5f, FontStyle.Bold)) {
-            SizeF sz = g.MeasureString(_status, font);
-            float bx = 18f, by = 18f, bw = sz.Width + 14f, bh = sz.Height + 6f;
-            using (var bg = new SolidBrush(Color.FromArgb(255, 47, 110, 245)))
+        using (var font = new Font("Segoe UI", 12f, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var small = new Font("Segoe UI", 11f, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) {
+            float bh = 24f, bw = 26f + g.MeasureString(_status, font).Width + 8f;
+            float bx = _cx + 17f + bw > w - 8 ? -bw - 4f : 17f;
+            float by = _cy + 18f + bh > h - 8 ? -bh - 8f : 18f;
+            using (var pill = Pill(bx, by, bw, bh))
+            using (var bg = new SolidBrush(blue))
+            using (var pale = new SolidBrush(Color.FromArgb(255, 209, 232, 255)))
             using (var fg = new SolidBrush(Color.White)) {
-                g.FillRectangle(bg, bx, by, bw, bh);
-                g.DrawString(_status, font, fg, bx + 7f, by + 3f);
+                g.SmoothingMode = SmoothingMode.None;
+                g.FillPath(bg, pill);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.FillEllipse(pale, bx + 3f, by + 3f, 18f, 18f);
+                g.DrawString("V", small, bg, new RectangleF(bx + 3f, by + 3f, 19f, 19f), center);
+                g.DrawString(_status, font, fg, bx + 24f, by + 4f);
             }
         }
     }
@@ -287,6 +319,8 @@ function Resolve-XY($rx, $ry) {
 }
 
 function Send-Overlay($op, $x, $y, $status, $text, $w, $h) {
+    # What Vouy says it is doing, in the person's language.
+    if ($script:doing -and $op -notin @("hide", "pill", "callout", "highlight", "point")) { $status = $script:doing }
     if ($null -ne $script:overlay) {
         $script:overlay.Send($op, $x, $y, $status, $text, $w, $h)
     }
@@ -343,6 +377,7 @@ function Read-UIElements($maxItems) {
 }
 
 function Handle-Request($req) {
+    $script:doing = "" + $req.label
     $action = ("" + $req.action).ToLower().Trim()
     $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 
@@ -440,7 +475,9 @@ function Handle-Request($req) {
         $path = Join-Path $dir "screen-$ts.jpg"
         $bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height)
         $g = [System.Drawing.Graphics]::FromImage($bmp)
-        $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)
+        if ($null -ne $script:overlay -and $script:overlay.IsHandleCreated) { $script:overlay.SetCapturing($true); Start-Sleep -Milliseconds 60 }
+        try { $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size) }
+        finally { if ($null -ne $script:overlay -and $script:overlay.IsHandleCreated) { $script:overlay.SetCapturing($false) } }
         $g.Dispose()
         $outW = $b.Width; $outH = $b.Height
         if ($b.Width -gt $maxW) {

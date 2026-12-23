@@ -53,6 +53,7 @@ pub struct TextInput {
     is_selecting: bool,
     masked: bool,
     scroll_x: Pixels,
+    colored: Option<fn(&str) -> Vec<Range<usize>>>,
 }
 
 pub enum InputEvent {
@@ -66,7 +67,7 @@ impl EventEmitter<InputEvent> for TextInput {}
 // A field's own bindings run before any key listener around it. A list that is
 // steered from a field sits in a "Picker" context and handles these instead;
 // `cx.propagate()` hands the key back to the field.
-actions!(picker, [PickUp, PickDown, PickLeft, PickRight, PickEnter]);
+actions!(picker, [PickUp, PickDown, PickEnter]);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -110,8 +111,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, Some("TextInput")),
         KeyBinding::new("up", PickUp, Some("Picker > TextInput")),
         KeyBinding::new("down", PickDown, Some("Picker > TextInput")),
-        KeyBinding::new("left", PickLeft, Some("Picker > TextInput")),
-        KeyBinding::new("right", PickRight, Some("Picker > TextInput")),
         KeyBinding::new("enter", PickEnter, Some("Picker > TextInput")),
     ]);
 }
@@ -132,7 +131,14 @@ impl TextInput {
             is_selecting: false,
             masked: false,
             scroll_x: px(0.),
+            colored: None,
         }
+    }
+
+    /// Shows the parts of the text that `find` returns in the link color.
+    pub fn colored(mut self, find: fn(&str) -> Vec<Range<usize>>) -> Self {
+        self.colored = Some(find);
+        self
     }
 
     pub fn multiline(mut self) -> Self {
@@ -725,6 +731,17 @@ fn cursor_row(rows: &[Range<usize>], cursor: usize) -> usize {
     rows.partition_point(|row| row.start <= cursor).saturating_sub(1)
 }
 
+/// Cuts a row where a color or an underline starts or ends: the length of each
+/// piece, and whether it is colored and underlined.
+fn pieces(row: Range<usize>, colored: &[Range<usize>], marked: &[Range<usize>]) -> Vec<(usize, bool, bool)> {
+    let mut cuts: Vec<usize> = colored.iter().chain(marked).flat_map(|r| [r.start, r.end]).filter(|i| row.start < *i && *i < row.end).collect();
+    cuts.extend([row.start, row.end]);
+    cuts.sort_unstable();
+    cuts.dedup();
+    let on = |list: &[Range<usize>], at: usize| list.iter().any(|r| r.contains(&at));
+    cuts.windows(2).map(|w| (w[1] - w[0], on(colored, w[0]), on(marked, w[0]))).collect()
+}
+
 struct TextElement {
     input: Entity<TextInput>,
 }
@@ -816,6 +833,8 @@ impl Element for TextElement {
         } else {
             vec![0..display_text.find('\n').unwrap_or(display_text.len())]
         };
+        let blue = crate::markdown::link_color(cx.global::<Theme>());
+        let colored = input.colored.filter(|_| !input.masked && !input.is_empty()).map(|find| find(&display_text)).unwrap_or_default();
         let cursor_row = cursor_row(&rows, cursor);
         let visible_rows = ((f32::from(bounds.size.height) / 22.).round() as usize).clamp(1, MAX_ROWS);
         let first = (cursor_row + 1).saturating_sub(visible_rows);
@@ -823,21 +842,16 @@ impl Element for TextElement {
         for range in rows.into_iter().skip(first).take(visible_rows) {
             let offset = range.start;
             let part = &display_text[range];
-            let mut runs = vec![];
-            let mut push = |len: usize, marked: bool| {
-                if len > 0 {
-                    runs.push(TextRun { len, underline: marked.then_some(UnderlineStyle {
-                        color: Some(run.color), thickness: px(1.), wavy: false,
-                    }), ..run.clone() });
-                }
-            };
-            if let Some(mark) = &input.marked_range {
-                let a = mark.start.saturating_sub(offset).min(part.len());
-                let b = mark.end.saturating_sub(offset).min(part.len());
-                push(a, false);
-                push(b - a, true);
-                push(part.len() - b, false);
-            } else { push(part.len(), false); }
+            let marks = input.marked_range.clone().into_iter().collect::<Vec<_>>();
+            let runs: Vec<TextRun> = pieces(offset..offset + part.len(), &colored, &marks)
+                .into_iter()
+                .map(|(len, tinted, marked)| TextRun {
+                    len,
+                    color: if tinted { blue } else { run.color },
+                    underline: marked.then_some(UnderlineStyle { color: Some(run.color), thickness: px(1.), wavy: false }),
+                    ..run.clone()
+                })
+                .collect();
             let line = window.text_system().shape_line(part.to_owned().into(), font_size, &runs, None);
             lines.push((offset, line));
         }
@@ -971,7 +985,17 @@ impl Render for TextInput {
 
 #[cfg(test)]
 mod tests {
-    use super::{cursor_row, row_ranges};
+    use super::{cursor_row, pieces, row_ranges};
+
+    #[test]
+    fn a_row_is_cut_at_colors_and_underlines() {
+        assert_eq!(pieces(0..9, &[0..5], &[]), [(5, true, false), (4, false, false)]);
+        assert_eq!(pieces(3..9, &[0..5], &[4..6]), [(1, true, false), (1, true, true), (1, false, true), (3, false, false)]);
+        assert_eq!(pieces(4..4, &[0..9], &[]), []);
+        assert_eq!(pieces(10..14, &[0..5], &[]), [(4, false, false)]);
+        let sum: usize = pieces(2..40, &[1..7, 9..12], &[5..10]).iter().map(|p| p.0).sum();
+        assert_eq!(sum, 38, "every byte of the row gets a run");
+    }
 
     #[test]
     fn soft_breaks_preserve_utf8_offsets_and_whitespace() {
