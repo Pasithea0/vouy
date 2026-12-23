@@ -8,6 +8,7 @@
 import { configPath, loadConfig, patchConfig, resolveConnection, type Auth, type Config } from './config.ts'
 import { connect as openConnection, localMinter, probe, type ProbeReport } from './connect.ts'
 import { isMissingMethod } from './gateway.ts'
+import { defaultIndexRoot, fetchChats, mirror } from './index-mirror.ts'
 import { list as listAgents } from './profiles.ts'
 import { edit as editMemory, entries as memoryEntries, forget as forgetMemory, type Entries } from './memory.ts'
 import {
@@ -41,6 +42,7 @@ Commands
   status                     What Vouy is pointed at, and which features work
   agents                     The agents (Hermes profiles) on that Hermes
   chats                      Recent chats, newest first
+  index                      Refresh the chat list Vouy's sidebar reads
   memory <agent>             What an agent remembers
   messaging                  Platforms, setup steps and who may talk to the agent
   settings                   A local page in a browser for all of the above
@@ -59,6 +61,10 @@ connect
 chats
   --agent <name>             One agent's chats; the default agent otherwise
   --limit <n>                How many to list (20)
+
+index
+  --agent <name>             One agent's chats; the default agent otherwise
+  --limit <n>                How many to mirror (200)
 
 memory
   --query <text>             Only entries whose heading or body matches
@@ -82,6 +88,9 @@ Exit codes: 0 ok, 1 connection or runtime failure, 2 usage.
 
 /** How long `messaging --pair` keeps watching a setup before it hands the code back. */
 const PAIR_WATCH_MS = 120_000
+
+/** How many chats `index` mirrors in one run: a single `session.list` page's worth per call. */
+const INDEX_LIMIT = 200
 
 const PAIR_POLL_MS = 2_000
 
@@ -110,6 +119,7 @@ const COMMANDS: Record<string, { spec: Spec; run: (args: Args, io: Io) => Promis
   status: { spec: {}, run: commandStatus },
   agents: { spec: {}, run: commandAgents },
   chats: { spec: { values: ['--agent', '--limit'] }, run: commandChats },
+  index: { spec: { values: ['--agent', '--limit'] }, run: commandIndex },
   memory: { spec: { values: ['--query', '--edit', '--forget'] }, run: commandMemory },
   messaging: {
     spec: {
@@ -145,6 +155,8 @@ export type Io = {
   configPath: () => string
   now: () => number
   sleep: (ms: number) => Promise<void>
+  /** The folder holding the app's `index.jsonl`; a test points it at a temp directory. */
+  indexRoot: () => string
 }
 
 const DEFAULTS: Io = {
@@ -160,6 +172,7 @@ const DEFAULTS: Io = {
   configPath,
   now: () => Date.now(),
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  indexRoot: defaultIndexRoot,
 }
 
 /**
@@ -200,7 +213,7 @@ export async function runCli(argv: string[], overrides: Partial<Io> = {}): Promi
 function parse(argv: string[]): Args {
   const [command = '', ...tail] = argv
   if (!command) {
-    throw new UsageError('say which command to run: connect, status, agents, chats, memory, messaging or settings.')
+    throw new UsageError('say which command to run: connect, status, agents, chats, index, memory, messaging or settings.')
   }
   const entry = COMMANDS[command]
   if (!entry) throw new UsageError(`"${command}" is not a command.`)
@@ -546,6 +559,9 @@ async function commandChats(args: Args, io: Io): Promise<number> {
   const api = await openConnectionFor(io)
   try {
     const chats = await api.chats(agent, limit)
+    // The app's sidebar reads its own index rather than ACP, so a listing is also the moment the
+    // index is most stale: refresh it here, and never let that upkeep fail the listing itself.
+    mirror(await fetchChats(api, { profile: agent, limit }).catch(() => []), { root: io.indexRoot() })
     if (args.json) {
       io.out(`${JSON.stringify({ ok: true, data: chats })}\n`)
       return 0
@@ -564,6 +580,37 @@ async function commandChats(args: Args, io: Io): Promise<number> {
       chat.id,
     ])
     io.out(`${table(['WHEN', 'AGENT', 'TITLE', 'SOURCE', 'MSGS', 'RUNNING', 'ID'], rows)}\n`)
+    return 0
+  } finally {
+    api.close()
+  }
+}
+
+// ── index ────────────────────────────────────────────────────────────────────
+
+/**
+ * Make the app's `index.jsonl` describe the chats Hermes holds. The app never asks ACP for a list
+ * (its sidebar, search and usage read that file), so this is what puts the user's real chats back
+ * on screen; a click then loads one through `session/load`, which resumes it in Hermes.
+ */
+async function commandIndex(args: Args, io: Io): Promise<number> {
+  const agent = value(args, '--agent')
+  const limit = count(args, '--limit', INDEX_LIMIT)
+  const root = io.indexRoot()
+  const api = await openConnectionFor(io)
+  try {
+    // The stored feed, not this backend's `chats()`: only it carries the folder the sidebar
+    // groups by, and a chat Hermes reports no folder for is skipped rather than guessed at.
+    const chats = await fetchChats(api, { profile: agent, limit })
+    const result = mirror(chats, { root })
+    if (args.json) {
+      io.out(`${JSON.stringify({ ok: true, data: { root, chats: chats.length, ...result } })}\n`)
+      return 0
+    }
+    io.out(`index: ${result.added} added, ${result.updated} updated\n`)
+    if (result.added + result.updated === 0 && result.skipped > 0) {
+      io.out(`${result.skipped} chat${result.skipped === 1 ? '' : 's'} left out: no name yet, or no folder to group by.\n`)
+    }
     return 0
   } finally {
     api.close()
