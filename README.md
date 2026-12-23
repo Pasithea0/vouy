@@ -18,6 +18,10 @@
 
 [Website](https://vo.uy) · [Download](https://github.com/mohameodo/vouy/releases/latest) · [Issues](https://github.com/mohameodo/vouy/issues) · [Pull Requests](https://github.com/mohameodo/vouy/pulls) · [Guide](VOUY_GUIDE.md) · [Changelog](CHANGELOG.md) · [Sponsors](https://vo.uy/sponsors)
 
+> **This fork runs on Hermes.** Its engine is replaced by a backend that drives a Hermes Agent you
+> already run: your agents, chats, memory and messaging stay in Hermes. See
+> [docs/HERMES.md](docs/HERMES.md) and [`hermes/`](hermes/).
+
 </div>
 
 ---
